@@ -1,0 +1,113 @@
+/* ==========================================================================
+   Growth Enzyme WeighPOS — Shell Layout
+   Fixed sidebar, fixed topbar, scrollable main content.
+   Supports 1366x768 and 1920x1080 desktop resolutions.
+   ========================================================================== */
+
+.shell {
+  display: flex;
+  flex-direction: column;
+  height: 100vh;
+  min-height: 100vh;
+  overflow: hidden;
+}
+
+.shell-body {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+}
+
+.sidebar-spacer {
+  width: 240px;
+  flex-shrink: 0;
+}
+
+.shell-content {
+  flex: 1;
+  margin-top: 56px;
+  margin-left: 240px;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  background: var(--color-bg-body);
+}
+
+.shell-main {
+  flex: 1;
+  overflow-y: auto;
+  padding: 0;
+}
+
+/* ── Sidebar brand ───────────────────────────────────────────────────── */
+
+.sidebar-brand {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 56px;
+  padding: 0 16px;
+  border-bottom: 1px solid var(--color-border);
+}
+
+.sidebar-brand-mark {
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
+  background: var(--color-primary);
+  flex-shrink: 0;
+}
+
+.sidebar-brand-text {
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--color-text);
+  line-height: 1.2;
+  letter-spacing: -0.01em;
+}
+
+/* ── Responsive: 1366x768 and below ─────────────────────────────────── */
+@media (max-width: 1366px) {
+  .sidebar-spacer {
+    width: 240px;
+  }
+  .shell-content {
+    margin-left: 240px;
+  }
+}
+
+/* ── Responsive: 768px and below (mobile) ───────────────────────────── */
+@media (max-width: 768px) {
+  .shell {
+    height: auto;
+    min-height: 100vh;
+    overflow: visible;
+  }
+
+  .shell-body {
+    min-height: 100vh;
+    flex: 1 0 auto;
+    overflow: visible;
+  }
+
+  .sidebar-spacer {
+    display: none;
+  }
+
+  .shell-content {
+    margin-left: 0;
+    margin-top: 0;
+    min-height: auto;
+    overflow: visible;
+  }
+
+  .shell-body {
+    flex-direction: column;
+  }
+
+  .shell-main {
+    overflow: visible;
+  }
+
+}

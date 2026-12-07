@@ -1,0 +1,8 @@
+/* ==========================================================================
+   Growth Enzyme WeighPOS — Global Styles
+   Imports design system tokens, typography, and component styles.
+   ========================================================================== */
+
+@import './design-system/tokens.css';
+@import './design-system/typography.css';
+@import './design-system/components.css';

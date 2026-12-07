@@ -1,0 +1,23 @@
+# Dependencies
+node_modules/
+
+# Build output
+dist/
+bin/
+obj/
+
+# WebView2 browser profile
+*.WebView2/
+EBWebView/
+
+# Logs
+*.log
+
+# Editor
+.vs/
+.idea/
+*.user
+
+# OS
+.DS_Store
+Thumbs.db

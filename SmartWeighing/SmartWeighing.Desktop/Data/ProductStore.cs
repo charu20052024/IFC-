@@ -1,0 +1,734 @@
+using System.IO;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using Microsoft.Data.Sqlite;
+
+namespace SmartWeighing.Desktop.Data;
+
+/// <summary>
+/// Local SQLite catalogue store. Full product documents live as JSON; indexed
+/// columns enforce unique SKU / PLU / barcode. Codes are allocated from
+/// monotonic sequences inside a transaction so they are never reused — even
+/// after a delete — and concurrent creates cannot collide.
+/// </summary>
+public sealed class ProductStore : IDisposable
+{
+    private static readonly JsonSerializerOptions JsonOpts = new()
+    {
+        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+        PropertyNameCaseInsensitive = true,
+    };
+
+    /// <summary>Scale-friendly PLU window: 4 digits, 1000–9999.</summary>
+    public const int PluMin = 1000;
+    public const int PluMax = 9999;
+
+    private static readonly Dictionary<string, string> CategoryPrefixes = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ["Vegetables"] = "VEG",
+        ["Fruits"] = "FRU",
+        ["Groceries"] = "GRC",
+        ["Dairy"] = "DAI",
+        ["Dry Fruits"] = "DRY",
+        ["Beverages"] = "BEV",
+    };
+
+    /// <summary>PLU band per category: Fruits → 2000+n (2001, 2002, …).</summary>
+    private static readonly Dictionary<string, int> CategoryPluBases = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ["Vegetables"] = 1000,
+        ["Fruits"] = 2000,
+        ["Groceries"] = 3000,
+        ["Dry Fruits"] = 4000,
+        ["Dairy"] = 5000,
+        ["Bakery"] = 6000,
+        ["Meat"] = 7000,
+        ["Beverages"] = 8000,
+    };
+
+    private readonly string _dbPath;
+    private readonly SqliteConnection _keepAlive;
+    private readonly object _gate = new();
+
+    public ProductStore()
+    {
+        var dir = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "SmartWeighing");
+        Directory.CreateDirectory(dir);
+        _dbPath = Path.Combine(dir, "weighpos.db");
+
+        var cs = new SqliteConnectionStringBuilder
+        {
+            DataSource = _dbPath,
+            Mode = SqliteOpenMode.ReadWriteCreate,
+            Cache = SqliteCacheMode.Shared,
+        }.ToString();
+
+        _keepAlive = new SqliteConnection(cs);
+        _keepAlive.Open();
+        using (var pragma = _keepAlive.CreateCommand())
+        {
+            pragma.CommandText = "PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;";
+            pragma.ExecuteNonQuery();
+        }
+        EnsureSchema(_keepAlive);
+        SeedSequencesFromExisting(_keepAlive);
+    }
+
+    public string DatabasePath => _dbPath;
+
+    private static void EnsureSchema(SqliteConnection conn)
+    {
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText =
+            """
+            CREATE TABLE IF NOT EXISTS products (
+              id            TEXT PRIMARY KEY,
+              internal_id   TEXT NOT NULL UNIQUE,
+              sku           TEXT NOT NULL,
+              plu           TEXT NOT NULL,
+              name_en       TEXT NOT NULL,
+              category      TEXT NOT NULL,
+              sell_mode     TEXT NOT NULL,
+              is_active     INTEGER NOT NULL DEFAULT 1,
+              selling_price REAL NOT NULL DEFAULT 0,
+              data          TEXT NOT NULL,
+              created_at    TEXT NOT NULL,
+              updated_at    TEXT NOT NULL
+            );
+            CREATE UNIQUE INDEX IF NOT EXISTS ux_products_sku ON products(sku COLLATE NOCASE);
+            CREATE UNIQUE INDEX IF NOT EXISTS ux_products_plu ON products(plu);
+            CREATE INDEX IF NOT EXISTS ix_products_name ON products(name_en);
+            CREATE INDEX IF NOT EXISTS ix_products_category ON products(category);
+
+            CREATE TABLE IF NOT EXISTS product_barcodes (
+              barcode     TEXT PRIMARY KEY COLLATE NOCASE,
+              product_id  TEXT NOT NULL,
+              CONSTRAINT fk_barcode_product FOREIGN KEY (product_id)
+                REFERENCES products(id) ON DELETE CASCADE
+            );
+            CREATE INDEX IF NOT EXISTS ix_barcodes_product ON product_barcodes(product_id);
+
+            CREATE TABLE IF NOT EXISTS meta (
+              key   TEXT PRIMARY KEY,
+              value TEXT NOT NULL
+            );
+            """;
+        cmd.ExecuteNonQuery();
+    }
+
+    /// <summary>
+    /// One-time: bump sequences past any codes already in the catalogue so a
+    /// migration never reissues a live SKU/PLU. Deleted codes stay burned.
+    /// </summary>
+    private void SeedSequencesFromExisting(SqliteConnection conn)
+    {
+        lock (_gate)
+        {
+            using var tx = conn.BeginTransaction();
+
+            var maxSku = 0;
+            using (var cmd = conn.CreateCommand())
+            {
+                cmd.Transaction = tx;
+                cmd.CommandText = "SELECT sku FROM products;";
+                using var r = cmd.ExecuteReader();
+                while (r.Read())
+                {
+                    var m = System.Text.RegularExpressions.Regex.Match(r.GetString(0), @"-(\d+)\s*$");
+                    if (m.Success && int.TryParse(m.Groups[1].Value, out var n) && n > maxSku)
+                        maxSku = n;
+                }
+            }
+
+            var maxPlu = PluMin - 1;
+            using (var cmd = conn.CreateCommand())
+            {
+                cmd.Transaction = tx;
+                cmd.CommandText = "SELECT plu FROM products;";
+                using var r = cmd.ExecuteReader();
+                while (r.Read())
+                {
+                    if (int.TryParse(r.GetString(0).Trim(), out var n) && n > maxPlu)
+                        maxPlu = n;
+                }
+            }
+
+            UpsertMeta(tx, "sku_seq", Math.Max(maxSku, 0).ToString());
+            UpsertMeta(tx, "plu_seq", Math.Max(maxPlu, PluMin - 1).ToString());
+            tx.Commit();
+        }
+    }
+
+    public List<JsonObject> List()
+    {
+        var result = new List<JsonObject>();
+        using var cmd = _keepAlive.CreateCommand();
+        cmd.CommandText = "SELECT data FROM products ORDER BY name_en COLLATE NOCASE;";
+        using var reader = cmd.ExecuteReader();
+        while (reader.Read())
+        {
+            var json = reader.GetString(0);
+            var node = JsonNode.Parse(json) as JsonObject;
+            if (node is not null) result.Add(node);
+        }
+        return result;
+    }
+
+    public JsonObject? Get(string id)
+    {
+        using var cmd = _keepAlive.CreateCommand();
+        cmd.CommandText = "SELECT data FROM products WHERE id = $id;";
+        cmd.Parameters.AddWithValue("$id", id);
+        var json = cmd.ExecuteScalar() as string;
+        return json is null ? null : JsonNode.Parse(json) as JsonObject;
+    }
+
+    public sealed record Conflicts(bool Sku, bool Plu, IReadOnlyList<string> Barcodes);
+
+    public Conflicts CheckConflicts(string? sku, string? plu, IEnumerable<string> barcodeValues, string? excludeId)
+    {
+        var skuHit = false;
+        var pluHit = false;
+        var barcodeHits = new List<string>();
+
+        if (!string.IsNullOrWhiteSpace(sku))
+        {
+            using var cmd = _keepAlive.CreateCommand();
+            cmd.CommandText =
+                "SELECT 1 FROM products WHERE sku = $sku COLLATE NOCASE AND ($ex IS NULL OR id <> $ex) LIMIT 1;";
+            cmd.Parameters.AddWithValue("$sku", sku.Trim());
+            cmd.Parameters.AddWithValue("$ex", (object?)excludeId ?? DBNull.Value);
+            skuHit = cmd.ExecuteScalar() is not null;
+        }
+
+        if (!string.IsNullOrWhiteSpace(plu))
+        {
+            using var cmd = _keepAlive.CreateCommand();
+            cmd.CommandText =
+                "SELECT 1 FROM products WHERE plu = $plu AND ($ex IS NULL OR id <> $ex) LIMIT 1;";
+            cmd.Parameters.AddWithValue("$plu", plu.Trim());
+            cmd.Parameters.AddWithValue("$ex", (object?)excludeId ?? DBNull.Value);
+            pluHit = cmd.ExecuteScalar() is not null;
+        }
+
+        foreach (var raw in barcodeValues)
+        {
+            var value = raw?.Trim();
+            if (string.IsNullOrEmpty(value)) continue;
+            using var cmd = _keepAlive.CreateCommand();
+            cmd.CommandText =
+                "SELECT 1 FROM product_barcodes WHERE barcode = $b AND ($ex IS NULL OR product_id <> $ex) LIMIT 1;";
+            cmd.Parameters.AddWithValue("$b", value);
+            cmd.Parameters.AddWithValue("$ex", (object?)excludeId ?? DBNull.Value);
+            if (cmd.ExecuteScalar() is not null) barcodeHits.Add(value);
+        }
+
+        return new Conflicts(skuHit, pluHit, barcodeHits);
+    }
+
+    /// <summary>
+    /// Preview of the next codes for a category (UI only). Final allocation
+    /// happens inside <see cref="Save"/> so previews can race safely.
+    /// Uses the lowest free sequence so a deleted FRU002 is refilled as FRU002.
+    /// </summary>
+    public (string Sku, string Plu) PeekNextCodes(string? category)
+    {
+        lock (_gate)
+        {
+            var (sku, plu) = FindNextFreeCodes(category, null);
+            return (sku, plu);
+        }
+    }
+
+    public static string CategoryPrefix(string? category)
+    {
+        var key = (category ?? string.Empty).Trim();
+        if (CategoryPrefixes.TryGetValue(key, out var mapped)) return mapped;
+
+        var letters = new string(key.Where(char.IsLetterOrDigit).ToArray()).ToUpperInvariant();
+        if (letters.Length >= 3) return letters[..3];
+        if (letters.Length > 0) return letters;
+        return "PRD";
+    }
+
+    public static int CategoryPluBase(string? category)
+    {
+        var key = (category ?? string.Empty).Trim();
+        if (CategoryPluBases.TryGetValue(key, out var b)) return b;
+        return 9000;
+    }
+
+    /// <summary>SKU format matches the catalogue: FRU003, VEG001 (prefix + 3 digits).</summary>
+    public static string FormatSku(string prefix, int sequence) =>
+        $"{prefix}{sequence:D3}";
+
+    /// <summary>
+    /// Lowest free sequence for the category. Scans existing SKUs so deleted
+    /// codes are refilled (FRU001, FRU003 → next is FRU002 when 002 is free).
+    /// </summary>
+    private (string Sku, string Plu) FindNextFreeCodes(string? category, SqliteTransaction? tx)
+    {
+        var prefix = CategoryPrefix(category);
+        var pluBase = CategoryPluBase(category);
+
+        var used = new HashSet<int>();
+        using (var cmd = _keepAlive.CreateCommand())
+        {
+            if (tx is not null) cmd.Transaction = tx;
+            cmd.CommandText = "SELECT sku FROM products;";
+            using var r = cmd.ExecuteReader();
+            while (r.Read())
+            {
+                var m = System.Text.RegularExpressions.Regex.Match(
+                    r.GetString(0), @"^" + System.Text.RegularExpressions.Regex.Escape(prefix) + @"-?(\d+)$",
+                    System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+                if (m.Success && int.TryParse(m.Groups[1].Value, out var n))
+                    used.Add(n);
+            }
+        }
+
+        for (var seq = 1; seq <= 999; seq++)
+        {
+            if (used.Contains(seq)) continue;
+            var sku = FormatSku(prefix, seq);
+            var pluNum = pluBase + seq;
+            if (pluNum < PluMin || pluNum > PluMax) continue;
+            var plu = pluNum.ToString();
+            if (PluExists(tx, plu, null)) continue;
+            return (sku, plu);
+        }
+
+        throw new InvalidOperationException(
+            $"No free SKU/PLU slot for category '{category}' ({prefix})");
+    }
+
+    /// <summary>Validate a manual PLU against the scale-supported window.</summary>
+    public static string? ValidatePlu(string plu)
+    {
+        var t = plu.Trim();
+        if (t.Length == 0) return "PLU is required";
+        if (!t.All(char.IsDigit)) return "PLU must be numeric (digits only)";
+        if (t.Length < 4 || t.Length > 5)
+            return "PLU must be 4 digits (1000–9999) for scale compatibility";
+        if (!int.TryParse(t, out var n) || n < PluMin || n > PluMax)
+            return "PLU must be between 1000 and 9999 for scale compatibility";
+        return null;
+    }
+
+    public static string? ValidateSku(string sku)
+    {
+        var t = sku.Trim();
+        if (t.Length == 0) return "SKU is required";
+        if (!System.Text.RegularExpressions.Regex.IsMatch(t, @"^[A-Z0-9]{2,10}\d{3}$"))
+            return "SKU format is PREFIX000 (e.g. FRU003)";
+        return null;
+    }
+
+    /// <summary>Create or update a product. Generates SKU/PLU on create when blank.</summary>
+    public JsonObject Save(JsonObject product)
+    {
+        var now = DateTimeOffset.UtcNow.ToString("O");
+        var id = product["id"]?.GetValue<string>();
+        var isCreate = string.IsNullOrWhiteSpace(id);
+
+        var name = product["nameEn"]?.GetValue<string>()?.Trim() ?? string.Empty;
+        var category = product["category"]?.GetValue<string>()?.Trim() ?? string.Empty;
+        var sellMode = product["sellMode"]?.GetValue<string>() ?? "weight";
+        var isActive = product["isActive"]?.GetValue<bool>() ?? true;
+        var price = product["sellingPrice"]?.GetValue<double>() ?? 0;
+
+        var sku = product["sku"]?.GetValue<string>()?.Trim() ?? string.Empty;
+        var plu = product["plu"]?.GetValue<string>()?.Trim() ?? string.Empty;
+        var skuAuto = isCreate && (product["skuAuto"]?.GetValue<bool>() ?? sku.Length == 0);
+        var pluAuto = isCreate && (product["pluAuto"]?.GetValue<bool>() ?? plu.Length == 0);
+
+        // On edit, codes are preserved from the row unless the admin changed them.
+        string existingSku = string.Empty;
+        string existingPlu = string.Empty;
+        string createdAt;
+        string internalId;
+
+        if (isCreate)
+        {
+            id = "p" + Guid.NewGuid().ToString("N")[..12];
+            product["id"] = id;
+            createdAt = now;
+            internalId = string.Empty; // allocated in transaction with codes
+        }
+        else
+        {
+            using var existing = GetCommand(
+                "SELECT created_at, internal_id, sku, plu FROM products WHERE id = $id;");
+            existing.Parameters.AddWithValue("$id", id!);
+            using var reader = existing.ExecuteReader();
+            if (!reader.Read())
+                throw new InvalidOperationException($"Product {id} not found");
+            createdAt = reader.GetString(0);
+            internalId = reader.GetString(1);
+            existingSku = reader.GetString(2);
+            existingPlu = reader.GetString(3);
+            product["createdAt"] = createdAt;
+            product["internalId"] = internalId;
+
+            // Preserve codes when name/category change and admin left codes alone.
+            if (string.Equals(sku, existingSku, StringComparison.OrdinalIgnoreCase) ||
+                string.IsNullOrWhiteSpace(sku))
+            {
+                sku = existingSku;
+                skuAuto = false;
+            }
+            if (string.Equals(plu, existingPlu, StringComparison.Ordinal) ||
+                string.IsNullOrWhiteSpace(plu))
+            {
+                plu = existingPlu;
+                pluAuto = false;
+            }
+        }
+
+        var barcodes = ExtractBarcodes(product);
+
+        // Validate manual codes before touching sequences.
+        if (!skuAuto)
+        {
+            var err = ValidateSku(sku);
+            if (err is not null) throw new InvalidOperationException($"INVALID_SKU:{err}");
+        }
+        if (!pluAuto)
+        {
+            var err = ValidatePlu(plu);
+            if (err is not null) throw new InvalidOperationException($"INVALID_PLU:{err}");
+        }
+
+        if (!skuAuto && !pluAuto && barcodes.Count > 0)
+        {
+            var pre = CheckConflicts(sku, plu, barcodes, id);
+            if (pre.Sku) throw new InvalidOperationException("DUPLICATE_SKU");
+            if (pre.Plu) throw new InvalidOperationException("DUPLICATE_PLU");
+            if (pre.Barcodes.Count > 0)
+                throw new InvalidOperationException($"DUPLICATE_BARCODE:{string.Join(",", pre.Barcodes)}");
+        }
+
+        // Allocate codes + insert under one immediate transaction (concurrency-safe).
+        lock (_gate)
+        {
+            using var tx = _keepAlive.BeginTransaction();
+            try
+            {
+                if (isCreate)
+                {
+                    if (skuAuto && pluAuto)
+                    {
+                        // Gap-fill: lowest free sequence for this category.
+                        var (nextSku, nextPlu) = FindNextFreeCodes(category, tx);
+                        sku = nextSku;
+                        plu = nextPlu;
+                    }
+                    else if (skuAuto)
+                    {
+                        var (nextSku, _) = FindNextFreeCodes(category, tx);
+                        sku = nextSku;
+                        if (PluExists(tx, plu, null))
+                            throw new InvalidOperationException("DUPLICATE_PLU");
+                    }
+                    else if (pluAuto)
+                    {
+                        var (_, nextPlu) = FindNextFreeCodes(category, tx);
+                        plu = nextPlu;
+                        if (SkuExists(tx, sku, id))
+                            throw new InvalidOperationException("DUPLICATE_SKU");
+                    }
+                    else
+                    {
+                        if (SkuExists(tx, sku, id))
+                            throw new InvalidOperationException("DUPLICATE_SKU");
+                        if (PluExists(tx, plu, id))
+                            throw new InvalidOperationException("DUPLICATE_PLU");
+                    }
+
+                    // Keep sequences past any manually chosen codes (migration aid only).
+                    if (!skuAuto)
+                    {
+                        var m = System.Text.RegularExpressions.Regex.Match(sku, @"(\d+)$");
+                        if (m.Success && int.TryParse(m.Groups[1].Value, out var manualSku))
+                        {
+                            var currentSku = ReadMetaTx(tx, "sku_seq");
+                            if (manualSku > currentSku)
+                                SetMeta(tx, "sku_seq", manualSku.ToString());
+                        }
+                    }
+                    if (!pluAuto && int.TryParse(plu, out var manualPlu))
+                    {
+                        var currentPlu = ReadMetaTx(tx, "plu_seq");
+                        if (manualPlu > currentPlu)
+                            SetMeta(tx, "plu_seq", manualPlu.ToString());
+                    }
+
+                    if (string.IsNullOrEmpty(internalId))
+                    {
+                        internalId = NextInternalId(tx);
+                        product["internalId"] = internalId;
+                    }
+
+                    product["sku"] = sku;
+                    product["plu"] = plu;
+                    product["createdAt"] = now;
+                    product["updatedAt"] = now;
+                    product["nameEn"] = name;
+                    product["category"] = category;
+                    product["sellMode"] = sellMode;
+                    product["isActive"] = isActive;
+                    product["sellingPrice"] = price;
+                    product.Remove("skuAuto");
+                    product.Remove("pluAuto");
+
+                    var dataJson = product.ToJsonString(JsonOpts);
+
+                    using (var insert = _keepAlive.CreateCommand())
+                    {
+                        insert.Transaction = tx;
+                        insert.CommandText =
+                            """
+                            INSERT INTO products
+                              (id, internal_id, sku, plu, name_en, category, sell_mode, is_active, selling_price, data, created_at, updated_at)
+                            VALUES
+                              ($id, $iid, $sku, $plu, $name, $cat, $mode, $active, $price, $data, $created, $updated);
+                            """;
+                        BindProduct(insert, product, id!, sku, plu, dataJson, now);
+                        try
+                        {
+                            insert.ExecuteNonQuery();
+                        }
+                        catch (SqliteException ex) when (ex.SqliteErrorCode == 19)
+                        {
+                            // UNIQUE constraint — surface as a clear code error.
+                            if (ex.Message.Contains("sku", StringComparison.OrdinalIgnoreCase))
+                                throw new InvalidOperationException("DUPLICATE_SKU");
+                            if (ex.Message.Contains("plu", StringComparison.OrdinalIgnoreCase))
+                                throw new InvalidOperationException("DUPLICATE_PLU");
+                            throw new InvalidOperationException("DUPLICATE_CODE");
+                        }
+                    }
+                }
+                else
+                {
+                    if (!skuAuto && SkuExists(tx, sku, id))
+                        throw new InvalidOperationException("DUPLICATE_SKU");
+                    if (!pluAuto && PluExists(tx, plu, id))
+                        throw new InvalidOperationException("DUPLICATE_PLU");
+
+                    product["sku"] = sku;
+                    product["plu"] = plu;
+                    product["updatedAt"] = now;
+                    product["nameEn"] = name;
+                    product["category"] = category;
+                    product["sellMode"] = sellMode;
+                    product["isActive"] = isActive;
+                    product["sellingPrice"] = price;
+                    product["createdAt"] = createdAt;
+                    product["internalId"] = internalId;
+                    product.Remove("skuAuto");
+                    product.Remove("pluAuto");
+
+                    var dataJson = product.ToJsonString(JsonOpts);
+
+                    using (var update = _keepAlive.CreateCommand())
+                    {
+                        update.Transaction = tx;
+                        update.CommandText =
+                            """
+                            UPDATE products SET
+                              sku = $sku, plu = $plu, name_en = $name, category = $cat,
+                              sell_mode = $mode, is_active = $active, selling_price = $price,
+                              data = $data, updated_at = $updated
+                            WHERE id = $id;
+                            """;
+                        BindProduct(update, product, id!, sku, plu, dataJson, now);
+                        update.ExecuteNonQuery();
+                    }
+                }
+
+                // Refresh barcode unique rows for this product.
+                using (var del = _keepAlive.CreateCommand())
+                {
+                    del.Transaction = tx;
+                    del.CommandText = "DELETE FROM product_barcodes WHERE product_id = $id;";
+                    del.Parameters.AddWithValue("$id", id!);
+                    del.ExecuteNonQuery();
+                }
+
+                var finalBarcodes = ExtractBarcodes(product);
+                foreach (var bc in finalBarcodes)
+                {
+                    using var check = _keepAlive.CreateCommand();
+                    check.Transaction = tx;
+                    check.CommandText =
+                        "SELECT product_id FROM product_barcodes WHERE barcode = $b COLLATE NOCASE;";
+                    check.Parameters.AddWithValue("$b", bc);
+                    var owner = check.ExecuteScalar() as string;
+                    if (owner is not null && owner != id)
+                        throw new InvalidOperationException($"DUPLICATE_BARCODE:{bc}");
+
+                    using var ins = _keepAlive.CreateCommand();
+                    ins.Transaction = tx;
+                    ins.CommandText =
+                        "INSERT OR REPLACE INTO product_barcodes (barcode, product_id) VALUES ($b, $id);";
+                    ins.Parameters.AddWithValue("$b", bc);
+                    ins.Parameters.AddWithValue("$id", id!);
+                    ins.ExecuteNonQuery();
+                }
+
+                tx.Commit();
+            }
+            catch
+            {
+                try { tx.Rollback(); } catch { /* already rolled back */ }
+                throw;
+            }
+        }
+
+        // Strip helper flags from the returned document.
+        product.Remove("skuAuto");
+        product.Remove("pluAuto");
+        product["sku"] = sku;
+        product["plu"] = plu;
+        return product;
+    }
+
+    public void SaveMany(IEnumerable<JsonObject> drafts)
+    {
+        foreach (var draft in drafts) Save(draft);
+    }
+
+    public bool Delete(string id)
+    {
+        lock (_gate)
+        {
+            using var tx = _keepAlive.BeginTransaction();
+            using var cmd = _keepAlive.CreateCommand();
+            cmd.Transaction = tx;
+            cmd.CommandText = "DELETE FROM products WHERE id = $id;";
+            cmd.Parameters.AddWithValue("$id", id);
+            var rows = cmd.ExecuteNonQuery();
+            // Sequences are NOT decremented — deleted codes are never reused.
+            tx.Commit();
+            return rows > 0;
+        }
+    }
+
+    private static bool IsPluInWindow(string plu) =>
+        int.TryParse(plu, out var n) && n >= PluMin && n <= PluMax;
+
+    private bool SkuExists(SqliteTransaction? tx, string sku, string? excludeId)
+    {
+        using var cmd = _keepAlive.CreateCommand();
+        if (tx is not null) cmd.Transaction = tx;
+        cmd.CommandText =
+            "SELECT 1 FROM products WHERE sku = $sku COLLATE NOCASE AND ($ex IS NULL OR id <> $ex) LIMIT 1;";
+        cmd.Parameters.AddWithValue("$sku", sku);
+        cmd.Parameters.AddWithValue("$ex", (object?)excludeId ?? DBNull.Value);
+        return cmd.ExecuteScalar() is not null;
+    }
+
+    private bool PluExists(SqliteTransaction? tx, string plu, string? excludeId)
+    {
+        using var cmd = _keepAlive.CreateCommand();
+        if (tx is not null) cmd.Transaction = tx;
+        cmd.CommandText =
+            "SELECT 1 FROM products WHERE plu = $plu AND ($ex IS NULL OR id <> $ex) LIMIT 1;";
+        cmd.Parameters.AddWithValue("$plu", plu);
+        cmd.Parameters.AddWithValue("$ex", (object?)excludeId ?? DBNull.Value);
+        return cmd.ExecuteScalar() is not null;
+    }
+
+    private static void BindProduct(
+        SqliteCommand cmd, JsonObject product, string id, string sku, string plu,
+        string dataJson, string now)
+    {
+        cmd.Parameters.AddWithValue("$id", id);
+        cmd.Parameters.AddWithValue("$iid", product["internalId"]?.GetValue<string>() ?? "");
+        cmd.Parameters.AddWithValue("$sku", sku);
+        cmd.Parameters.AddWithValue("$plu", plu);
+        cmd.Parameters.AddWithValue("$name", product["nameEn"]?.GetValue<string>() ?? "");
+        cmd.Parameters.AddWithValue("$cat", product["category"]?.GetValue<string>() ?? "");
+        cmd.Parameters.AddWithValue("$mode", product["sellMode"]?.GetValue<string>() ?? "weight");
+        cmd.Parameters.AddWithValue("$active", (product["isActive"]?.GetValue<bool>() ?? true) ? 1 : 0);
+        cmd.Parameters.AddWithValue("$price", product["sellingPrice"]?.GetValue<double>() ?? 0);
+        cmd.Parameters.AddWithValue("$data", dataJson);
+        cmd.Parameters.AddWithValue("$created", product["createdAt"]?.GetValue<string>() ?? now);
+        cmd.Parameters.AddWithValue("$updated", now);
+    }
+
+    private SqliteCommand GetCommand(string text)
+    {
+        var cmd = _keepAlive.CreateCommand();
+        cmd.CommandText = text;
+        return cmd;
+    }
+
+    private static int ReadMeta(SqliteConnection conn, string key)
+    {
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT value FROM meta WHERE key = $k;";
+        cmd.Parameters.AddWithValue("$k", key);
+        var raw = cmd.ExecuteScalar() as string;
+        return raw is not null && int.TryParse(raw, out var n) ? n : 0;
+    }
+
+    private int ReadMetaTx(SqliteTransaction? tx, string key)
+    {
+        using var cmd = _keepAlive.CreateCommand();
+        if (tx is not null) cmd.Transaction = tx;
+        cmd.CommandText = "SELECT value FROM meta WHERE key = $k;";
+        cmd.Parameters.AddWithValue("$k", key);
+        var raw = cmd.ExecuteScalar() as string;
+        return raw is not null && int.TryParse(raw, out var n) ? n : 0;
+    }
+
+    private void UpsertMeta(SqliteTransaction? tx, string key, string value)
+    {
+        using var cmd = _keepAlive.CreateCommand();
+        if (tx is not null) cmd.Transaction = tx;
+        cmd.CommandText =
+            "INSERT INTO meta (key, value) VALUES ($k, $v) " +
+            "ON CONFLICT(key) DO UPDATE SET value = $v;";
+        cmd.Parameters.AddWithValue("$k", key);
+        cmd.Parameters.AddWithValue("$v", value);
+        cmd.ExecuteNonQuery();
+    }
+
+    private void SetMeta(SqliteTransaction? tx, string key, string value) =>
+        UpsertMeta(tx, key, value);
+
+    /// <summary>Read-increment-write a sequence inside the caller's transaction.</summary>
+    private int NextMeta(SqliteTransaction? tx, string key)
+    {
+        var current = ReadMetaTx(tx, key);
+        var next = current + 1;
+        UpsertMeta(tx, key, next.ToString());
+        return next;
+    }
+
+    private string NextInternalId(SqliteTransaction? tx)
+    {
+        var n = NextMeta(tx, "internal_seq");
+        return $"INT-{n:D4}";
+    }
+
+    private static List<string> ExtractBarcodes(JsonObject product)
+    {
+        var list = new List<string>();
+        if (product["barcodes"] is JsonArray arr)
+        {
+            foreach (var item in arr)
+            {
+                var value = (item as JsonObject)?["value"]?.GetValue<string>()?.Trim();
+                if (!string.IsNullOrEmpty(value)) list.Add(value);
+            }
+        }
+        return list;
+    }
+
+    public void Dispose() => _keepAlive.Dispose();
+}

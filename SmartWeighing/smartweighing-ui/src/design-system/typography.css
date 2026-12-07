@@ -1,0 +1,84 @@
+/* ==========================================================================
+   Growth Enzyme WeighPOS — Typography
+   Interface: Inter
+   Figures: tabular numerals
+   ========================================================================== */
+
+@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&display=swap');
+
+:root {
+  --font-sans: Inter, 'Segoe UI', system-ui, sans-serif;
+  --font-mono: 'Cascadia Mono', Consolas, ui-monospace, monospace;
+
+  /* Type scale — sentence case, hierarchy from size and colour, not weight */
+  --text-xs: 11px / 1.4;
+  --text-sm: 12px / 1.5;
+  --text-base: 14px / 1.5;
+  --text-lg: 16px / 1.5;
+  --text-xl: 18px / 1.5;
+  --text-2xl: 20px / 1.5;
+  --text-3xl: 24px / 1.4;
+}
+
+body {
+  font-family: var(--font-sans);
+  font-weight: 400;
+}
+
+.text-xs {
+  font-size: 11px;
+  line-height: 1.4;
+}
+
+.text-sm {
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.text-base {
+  font-size: 14px;
+  line-height: 1.5;
+}
+
+.text-lg {
+  font-size: 16px;
+  line-height: 1.5;
+}
+
+.text-xl {
+  font-size: 18px;
+  line-height: 1.5;
+}
+
+.text-2xl {
+  font-size: 20px;
+  line-height: 1.5;
+}
+
+.text-3xl {
+  font-size: 24px;
+  line-height: 1.4;
+}
+
+.font-medium {
+  font-weight: 500;
+}
+
+.font-semibold {
+  font-weight: 600;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.sentence-case {
+  text-transform: none;
+}
+
+.uppercase-tracked {
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  font-size: 11px;
+  font-weight: 600;
+}

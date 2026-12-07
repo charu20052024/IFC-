@@ -1,0 +1,39 @@
+﻿<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <UseWPF>true</UseWPF>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.Data.Sqlite" Version="10.0.0" />
+    <PackageReference Include="Microsoft.Web.WebView2" Version="1.0.3065.39" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Content Include="wwwroot\**">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
+  </ItemGroup>
+
+  <!-- Copy latest React build into wwwroot before desktop build -->
+  <Target Name="SyncUiDistToWwwroot" BeforeTargets="BeforeBuild">
+    <PropertyGroup>
+      <UiDist>$(MSBuildThisFileDirectory)..\smartweighing-ui\dist</UiDist>
+      <UiWwwroot>$(MSBuildThisFileDirectory)wwwroot</UiWwwroot>
+    </PropertyGroup>
+    <Message Importance="high" Text="Syncing UI dist → wwwroot from $(UiDist)" Condition="Exists('$(UiDist)\index.html')" />
+    <ItemGroup Condition="Exists('$(UiDist)\index.html')">
+      <UiFiles Include="$(UiDist)\**\*" />
+    </ItemGroup>
+    <Delete Condition="Exists('$(UiWwwroot)\assets')" Files="$(UiWwwroot)\assets\*" />
+    <Copy Condition="Exists('$(UiDist)\index.html')"
+          SourceFiles="@(UiFiles)"
+          DestinationFiles="@(UiFiles->'$(UiWwwroot)\%(RecursiveDir)%(Filename)%(Extension)')"
+          SkipUnchangedFiles="true" />
+  </Target>
+
+</Project>
