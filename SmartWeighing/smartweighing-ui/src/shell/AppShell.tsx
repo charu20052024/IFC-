@@ -24,6 +24,7 @@ import {
   IconWastage,
   IconReports,
   IconSettings,
+  IconScale,
 } from './icons'
 import { PAGES, PAGE_LABELS, PAGE_SUBTITLES, type PageKey } from './pages'
 import { DashboardPage } from './pages'
@@ -73,7 +74,9 @@ const AppShell = () => {
       <div className="shell-body">
         <Sidebar>
           <div className="sidebar-brand">
-            <span className="sidebar-brand-mark" aria-hidden />
+            <span className="sidebar-brand-mark" aria-hidden>
+              <IconScale />
+            </span>
             <span className="sidebar-brand-text">WeighPOS</span>
           </div>
           {NAV_GROUPS.map((group) => (

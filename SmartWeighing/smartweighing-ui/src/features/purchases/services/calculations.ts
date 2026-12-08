@@ -1,7 +1,8 @@
 /* ==========================================================================
    Growth Enzyme WeighPOS — Purchase Calculations
    Pure business logic: totals, tax, quantity comparison and validation.
-   No React, no side effects — safe to reuse from any service or component.
+   All money calculations use exact integer paise (BigInt) and midpoint-
+   away-from-zero rounding — never binary floating-point for financial totals.
    ========================================================================== */
 
 import type {
@@ -13,7 +14,64 @@ import type {
   QuantityStatus,
 } from '../types'
 
-export const round2 = (value: number): number => Math.round(value * 100) / 100
+const PAISE_PER_RUPEE = 100n
+const QTY_SCALE_DECIMALS = 6
+const QTY_SCALE = 1_000_000n
+const RATE_SCALE_DECIMALS = 4
+const RATE_SCALE = 1_000_000n // 100% * 10^4
+
+/** Divides `numerator / denominator` (`denominator > 0n`) rounding midpoint away from zero. */
+const roundDivHalfAwayFromZero = (numerator: bigint, denominator: bigint): bigint => {
+  if (denominator <= 0n) return 0n
+  const neg = numerator < 0n
+  const absNum = neg ? -numerator : numerator
+  const quot = absNum / denominator
+  const rem = absNum % denominator
+  const rounded = rem * 2n >= denominator ? quot + 1n : quot
+  return neg ? -rounded : rounded
+}
+
+/**
+ * Parses a finite JS number into an integer scaled by `10^decimals`,
+ * rounding midpoint away from zero from decimal digits rather than binary float.
+ */
+const toScaledBigInt = (value: number, decimals: number): bigint => {
+  if (!Number.isFinite(value) || value === 0) return 0n
+  const str = value.toString().trim()
+  const match = /^([+-]?)(\d+)(?:\.(\d+))?(?:[eE]([+-]?\d+))?$/.exec(str)
+  if (!match) return 0n
+
+  const sign = match[1] === '-' ? -1n : 1n
+  const intPart = match[2]
+  const fracPart = match[3] ?? ''
+  const exp = match[4] ? Number.parseInt(match[4], 10) : 0
+
+  const rawDigits = `${intPart}${fracPart}`
+  // Shift decimal point so target unit has `decimals` fractional places.
+  const shift = exp - fracPart.length + decimals
+
+  if (shift >= 0) {
+    const scaled = BigInt(rawDigits) * 10n ** BigInt(shift)
+    return sign * scaled
+  }
+
+  const divisor = 10n ** BigInt(-shift)
+  const scaled = roundDivHalfAwayFromZero(BigInt(rawDigits), divisor)
+  return sign * scaled
+}
+
+/** Converts a rupee amount into integer paise (midpoint away from zero). */
+export const rupeesToPaise = (rupees: number): number =>
+  Number(toScaledBigInt(rupees, 2))
+
+/** Converts integer paise into a rupee amount with 2-decimal precision. */
+export const paiseToRupees = (paise: number): number => {
+  if (!Number.isFinite(paise)) return 0
+  return Math.trunc(paise) / 100
+}
+
+export const round2 = (value: number): number =>
+  Number(toScaledBigInt(value, 2)) / Number(PAISE_PER_RUPEE)
 
 /** Parses a raw input string. Returns null when empty or not a finite number. */
 export const parseNumber = (raw: string): number | null => {
@@ -39,10 +97,109 @@ export interface ReceiptTotals {
   grandTotal: number
 }
 
+export interface LineTotalsPaise {
+  grossPaise: number
+  discountPaise: number
+  basePaise: number
+  taxPaise: number
+  lineTotalPaise: number
+}
+
+export interface ReceiptTotalsPaise {
+  subtotalPaise: number
+  discountPaise: number
+  taxablePaise: number
+  taxTotalPaise: number
+  grandTotalPaise: number
+}
+
 /**
- * Computes per-line totals and receipt totals.
- * Discount is allocated across lines proportionally to their net value,
- * then tax is applied per line at that line's rate.
+ * Exact integer-paise calculation for per-line and receipt totals.
+ * - Uses BigInt scaled integer arithmetic and midpoint-away-from-zero rounding.
+ * - Allocates invoice discount across lines via largest-remainder (Hamilton)
+ *   method so sum(lineDiscount) === discount and sum(lineBase) === taxable.
+ * - Computes grandTotal as exact sum of line totals so lines and grand total
+ *   always reconcile to the exact paisa.
+ */
+export const computeReceiptTotalsPaise = (
+  items: { receivedQty: number; unitCost: number; taxRate: number }[],
+  discount: number,
+  taxMode: TaxMode
+): { totals: ReceiptTotalsPaise; lines: LineTotalsPaise[] } => {
+  const grossList = items.map((item) => {
+    const qty = item.receivedQty > 0 ? toScaledBigInt(item.receivedQty, QTY_SCALE_DECIMALS) : 0n
+    const cost = item.unitCost > 0 ? toScaledBigInt(item.unitCost, 2) : 0n
+    return roundDivHalfAwayFromZero(qty * cost, QTY_SCALE)
+  })
+
+  const subtotalPaise = grossList.reduce((sum, g) => sum + g, 0n)
+  const rawDiscount = discount > 0 ? toScaledBigInt(discount, 2) : 0n
+  const discountPaise = rawDiscount > subtotalPaise ? subtotalPaise : rawDiscount
+  const taxablePaise = subtotalPaise - discountPaise
+
+  // Exact integer discount allocation across lines (largest remainder).
+  const lineDiscounts: bigint[] = new Array<bigint>(items.length).fill(0n)
+  if (subtotalPaise > 0n && discountPaise > 0n) {
+    const remainders = grossList.map((gross, index) => {
+      const exact = discountPaise * gross
+      lineDiscounts[index] = exact / subtotalPaise
+      return { index, rem: exact % subtotalPaise }
+    })
+    const allocated = lineDiscounts.reduce((sum, d) => sum + d, 0n)
+    let leftover = discountPaise - allocated
+    remainders.sort((a, b) => {
+      if (a.rem !== b.rem) return a.rem > b.rem ? -1 : 1
+      return a.index - b.index
+    })
+    for (let i = 0; i < remainders.length && leftover > 0n; i += 1) {
+      lineDiscounts[remainders[i].index] += 1n
+      leftover -= 1n
+    }
+  }
+
+  let taxTotalPaise = 0n
+  let grandTotalPaise = 0n
+
+  const lines: LineTotalsPaise[] = items.map((item, index) => {
+    const grossPaise = grossList[index]
+    const lineDiscountPaise = lineDiscounts[index]
+    const basePaise = grossPaise - lineDiscountPaise
+    const rateScaled = item.taxRate > 0 ? toScaledBigInt(item.taxRate, RATE_SCALE_DECIMALS) : 0n
+
+    const taxPaise =
+      taxMode === 'inclusive'
+        ? roundDivHalfAwayFromZero(basePaise * rateScaled, RATE_SCALE + rateScaled)
+        : roundDivHalfAwayFromZero(basePaise * rateScaled, RATE_SCALE)
+
+    const lineTotalPaise = taxMode === 'inclusive' ? basePaise : basePaise + taxPaise
+
+    taxTotalPaise += taxPaise
+    grandTotalPaise += lineTotalPaise
+
+    return {
+      grossPaise: Number(grossPaise),
+      discountPaise: Number(lineDiscountPaise),
+      basePaise: Number(basePaise),
+      taxPaise: Number(taxPaise),
+      lineTotalPaise: Number(lineTotalPaise),
+    }
+  })
+
+  return {
+    totals: {
+      subtotalPaise: Number(subtotalPaise),
+      discountPaise: Number(discountPaise),
+      taxablePaise: Number(taxablePaise),
+      taxTotalPaise: Number(taxTotalPaise),
+      grandTotalPaise: Number(grandTotalPaise),
+    },
+    lines,
+  }
+}
+
+/**
+ * Computes per-line totals and receipt totals (in rupees, backed by exact
+ * integer-paise arithmetic).
  * - exclusive: tax is added on top of the discounted base
  * - inclusive: tax is already inside the discounted base and extracted
  */
@@ -51,32 +208,19 @@ export const computeReceiptTotals = (
   discount: number,
   taxMode: TaxMode
 ): { totals: ReceiptTotals; lines: LineTotals[] } => {
-  const gross = items.map((item) => item.receivedQty * item.unitCost)
-  const subtotal = round2(gross.reduce((sum, value) => sum + value, 0))
-  const safeDiscount = round2(Math.min(Math.max(discount, 0), subtotal))
-  const taxable = round2(subtotal - safeDiscount)
-
-  let taxTotal = 0
-  const lines: LineTotals[] = items.map((item, index) => {
-    const share = subtotal > 0 ? gross[index] / subtotal : 0
-    const base = round2(gross[index] - safeDiscount * share)
-    const rate = Math.max(item.taxRate, 0)
-    const tax =
-      taxMode === 'inclusive'
-        ? round2((base * rate) / (100 + rate))
-        : round2((base * rate) / 100)
-    taxTotal += tax
-    const lineTotal = taxMode === 'inclusive' ? base : round2(base + tax)
-    return { lineTotal, taxAmount: tax }
-  })
-
-  taxTotal = round2(taxTotal)
-  const grandTotal =
-    taxMode === 'inclusive' ? taxable : round2(taxable + taxTotal)
-
+  const { totals, lines } = computeReceiptTotalsPaise(items, discount, taxMode)
   return {
-    totals: { subtotal, discount: safeDiscount, taxable, taxTotal, grandTotal },
-    lines,
+    totals: {
+      subtotal: paiseToRupees(totals.subtotalPaise),
+      discount: paiseToRupees(totals.discountPaise),
+      taxable: paiseToRupees(totals.taxablePaise),
+      taxTotal: paiseToRupees(totals.taxTotalPaise),
+      grandTotal: paiseToRupees(totals.grandTotalPaise),
+    },
+    lines: lines.map((line) => ({
+      lineTotal: paiseToRupees(line.lineTotalPaise),
+      taxAmount: paiseToRupees(line.taxPaise),
+    })),
   }
 }
 
@@ -91,8 +235,10 @@ export const quantityStatus = (
   return diff < 0 ? 'short' : 'excess'
 }
 
-export const quantityDiff = (orderedQty: number, receivedQty: number): number =>
-  round2(receivedQty - orderedQty)
+export const quantityDiff = (orderedQty: number, receivedQty: number): number => {
+  const diff = toScaledBigInt(receivedQty, 3) - toScaledBigInt(orderedQty, 3)
+  return Number(diff) / 1000
+}
 
 export const formatQtyDiff = (diff: number): string => {
   if (diff === 0) return '0'
@@ -138,26 +284,35 @@ export const validateReceipt = (
     summary.push('Add at least one product line')
   }
 
-  if (input.discount < 0) {
+  if (!Number.isFinite(input.discount) || input.discount < 0) {
     fieldErrors.discount = 'Discount cannot be negative'
     summary.push('Discount cannot be negative')
   }
 
   input.items.forEach((line, index) => {
     const label = `Line ${index + 1}`
-    if (line.orderedQty < 0) {
+    const productId = typeof line.productId === 'string' ? line.productId.trim() : ''
+    if (!productId) {
+      fieldErrors[`items.${index}.productId`] = `${label}: select a product`
+      summary.push(`${label}: select a product`)
+    } else if (ctx.productsById.size > 0 && !ctx.productsById.has(productId)) {
+      fieldErrors[`items.${index}.productId`] = `${label}: selected product does not exist`
+      summary.push(`${label}: selected product does not exist`)
+    }
+
+    if (!Number.isFinite(line.orderedQty) || line.orderedQty < 0) {
       fieldErrors[`items.${index}.orderedQty`] = `${label}: ordered quantity cannot be negative`
       summary.push(`${label}: ordered quantity cannot be negative`)
     }
-    if (line.receivedQty < 0) {
+    if (!Number.isFinite(line.receivedQty) || line.receivedQty < 0) {
       fieldErrors[`items.${index}.receivedQty`] = `${label}: received quantity cannot be negative`
       summary.push(`${label}: received quantity cannot be negative`)
     }
-    if (line.unitCost < 0) {
+    if (!Number.isFinite(line.unitCost) || line.unitCost < 0) {
       fieldErrors[`items.${index}.unitCost`] = `${label}: unit cost cannot be negative`
       summary.push(`${label}: unit cost cannot be negative`)
     }
-    if (line.taxRate < 0 || line.taxRate > 100) {
+    if (!Number.isFinite(line.taxRate) || line.taxRate < 0 || line.taxRate > 100) {
       fieldErrors[`items.${index}.taxRate`] = `${label}: tax must be between 0 and 100`
       summary.push(`${label}: tax must be between 0 and 100`)
     }
@@ -170,11 +325,11 @@ export const validateReceipt = (
     }
 
     if (ctx.mode === 'confirm') {
-      if (line.receivedQty <= 0) {
+      if (!Number.isFinite(line.receivedQty) || line.receivedQty <= 0) {
         fieldErrors[`items.${index}.receivedQty`] = `${label}: received quantity must be greater than 0`
         summary.push(`${label}: received quantity must be greater than 0`)
       }
-      const product = ctx.productsById.get(line.productId)
+      const product = productId ? ctx.productsById.get(productId) : undefined
       if (product?.expiryTracking && !line.expiryDate) {
         fieldErrors[`items.${index}.expiryDate`] = `${label}: expiry date is required for this product`
         summary.push(`${label}: expiry date is required for this product`)
@@ -182,12 +337,13 @@ export const validateReceipt = (
     }
   })
 
-  if (input.discount > 0 && ctx.mode === 'confirm') {
-    const net = input.items.reduce(
-      (sum, line) => sum + line.receivedQty * line.unitCost,
-      0
-    )
-    if (input.discount > net) {
+  if (Number.isFinite(input.discount) && input.discount > 0 && ctx.mode === 'confirm') {
+    const netPaise = input.items.reduce((sum, line) => {
+      const qty = line.receivedQty > 0 ? toScaledBigInt(line.receivedQty, QTY_SCALE_DECIMALS) : 0n
+      const cost = line.unitCost > 0 ? toScaledBigInt(line.unitCost, 2) : 0n
+      return sum + roundDivHalfAwayFromZero(qty * cost, QTY_SCALE)
+    }, 0n)
+    if (toScaledBigInt(input.discount, 2) > netPaise) {
       fieldErrors.discount = 'Discount cannot exceed the receipt net amount'
       summary.push('Discount cannot exceed the receipt net amount')
     }
@@ -203,10 +359,11 @@ export const computeReturnableLines = (
 ): ReturnableLine[] =>
   receipt.items.map((item) => {
     const returnedQty = returnedQtyByItem.get(item.id) ?? 0
+    const remaining = toScaledBigInt(item.receivedQty, 3) - toScaledBigInt(returnedQty, 3)
     return {
       item,
       returnedQty,
-      returnableQty: Math.max(0, Math.round((item.receivedQty - returnedQty) * 1000) / 1000),
+      returnableQty: remaining > 0n ? Number(remaining) / 1000 : 0,
     }
   })
 
@@ -223,8 +380,16 @@ export const validateReturn = (
     summary.push('Enter a return reason')
   }
 
-  const selected = lines.filter((line) => line.quantity > 0)
-  if (selected.length === 0) {
+  const hasInvalidOrNegative = lines.some(
+    (line) => !Number.isFinite(line.quantity) || line.quantity < 0
+  )
+  if (hasInvalidOrNegative) {
+    fieldErrors.lines = 'Return quantities cannot be negative'
+    summary.push('Return quantities cannot be negative')
+  }
+
+  const selected = lines.filter((line) => Number.isFinite(line.quantity) && line.quantity > 0)
+  if (selected.length === 0 && !hasInvalidOrNegative) {
     fieldErrors.lines = 'Enter a return quantity for at least one product'
     summary.push('Enter a return quantity for at least one product')
   }
@@ -233,12 +398,7 @@ export const validateReturn = (
   selected.forEach((line) => {
     const entry = byId.get(line.receiptItemId)
     if (!entry) return
-    if (line.quantity < 0) {
-      fieldErrors.lines = 'Return quantities cannot be negative'
-      summary.push('Return quantities cannot be negative')
-      return
-    }
-    if (line.quantity > entry.returnableQty) {
+    if (toScaledBigInt(line.quantity, 3) > toScaledBigInt(entry.returnableQty, 3)) {
       fieldErrors[`line.${line.receiptItemId}`] =
         `${entry.item.productName}: return quantity exceeds the returnable ${entry.returnableQty} ${entry.item.unit}`
       summary.push(

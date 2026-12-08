@@ -47,10 +47,10 @@ export const IconInventory = () => (
 
 export const IconPurchases = () => (
   <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
-    <path d="M1 13h4l1 9H2zM7 13h6l1 9H7z" />
-    <circle cx="3.5" cy="14.5" r="1" />
-    <circle cx="8.5" cy="14.5" r="1" />
-    <path d="M1 5h12v6H1z" />
+    <path d="M2 5h12l-1.5 6.5h-9L2 5z" />
+    <path d="M5 5V3.5a3 3 0 0 1 6 0V5" />
+    <circle cx="5.5" cy="14" r="1" />
+    <circle cx="11.5" cy="14" r="1" />
   </svg>
 )
 
@@ -94,11 +94,9 @@ export const IconReports = () => (
 
 export const IconHardware = () => (
   <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
-    <path d="M5 12v-4a2 2 0 0 1 2-2h2a2 2 0 0 1 2 2v4" />
-    <path d="M7 20V12" />
-    <path d="M9 20V12" />
-    <path d="M4 16h8" />
-    <circle cx="8" cy="20" r="1" />
+    <path d="M5 8V5a3 3 0 0 1 6 0v3" />
+    <rect x="3" y="8" width="10" height="5" rx="1" />
+    <path d="M6 13v1.5M10 13v1.5" />
   </svg>
 )
 
