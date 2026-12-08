@@ -1,0 +1,942 @@
+using System.Globalization;
+using System.Numerics;
+using System.Text.Json.Nodes;
+using Microsoft.Data.Sqlite;
+
+namespace SmartWeighing.Desktop.Data;
+
+public sealed record SupplierRecord(
+    string Id,
+    string Code,
+    string Name,
+    string? Gstin,
+    string? Phone,
+    string? City,
+    bool IsActive,
+    string CreatedAt,
+    string UpdatedAt);
+
+public sealed record SupplierInput(
+    string? Id,
+    string Code,
+    string Name,
+    string? Gstin = null,
+    string? Phone = null,
+    string? City = null,
+    bool IsActive = true);
+
+public sealed record PurchaseLineInput(
+    string ProductId,
+    long OrderedQtyMicros,
+    long ReceivedQtyMicros,
+    long UnitCostPaise,
+    long TaxRateScaled,
+    string BatchNumber = "",
+    string ExpiryDate = "");
+
+public sealed record PurchaseDraftInput(
+    string? Id,
+    string SupplierId,
+    string SupplierInvoiceNo,
+    string InvoiceDate,
+    string ReceivedDate,
+    string PurchaseOrderRef,
+    string Notes,
+    string TaxMode,
+    long DiscountPaise,
+    IReadOnlyList<PurchaseLineInput> Items);
+
+public sealed record PurchaseLineRecord(
+    string Id,
+    int LineIndex,
+    string ProductId,
+    string ProductName,
+    string Sku,
+    string Unit,
+    long OrderedQtyMicros,
+    long ReceivedQtyMicros,
+    long UnitCostPaise,
+    long TaxRateScaled,
+    string BatchNumber,
+    string ExpiryDate,
+    long TaxAmountPaise,
+    long LineTotalPaise);
+
+public sealed record PurchaseReceiptRecord(
+    string Id,
+    string ReceiptNumber,
+    string SupplierId,
+    string SupplierName,
+    string SupplierInvoiceNo,
+    string InvoiceDate,
+    string ReceivedDate,
+    string PurchaseOrderRef,
+    string Notes,
+    string TaxMode,
+    long DiscountPaise,
+    string Status,
+    IReadOnlyList<PurchaseLineRecord> Items,
+    long SubtotalPaise,
+    long TaxTotalPaise,
+    long GrandTotalPaise,
+    string CreatedAt,
+    string UpdatedAt,
+    string? CancelledAt);
+
+public sealed record PurchaseFilter(
+    string? Search = null,
+    string? Status = null,
+    string? SupplierId = null,
+    string? DateFrom = null,
+    string? DateTo = null);
+
+/// <summary>
+/// SQLite store for suppliers, purchase receipt headers, and purchase receipt lines.
+/// Uses exact integer paise (1 INR = 100 paise) and integer micro-units
+/// (1,000,000 = 1 base unit; milligrams when unit is kg).
+/// Draft-only slice: does not mark receipts as received or touch inventory.
+/// </summary>
+public sealed class PurchaseStore
+{
+    public const long QtyMicrosPerUnit = 1_000_000L;
+    public const long TaxRateScale = 1_000_000L; // 100% * 10^4
+
+    private readonly SqliteDatabase _db;
+
+    public PurchaseStore(SqliteDatabase db)
+    {
+        _db = db ?? throw new ArgumentNullException(nameof(db));
+
+        lock (_db.Gate)
+        {
+            EnsureSchema(_db.Connection);
+            _db.RecordMigration("002_purchases_draft_schema");
+        }
+    }
+
+    public static long RupeesToPaise(decimal rupees) =>
+        checked((long)decimal.Round(rupees * 100m, 0, MidpointRounding.AwayFromZero));
+
+    public static long QtyToMicros(decimal qty) =>
+        checked((long)decimal.Round(qty * QtyMicrosPerUnit, 0, MidpointRounding.AwayFromZero));
+
+    public static long TaxPercentToScaled(decimal percent) =>
+        checked((long)decimal.Round(percent * 10_000m, 0, MidpointRounding.AwayFromZero));
+
+    public static long RoundDivHalfAwayFromZero(BigInteger numerator, BigInteger denominator)
+    {
+        if (denominator <= 0)
+            throw new ArgumentOutOfRangeException(nameof(denominator));
+
+        var neg = numerator < 0;
+        var absNum = neg ? -numerator : numerator;
+        var quot = BigInteger.DivRem(absNum, denominator, out var rem);
+        if (rem * 2 >= denominator) quot += 1;
+        return checked((long)(neg ? -quot : quot));
+    }
+
+    private static void EnsureSchema(SqliteConnection conn)
+    {
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText =
+            """
+            CREATE TABLE IF NOT EXISTS meta (
+              key   TEXT PRIMARY KEY,
+              value TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS suppliers (
+              id         TEXT PRIMARY KEY,
+              code       TEXT NOT NULL UNIQUE COLLATE NOCASE,
+              name       TEXT NOT NULL,
+              gstin      TEXT,
+              phone      TEXT,
+              city       TEXT,
+              is_active  INTEGER NOT NULL DEFAULT 1 CHECK (is_active IN (0, 1)),
+              created_at TEXT NOT NULL,
+              updated_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS ix_suppliers_name ON suppliers(name COLLATE NOCASE);
+
+            CREATE TABLE IF NOT EXISTS purchases (
+              id                  TEXT PRIMARY KEY,
+              receipt_number      TEXT NOT NULL UNIQUE,
+              supplier_id         TEXT NOT NULL REFERENCES suppliers(id),
+              supplier_invoice_no TEXT NOT NULL DEFAULT '',
+              invoice_date        TEXT NOT NULL,
+              received_date       TEXT NOT NULL,
+              purchase_order_ref  TEXT NOT NULL DEFAULT '',
+              notes               TEXT NOT NULL DEFAULT '',
+              tax_mode            TEXT NOT NULL CHECK (tax_mode IN ('inclusive', 'exclusive')),
+              discount_paise      INTEGER NOT NULL DEFAULT 0 CHECK (discount_paise >= 0),
+              status              TEXT NOT NULL CHECK (status IN ('draft', 'received', 'cancelled')),
+              subtotal_paise      INTEGER NOT NULL DEFAULT 0 CHECK (subtotal_paise >= 0),
+              tax_total_paise     INTEGER NOT NULL DEFAULT 0 CHECK (tax_total_paise >= 0),
+              grand_total_paise   INTEGER NOT NULL DEFAULT 0 CHECK (grand_total_paise >= 0),
+              created_at          TEXT NOT NULL,
+              updated_at          TEXT NOT NULL,
+              cancelled_at        TEXT
+            );
+            CREATE INDEX IF NOT EXISTS ix_purchases_supplier ON purchases(supplier_id);
+            CREATE INDEX IF NOT EXISTS ix_purchases_status_date ON purchases(status, received_date);
+
+            CREATE TABLE IF NOT EXISTS purchase_lines (
+              id                  TEXT PRIMARY KEY,
+              purchase_id         TEXT NOT NULL REFERENCES purchases(id) ON DELETE CASCADE,
+              line_index          INTEGER NOT NULL CHECK (line_index >= 0),
+              product_id          TEXT NOT NULL REFERENCES products(id),
+              product_name        TEXT NOT NULL,
+              sku                 TEXT NOT NULL,
+              unit                TEXT NOT NULL,
+              ordered_qty_micros  INTEGER NOT NULL CHECK (ordered_qty_micros >= 0),
+              received_qty_micros INTEGER NOT NULL CHECK (received_qty_micros >= 0),
+              unit_cost_paise     INTEGER NOT NULL CHECK (unit_cost_paise >= 0),
+              tax_rate_bps        INTEGER NOT NULL CHECK (tax_rate_bps >= 0 AND tax_rate_bps <= 1000000),
+              batch_number        TEXT NOT NULL DEFAULT '',
+              expiry_date         TEXT NOT NULL DEFAULT '',
+              tax_amount_paise    INTEGER NOT NULL CHECK (tax_amount_paise >= 0),
+              line_total_paise    INTEGER NOT NULL CHECK (line_total_paise >= 0),
+              UNIQUE (purchase_id, line_index)
+            );
+            CREATE INDEX IF NOT EXISTS ix_purchase_lines_purchase ON purchase_lines(purchase_id);
+            CREATE INDEX IF NOT EXISTS ix_purchase_lines_product ON purchase_lines(product_id);
+            """;
+        cmd.ExecuteNonQuery();
+    }
+
+    public SupplierRecord SaveSupplier(SupplierInput input)
+    {
+        ArgumentNullException.ThrowIfNull(input);
+        var code = input.Code?.Trim() ?? string.Empty;
+        var name = input.Name?.Trim() ?? string.Empty;
+        if (code.Length == 0) throw new InvalidOperationException("INVALID_SUPPLIER:Supplier code is required");
+        if (name.Length == 0) throw new InvalidOperationException("INVALID_SUPPLIER:Supplier name is required");
+
+        return _db.Write((conn, tx) =>
+        {
+            var now = DateTimeOffset.UtcNow.ToString("O");
+            var isCreate = string.IsNullOrWhiteSpace(input.Id);
+            var id = isCreate ? "sup-" + Guid.NewGuid().ToString("N")[..12] : input.Id!.Trim();
+            string createdAt;
+
+            if (isCreate)
+            {
+                createdAt = now;
+                using var ins = conn.CreateCommand();
+                ins.Transaction = tx;
+                ins.CommandText =
+                    """
+                    INSERT INTO suppliers (id, code, name, gstin, phone, city, is_active, created_at, updated_at)
+                    VALUES ($id, $code, $name, $gstin, $phone, $city, $active, $created, $updated);
+                    """;
+                BindSupplier(ins, id, code, name, input, createdAt, now);
+                try
+                {
+                    ins.ExecuteNonQuery();
+                }
+                catch (SqliteException ex) when (ex.SqliteErrorCode == 19)
+                {
+                    throw new InvalidOperationException("DUPLICATE_SUPPLIER_CODE");
+                }
+            }
+            else
+            {
+                using var get = conn.CreateCommand();
+                get.Transaction = tx;
+                get.CommandText = "SELECT created_at FROM suppliers WHERE id = $id;";
+                get.Parameters.AddWithValue("$id", id);
+                createdAt = get.ExecuteScalar() as string
+                    ?? throw new InvalidOperationException("SUPPLIER_NOT_FOUND");
+
+                using var upd = conn.CreateCommand();
+                upd.Transaction = tx;
+                upd.CommandText =
+                    """
+                    UPDATE suppliers SET
+                      code = $code, name = $name, gstin = $gstin, phone = $phone,
+                      city = $city, is_active = $active, updated_at = $updated
+                    WHERE id = $id;
+                    """;
+                BindSupplier(upd, id, code, name, input, createdAt, now);
+                try
+                {
+                    upd.ExecuteNonQuery();
+                }
+                catch (SqliteException ex) when (ex.SqliteErrorCode == 19)
+                {
+                    throw new InvalidOperationException("DUPLICATE_SUPPLIER_CODE");
+                }
+            }
+
+            return new SupplierRecord(
+                id,
+                code,
+                name,
+                NullIfEmpty(input.Gstin),
+                NullIfEmpty(input.Phone),
+                NullIfEmpty(input.City),
+                input.IsActive,
+                createdAt,
+                now);
+        });
+    }
+
+    public IReadOnlyList<SupplierRecord> ListSuppliers() =>
+        _db.Read(conn =>
+        {
+            var list = new List<SupplierRecord>();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText =
+                """
+                SELECT id, code, name, gstin, phone, city, is_active, created_at, updated_at
+                FROM suppliers
+                ORDER BY name COLLATE NOCASE;
+                """;
+            using var r = cmd.ExecuteReader();
+            while (r.Read())
+            {
+                list.Add(ReadSupplier(r));
+            }
+            return list;
+        });
+
+    public SupplierRecord? GetSupplier(string id) =>
+        _db.Read(conn =>
+        {
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText =
+                """
+                SELECT id, code, name, gstin, phone, city, is_active, created_at, updated_at
+                FROM suppliers
+                WHERE id = $id;
+                """;
+            cmd.Parameters.AddWithValue("$id", id);
+            using var r = cmd.ExecuteReader();
+            return r.Read() ? ReadSupplier(r) : null;
+        });
+
+    public PurchaseReceiptRecord SaveDraft(PurchaseDraftInput input)
+    {
+        ArgumentNullException.ThrowIfNull(input);
+        ValidateDraftInput(input);
+
+        return _db.Write((conn, tx) =>
+        {
+            var supplierId = input.SupplierId.Trim();
+            var supplierName = ReadSupplierName(conn, tx, supplierId)
+                ?? throw new InvalidOperationException("SUPPLIER_NOT_FOUND");
+
+            var snapshots = ResolveProductSnapshots(conn, tx, input.Items);
+            var (subtotalPaise, discountPaise, taxTotalPaise, grandTotalPaise, lineComputed) =
+                ComputeTotalsPaise(input.Items, input.DiscountPaise, input.TaxMode);
+
+            var now = DateTimeOffset.UtcNow.ToString("O");
+            var isCreate = string.IsNullOrWhiteSpace(input.Id);
+            string id;
+            string receiptNumber;
+            string createdAt;
+
+            if (isCreate)
+            {
+                id = "grn-" + Guid.NewGuid().ToString("N")[..12];
+                receiptNumber = NextReceiptNumber(conn, tx);
+                createdAt = now;
+
+                using var ins = conn.CreateCommand();
+                ins.Transaction = tx;
+                ins.CommandText =
+                    """
+                    INSERT INTO purchases (
+                      id, receipt_number, supplier_id, supplier_invoice_no,
+                      invoice_date, received_date, purchase_order_ref, notes,
+                      tax_mode, discount_paise, status,
+                      subtotal_paise, tax_total_paise, grand_total_paise,
+                      created_at, updated_at, cancelled_at
+                    ) VALUES (
+                      $id, $num, $sup, $invNo,
+                      $invDate, $recDate, $poRef, $notes,
+                      $taxMode, $disc, 'draft',
+                      $sub, $taxTot, $grand,
+                      $created, $updated, NULL
+                    );
+                    """;
+                BindHeader(ins, id, receiptNumber, supplierId, input, discountPaise,
+                    subtotalPaise, taxTotalPaise, grandTotalPaise, createdAt, now);
+                ins.ExecuteNonQuery();
+            }
+            else
+            {
+                id = input.Id!.Trim();
+                using var check = conn.CreateCommand();
+                check.Transaction = tx;
+                check.CommandText =
+                    "SELECT receipt_number, status, created_at FROM purchases WHERE id = $id;";
+                check.Parameters.AddWithValue("$id", id);
+                using var r = check.ExecuteReader();
+                if (!r.Read())
+                    throw new InvalidOperationException("RECEIPT_NOT_FOUND");
+
+                receiptNumber = r.GetString(0);
+                var status = r.GetString(1);
+                createdAt = r.GetString(2);
+                if (!string.Equals(status, "draft", StringComparison.Ordinal))
+                    throw new InvalidOperationException($"INVALID_STATUS:Cannot edit a {status} purchase receipt");
+
+                r.Close();
+
+                using var upd = conn.CreateCommand();
+                upd.Transaction = tx;
+                upd.CommandText =
+                    """
+                    UPDATE purchases SET
+                      supplier_id = $sup,
+                      supplier_invoice_no = $invNo,
+                      invoice_date = $invDate,
+                      received_date = $recDate,
+                      purchase_order_ref = $poRef,
+                      notes = $notes,
+                      tax_mode = $taxMode,
+                      discount_paise = $disc,
+                      subtotal_paise = $sub,
+                      tax_total_paise = $taxTot,
+                      grand_total_paise = $grand,
+                      updated_at = $updated
+                    WHERE id = $id;
+                    """;
+                BindHeader(upd, id, receiptNumber, supplierId, input, discountPaise,
+                    subtotalPaise, taxTotalPaise, grandTotalPaise, createdAt, now);
+                upd.ExecuteNonQuery();
+
+                using var delLines = conn.CreateCommand();
+                delLines.Transaction = tx;
+                delLines.CommandText = "DELETE FROM purchase_lines WHERE purchase_id = $pid;";
+                delLines.Parameters.AddWithValue("$pid", id);
+                delLines.ExecuteNonQuery();
+            }
+
+            var lineRecords = new List<PurchaseLineRecord>(input.Items.Count);
+            for (var i = 0; i < input.Items.Count; i++)
+            {
+                var lineInput = input.Items[i];
+                var snap = snapshots[i];
+                var (taxPaise, totalPaise) = lineComputed[i];
+                var lineId = $"{id}-line-{i + 1}";
+                var batch = lineInput.BatchNumber?.Trim() ?? string.Empty;
+                var expiry = lineInput.ExpiryDate?.Trim() ?? string.Empty;
+
+                using var insLine = conn.CreateCommand();
+                insLine.Transaction = tx;
+                insLine.CommandText =
+                    """
+                    INSERT INTO purchase_lines (
+                      id, purchase_id, line_index, product_id, product_name, sku, unit,
+                      ordered_qty_micros, received_qty_micros, unit_cost_paise, tax_rate_bps,
+                      batch_number, expiry_date, tax_amount_paise, line_total_paise
+                    ) VALUES (
+                      $id, $pid, $idx, $prodId, $prodName, $sku, $unit,
+                      $ord, $rec, $cost, $rate,
+                      $batch, $exp, $tax, $tot
+                    );
+                    """;
+                insLine.Parameters.AddWithValue("$id", lineId);
+                insLine.Parameters.AddWithValue("$pid", id);
+                insLine.Parameters.AddWithValue("$idx", i);
+                insLine.Parameters.AddWithValue("$prodId", snap.Id);
+                insLine.Parameters.AddWithValue("$prodName", snap.Name);
+                insLine.Parameters.AddWithValue("$sku", snap.Sku);
+                insLine.Parameters.AddWithValue("$unit", snap.Unit);
+                insLine.Parameters.AddWithValue("$ord", lineInput.OrderedQtyMicros);
+                insLine.Parameters.AddWithValue("$rec", lineInput.ReceivedQtyMicros);
+                insLine.Parameters.AddWithValue("$cost", lineInput.UnitCostPaise);
+                insLine.Parameters.AddWithValue("$rate", lineInput.TaxRateScaled);
+                insLine.Parameters.AddWithValue("$batch", batch);
+                insLine.Parameters.AddWithValue("$exp", expiry);
+                insLine.Parameters.AddWithValue("$tax", taxPaise);
+                insLine.Parameters.AddWithValue("$tot", totalPaise);
+                insLine.ExecuteNonQuery();
+
+                lineRecords.Add(new PurchaseLineRecord(
+                    lineId,
+                    i,
+                    snap.Id,
+                    snap.Name,
+                    snap.Sku,
+                    snap.Unit,
+                    lineInput.OrderedQtyMicros,
+                    lineInput.ReceivedQtyMicros,
+                    lineInput.UnitCostPaise,
+                    lineInput.TaxRateScaled,
+                    batch,
+                    expiry,
+                    taxPaise,
+                    totalPaise));
+            }
+
+            return new PurchaseReceiptRecord(
+                id,
+                receiptNumber,
+                supplierId,
+                supplierName,
+                input.SupplierInvoiceNo.Trim(),
+                input.InvoiceDate,
+                input.ReceivedDate,
+                input.PurchaseOrderRef.Trim(),
+                input.Notes.Trim(),
+                input.TaxMode,
+                discountPaise,
+                "draft",
+                lineRecords,
+                subtotalPaise,
+                taxTotalPaise,
+                grandTotalPaise,
+                createdAt,
+                now,
+                null);
+        });
+    }
+
+    public PurchaseReceiptRecord CancelDraft(string id)
+    {
+        if (string.IsNullOrWhiteSpace(id))
+            throw new InvalidOperationException("RECEIPT_NOT_FOUND");
+
+        return _db.Write((conn, tx) =>
+        {
+            using var check = conn.CreateCommand();
+            check.Transaction = tx;
+            check.CommandText = "SELECT status FROM purchases WHERE id = $id;";
+            check.Parameters.AddWithValue("$id", id.Trim());
+            var status = check.ExecuteScalar() as string
+                ?? throw new InvalidOperationException("RECEIPT_NOT_FOUND");
+
+            if (!string.Equals(status, "draft", StringComparison.Ordinal))
+                throw new InvalidOperationException($"INVALID_STATUS:Only draft receipts can be cancelled (current status: {status})");
+
+            var now = DateTimeOffset.UtcNow.ToString("O");
+            using var upd = conn.CreateCommand();
+            upd.Transaction = tx;
+            upd.CommandText =
+                """
+                UPDATE purchases
+                SET status = 'cancelled', cancelled_at = $now, updated_at = $now
+                WHERE id = $id;
+                """;
+            upd.Parameters.AddWithValue("$now", now);
+            upd.Parameters.AddWithValue("$id", id.Trim());
+            upd.ExecuteNonQuery();
+
+            return ReadReceipt(conn, tx, id.Trim())!;
+        });
+    }
+
+    public PurchaseReceiptRecord? Get(string id)
+    {
+        if (string.IsNullOrWhiteSpace(id)) return null;
+        return _db.Read(conn => ReadReceipt(conn, null, id.Trim()));
+    }
+
+    public IReadOnlyList<PurchaseReceiptRecord> List(PurchaseFilter? filter = null) =>
+        _db.Read(conn =>
+        {
+            var conditions = new List<string>();
+            using var cmd = conn.CreateCommand();
+
+            if (!string.IsNullOrWhiteSpace(filter?.Status) &&
+                !string.Equals(filter.Status, "all", StringComparison.OrdinalIgnoreCase))
+            {
+                conditions.Add("p.status = $status");
+                cmd.Parameters.AddWithValue("$status", filter.Status.Trim());
+            }
+
+            if (!string.IsNullOrWhiteSpace(filter?.SupplierId))
+            {
+                conditions.Add("p.supplier_id = $sup");
+                cmd.Parameters.AddWithValue("$sup", filter.SupplierId.Trim());
+            }
+
+            if (!string.IsNullOrWhiteSpace(filter?.DateFrom))
+            {
+                conditions.Add("p.received_date >= $from");
+                cmd.Parameters.AddWithValue("$from", filter.DateFrom.Trim());
+            }
+
+            if (!string.IsNullOrWhiteSpace(filter?.DateTo))
+            {
+                conditions.Add("p.received_date <= $to");
+                cmd.Parameters.AddWithValue("$to", filter.DateTo.Trim());
+            }
+
+            if (!string.IsNullOrWhiteSpace(filter?.Search))
+            {
+                conditions.Add(
+                    "(p.receipt_number LIKE $q OR p.supplier_invoice_no LIKE $q OR s.name LIKE $q)");
+                cmd.Parameters.AddWithValue("$q", $"%{filter.Search.Trim()}%");
+            }
+
+            var where = conditions.Count > 0 ? "WHERE " + string.Join(" AND ", conditions) : string.Empty;
+            cmd.CommandText =
+                $"""
+                SELECT p.id
+                FROM purchases p
+                JOIN suppliers s ON s.id = p.supplier_id
+                {where}
+                ORDER BY p.created_at DESC, p.receipt_number DESC;
+                """;
+
+            var ids = new List<string>();
+            using (var r = cmd.ExecuteReader())
+            {
+                while (r.Read()) ids.Add(r.GetString(0));
+            }
+
+            var results = new List<PurchaseReceiptRecord>(ids.Count);
+            foreach (var id in ids)
+            {
+                var rec = ReadReceipt(conn, null, id);
+                if (rec is not null) results.Add(rec);
+            }
+            return results;
+        });
+
+    private static void ValidateDraftInput(PurchaseDraftInput input)
+    {
+        if (string.IsNullOrWhiteSpace(input.SupplierId))
+            throw new InvalidOperationException("INVALID_SUPPLIER:Select a supplier");
+
+        if (!IsValidDate(input.InvoiceDate))
+            throw new InvalidOperationException("INVALID_DATE:Invoice date is required");
+
+        if (!IsValidDate(input.ReceivedDate))
+            throw new InvalidOperationException("INVALID_DATE:Received date is required");
+
+        if (input.TaxMode is not ("inclusive" or "exclusive"))
+            throw new InvalidOperationException("INVALID_TAX_MODE:Tax mode must be inclusive or exclusive");
+
+        if (input.DiscountPaise < 0)
+            throw new InvalidOperationException("NEGATIVE_DISCOUNT:Discount cannot be negative");
+
+        if (input.Items is null || input.Items.Count == 0)
+            throw new InvalidOperationException("EMPTY_ITEMS:Add at least one product line");
+
+        for (var i = 0; i < input.Items.Count; i++)
+        {
+            var line = input.Items[i];
+            if (string.IsNullOrWhiteSpace(line.ProductId))
+                throw new InvalidOperationException($"INVALID_PRODUCT:Line {i + 1} requires a product");
+            if (line.OrderedQtyMicros < 0)
+                throw new InvalidOperationException($"INVALID_QUANTITY:Line {i + 1} ordered quantity cannot be negative");
+            if (line.ReceivedQtyMicros < 0)
+                throw new InvalidOperationException($"INVALID_QUANTITY:Line {i + 1} received quantity cannot be negative");
+            if (line.UnitCostPaise < 0)
+                throw new InvalidOperationException($"INVALID_COST:Line {i + 1} unit cost cannot be negative");
+            if (line.TaxRateScaled < 0 || line.TaxRateScaled > TaxRateScale)
+                throw new InvalidOperationException($"INVALID_TAX_RATE:Line {i + 1} tax rate must be between 0% and 100%");
+            if (!string.IsNullOrWhiteSpace(line.ExpiryDate) && !IsValidDate(line.ExpiryDate))
+                throw new InvalidOperationException($"INVALID_EXPIRY_DATE:Line {i + 1} expiry date is invalid");
+        }
+    }
+
+    private static bool IsValidDate(string? value) =>
+        !string.IsNullOrWhiteSpace(value) &&
+        DateOnly.TryParseExact(
+            value.Trim(),
+            "yyyy-MM-dd",
+            CultureInfo.InvariantCulture,
+            DateTimeStyles.None,
+            out _);
+
+    private static string? ReadSupplierName(SqliteConnection conn, SqliteTransaction tx, string supplierId)
+    {
+        using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = "SELECT name FROM suppliers WHERE id = $id;";
+        cmd.Parameters.AddWithValue("$id", supplierId);
+        return cmd.ExecuteScalar() as string;
+    }
+
+    private sealed record ProductSnapshot(string Id, string Name, string Sku, string Unit);
+
+    private static List<ProductSnapshot> ResolveProductSnapshots(
+        SqliteConnection conn,
+        SqliteTransaction tx,
+        IReadOnlyList<PurchaseLineInput> items)
+    {
+        var result = new List<ProductSnapshot>(items.Count);
+        foreach (var item in items)
+        {
+            var pid = item.ProductId.Trim();
+            using var cmd = conn.CreateCommand();
+            cmd.Transaction = tx;
+            cmd.CommandText = "SELECT id, name_en, sku, data FROM products WHERE id = $id;";
+            cmd.Parameters.AddWithValue("$id", pid);
+            using var r = cmd.ExecuteReader();
+            if (!r.Read())
+                throw new InvalidOperationException($"PRODUCT_NOT_FOUND:{pid}");
+
+            var id = r.GetString(0);
+            var name = r.GetString(1);
+            var sku = r.GetString(2);
+            var dataJson = r.GetString(3);
+            var unit = "kg";
+            try
+            {
+                if (JsonNode.Parse(dataJson) is JsonObject obj &&
+                    obj["unit"]?.GetValue<string>() is { Length: > 0 } u)
+                {
+                    unit = u;
+                }
+            }
+            catch
+            {
+                // Keep default unit when product JSON lacks unit.
+            }
+            result.Add(new ProductSnapshot(id, name, sku, unit));
+        }
+        return result;
+    }
+
+    private static (
+        long SubtotalPaise,
+        long DiscountPaise,
+        long TaxTotalPaise,
+        long GrandTotalPaise,
+        List<(long TaxPaise, long LineTotalPaise)> Lines)
+        ComputeTotalsPaise(
+            IReadOnlyList<PurchaseLineInput> items,
+            long requestedDiscountPaise,
+            string taxMode)
+    {
+        var grossList = new long[items.Count];
+        long subtotalPaise = 0;
+
+        for (var i = 0; i < items.Count; i++)
+        {
+            var item = items[i];
+            var gross = RoundDivHalfAwayFromZero(
+                (BigInteger)item.ReceivedQtyMicros * item.UnitCostPaise,
+                QtyMicrosPerUnit);
+            grossList[i] = gross;
+            subtotalPaise = checked(subtotalPaise + gross);
+        }
+
+        var discountPaise = Math.Min(Math.Max(requestedDiscountPaise, 0), subtotalPaise);
+        var lineDiscounts = new long[items.Count];
+
+        if (subtotalPaise > 0 && discountPaise > 0)
+        {
+            var remainders = new (int Index, BigInteger Rem)[items.Count];
+            long allocated = 0;
+            for (var i = 0; i < items.Count; i++)
+            {
+                var exact = (BigInteger)discountPaise * grossList[i];
+                var share = (long)BigInteger.DivRem(exact, subtotalPaise, out var rem);
+                lineDiscounts[i] = share;
+                allocated += share;
+                remainders[i] = (i, rem);
+            }
+
+            var leftover = discountPaise - allocated;
+            Array.Sort(remainders, (a, b) =>
+            {
+                var cmp = b.Rem.CompareTo(a.Rem);
+                return cmp != 0 ? cmp : a.Index.CompareTo(b.Index);
+            });
+
+            for (var i = 0; i < remainders.Length && leftover > 0; i++)
+            {
+                lineDiscounts[remainders[i].Index] += 1;
+                leftover -= 1;
+            }
+        }
+
+        long taxTotalPaise = 0;
+        long grandTotalPaise = 0;
+        var lineResults = new List<(long TaxPaise, long LineTotalPaise)>(items.Count);
+
+        for (var i = 0; i < items.Count; i++)
+        {
+            var basePaise = grossList[i] - lineDiscounts[i];
+            var rateScaled = items[i].TaxRateScaled;
+            var taxPaise = taxMode == "inclusive"
+                ? RoundDivHalfAwayFromZero((BigInteger)basePaise * rateScaled, TaxRateScale + rateScaled)
+                : RoundDivHalfAwayFromZero((BigInteger)basePaise * rateScaled, TaxRateScale);
+
+            var lineTotalPaise = taxMode == "inclusive" ? basePaise : checked(basePaise + taxPaise);
+            taxTotalPaise = checked(taxTotalPaise + taxPaise);
+            grandTotalPaise = checked(grandTotalPaise + lineTotalPaise);
+            lineResults.Add((taxPaise, lineTotalPaise));
+        }
+
+        return (subtotalPaise, discountPaise, taxTotalPaise, grandTotalPaise, lineResults);
+    }
+
+    private static string NextReceiptNumber(SqliteConnection conn, SqliteTransaction tx)
+    {
+        using var get = conn.CreateCommand();
+        get.Transaction = tx;
+        get.CommandText = "SELECT value FROM meta WHERE key = 'purchase_seq';";
+        var raw = get.ExecuteScalar() as string;
+        var current = raw is not null && int.TryParse(raw, out var n) ? n : 0;
+        var next = current + 1;
+
+        using var set = conn.CreateCommand();
+        set.Transaction = tx;
+        set.CommandText =
+            "INSERT INTO meta (key, value) VALUES ('purchase_seq', $v) " +
+            "ON CONFLICT(key) DO UPDATE SET value = $v;";
+        set.Parameters.AddWithValue("$v", next.ToString(CultureInfo.InvariantCulture));
+        set.ExecuteNonQuery();
+
+        return $"GRN-{next:D4}";
+    }
+
+    private static PurchaseReceiptRecord? ReadReceipt(
+        SqliteConnection conn,
+        SqliteTransaction? tx,
+        string id)
+    {
+        using var cmd = conn.CreateCommand();
+        if (tx is not null) cmd.Transaction = tx;
+        cmd.CommandText =
+            """
+            SELECT
+              p.id, p.receipt_number, p.supplier_id, s.name, p.supplier_invoice_no,
+              p.invoice_date, p.received_date, p.purchase_order_ref, p.notes,
+              p.tax_mode, p.discount_paise, p.status,
+              p.subtotal_paise, p.tax_total_paise, p.grand_total_paise,
+              p.created_at, p.updated_at, p.cancelled_at
+            FROM purchases p
+            JOIN suppliers s ON s.id = p.supplier_id
+            WHERE p.id = $id;
+            """;
+        cmd.Parameters.AddWithValue("$id", id);
+        using var r = cmd.ExecuteReader();
+        if (!r.Read()) return null;
+
+        var recId = r.GetString(0);
+        var number = r.GetString(1);
+        var supId = r.GetString(2);
+        var supName = r.GetString(3);
+        var invNo = r.GetString(4);
+        var invDate = r.GetString(5);
+        var recDate = r.GetString(6);
+        var poRef = r.GetString(7);
+        var notes = r.GetString(8);
+        var taxMode = r.GetString(9);
+        var disc = r.GetInt64(10);
+        var status = r.GetString(11);
+        var sub = r.GetInt64(12);
+        var taxTot = r.GetInt64(13);
+        var grand = r.GetInt64(14);
+        var created = r.GetString(15);
+        var updated = r.GetString(16);
+        var cancelled = r.IsDBNull(17) ? null : r.GetString(17);
+        r.Close();
+
+        var lines = new List<PurchaseLineRecord>();
+        using var lineCmd = conn.CreateCommand();
+        if (tx is not null) lineCmd.Transaction = tx;
+        lineCmd.CommandText =
+            """
+            SELECT
+              id, line_index, product_id, product_name, sku, unit,
+              ordered_qty_micros, received_qty_micros, unit_cost_paise, tax_rate_bps,
+              batch_number, expiry_date, tax_amount_paise, line_total_paise
+            FROM purchase_lines
+            WHERE purchase_id = $pid
+            ORDER BY line_index ASC;
+            """;
+        lineCmd.Parameters.AddWithValue("$pid", recId);
+        using var lr = lineCmd.ExecuteReader();
+        while (lr.Read())
+        {
+            lines.Add(new PurchaseLineRecord(
+                lr.GetString(0),
+                lr.GetInt32(1),
+                lr.GetString(2),
+                lr.GetString(3),
+                lr.GetString(4),
+                lr.GetString(5),
+                lr.GetInt64(6),
+                lr.GetInt64(7),
+                lr.GetInt64(8),
+                lr.GetInt64(9),
+                lr.GetString(10),
+                lr.GetString(11),
+                lr.GetInt64(12),
+                lr.GetInt64(13)));
+        }
+
+        return new PurchaseReceiptRecord(
+            recId, number, supId, supName, invNo, invDate, recDate, poRef, notes,
+            taxMode, disc, status, lines, sub, taxTot, grand, created, updated, cancelled);
+    }
+
+    private static void BindSupplier(
+        SqliteCommand cmd,
+        string id,
+        string code,
+        string name,
+        SupplierInput input,
+        string createdAt,
+        string updatedAt)
+    {
+        cmd.Parameters.AddWithValue("$id", id);
+        cmd.Parameters.AddWithValue("$code", code);
+        cmd.Parameters.AddWithValue("$name", name);
+        cmd.Parameters.AddWithValue("$gstin", (object?)NullIfEmpty(input.Gstin) ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("$phone", (object?)NullIfEmpty(input.Phone) ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("$city", (object?)NullIfEmpty(input.City) ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("$active", input.IsActive ? 1 : 0);
+        cmd.Parameters.AddWithValue("$created", createdAt);
+        cmd.Parameters.AddWithValue("$updated", updatedAt);
+    }
+
+    private static void BindHeader(
+        SqliteCommand cmd,
+        string id,
+        string receiptNumber,
+        string supplierId,
+        PurchaseDraftInput input,
+        long discountPaise,
+        long subtotalPaise,
+        long taxTotalPaise,
+        long grandTotalPaise,
+        string createdAt,
+        string updatedAt)
+    {
+        cmd.Parameters.AddWithValue("$id", id);
+        cmd.Parameters.AddWithValue("$num", receiptNumber);
+        cmd.Parameters.AddWithValue("$sup", supplierId);
+        cmd.Parameters.AddWithValue("$invNo", input.SupplierInvoiceNo.Trim());
+        cmd.Parameters.AddWithValue("$invDate", input.InvoiceDate.Trim());
+        cmd.Parameters.AddWithValue("$recDate", input.ReceivedDate.Trim());
+        cmd.Parameters.AddWithValue("$poRef", input.PurchaseOrderRef.Trim());
+        cmd.Parameters.AddWithValue("$notes", input.Notes.Trim());
+        cmd.Parameters.AddWithValue("$taxMode", input.TaxMode);
+        cmd.Parameters.AddWithValue("$disc", discountPaise);
+        cmd.Parameters.AddWithValue("$sub", subtotalPaise);
+        cmd.Parameters.AddWithValue("$taxTot", taxTotalPaise);
+        cmd.Parameters.AddWithValue("$grand", grandTotalPaise);
+        cmd.Parameters.AddWithValue("$created", createdAt);
+        cmd.Parameters.AddWithValue("$updated", updatedAt);
+    }
+
+    private static SupplierRecord ReadSupplier(SqliteDataReader r) =>
+        new(
+            r.GetString(0),
+            r.GetString(1),
+            r.GetString(2),
+            r.IsDBNull(3) ? null : r.GetString(3),
+            r.IsDBNull(4) ? null : r.GetString(4),
+            r.IsDBNull(5) ? null : r.GetString(5),
+            r.GetInt64(6) == 1,
+            r.GetString(7),
+            r.GetString(8));
+
+    private static string? NullIfEmpty(string? s)
+    {
+        var t = s?.Trim();
+        return string.IsNullOrEmpty(t) ? null : t;
+    }
+}

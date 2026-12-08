@@ -46,34 +46,31 @@ public sealed class ProductStore : IDisposable
         ["Beverages"] = 8000,
     };
 
+    private readonly SqliteDatabase _db;
+    private readonly bool _ownsDatabase;
     private readonly string _dbPath;
     private readonly SqliteConnection _keepAlive;
-    private readonly object _gate = new();
+    private readonly object _gate;
 
     public ProductStore()
+        : this(new SqliteDatabase(), ownsDatabase: true)
     {
-        var dir = Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-            "SmartWeighing");
-        Directory.CreateDirectory(dir);
-        _dbPath = Path.Combine(dir, "weighpos.db");
+    }
 
-        var cs = new SqliteConnectionStringBuilder
-        {
-            DataSource = _dbPath,
-            Mode = SqliteOpenMode.ReadWriteCreate,
-            Cache = SqliteCacheMode.Shared,
-        }.ToString();
+    public ProductStore(SqliteDatabase db, bool ownsDatabase = false)
+    {
+        _db = db ?? throw new ArgumentNullException(nameof(db));
+        _ownsDatabase = ownsDatabase;
+        _dbPath = db.DatabasePath;
+        _keepAlive = db.Connection;
+        _gate = db.Gate;
 
-        _keepAlive = new SqliteConnection(cs);
-        _keepAlive.Open();
-        using (var pragma = _keepAlive.CreateCommand())
+        lock (_gate)
         {
-            pragma.CommandText = "PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;";
-            pragma.ExecuteNonQuery();
+            EnsureSchema(_keepAlive);
+            db.RecordMigration("001_products_baseline");
+            SeedSequencesFromExisting(_keepAlive);
         }
-        EnsureSchema(_keepAlive);
-        SeedSequencesFromExisting(_keepAlive);
     }
 
     public string DatabasePath => _dbPath;
@@ -730,5 +727,9 @@ public sealed class ProductStore : IDisposable
         return list;
     }
 
-    public void Dispose() => _keepAlive.Dispose();
+    public void Dispose()
+    {
+        if (_ownsDatabase)
+            _db.Dispose();
+    }
 }
