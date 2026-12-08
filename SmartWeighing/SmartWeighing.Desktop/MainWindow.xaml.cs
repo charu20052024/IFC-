@@ -1,4 +1,4 @@
-﻿using System.Diagnostics;
+using System.Diagnostics;
 using System.IO;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -15,6 +15,7 @@ namespace SmartWeighing.Desktop;
 /// </summary>
 public partial class MainWindow : Window
 {
+    private const string VirtualHostName = "weighpos.local";
     private const string DevUrl = "http://localhost:5173";
 
     private ProductStore? _products;
@@ -29,40 +30,61 @@ public partial class MainWindow : Window
 
     private async Task InitializeWebViewAsync()
     {
-        await WebView.EnsureCoreWebView2Async();
-
-        if (WebView.CoreWebView2 is not null)
+        try
         {
-            WebView.CoreWebView2.WebMessageReceived += OnWebMessageReceived;
+            await WebView.EnsureCoreWebView2Async();
 
-            // Always load the packaged UI under wwwroot so desktop matches the
-            // latest npm run build. Fall back to Vite only if the copy is missing.
-            var productionUrl = GetProductionUrl();
-            WebView.Source = new Uri(productionUrl);
+            if (WebView.CoreWebView2 is null) return;
+
+            WebView.CoreWebView2.WebMessageReceived += OnWebMessageReceived;
 
             // Avoid stale JS/CSS after rebuilds
             WebView.CoreWebView2.Settings.AreDefaultContextMenusEnabled = false;
+
+            // Serve bundled wwwroot over a virtual HTTPS origin so Vite ES modules
+            // (<script type="module">) are not blocked by Chromium file:// CORS rules.
+            var wwwrootDir = GetWwwrootDirectory();
+            if (wwwrootDir is not null)
+            {
+                WebView.CoreWebView2.SetVirtualHostNameToFolderMapping(
+                    VirtualHostName,
+                    wwwrootDir,
+                    CoreWebView2HostResourceAccessKind.Allow);
+                WebView.CoreWebView2.Navigate($"https://{VirtualHostName}/index.html");
+            }
+            else
+            {
+                WebView.CoreWebView2.Navigate(DevUrl);
+            }
+        }
+        catch (Exception ex)
+        {
+            Debug.WriteLine($"[POS] WebView2 init failed: {ex}");
+            MessageBox.Show(
+                $"Failed to initialize desktop UI:\n{ex.Message}",
+                "Smart Weighing",
+                MessageBoxButton.OK,
+                MessageBoxImage.Error);
         }
     }
 
-    private static string GetProductionUrl()
+    private static string? GetWwwrootDirectory()
     {
-        // Prefer wwwroot/index.html (copied from smartweighing-ui/dist)
         var candidates = new[]
         {
-            Path.Combine(AppContext.BaseDirectory, "wwwroot", "index.html"),
-            Path.Combine(AppContext.BaseDirectory, "wwwroot", "dist", "index.html"),
+            Path.Combine(AppContext.BaseDirectory, "wwwroot"),
+            Path.Combine(AppContext.BaseDirectory, "wwwroot", "dist"),
         };
 
-        foreach (var html in candidates)
+        foreach (var dir in candidates)
         {
-            if (File.Exists(html))
+            if (File.Exists(Path.Combine(dir, "index.html")))
             {
-                return new Uri(html).AbsoluteUri;
+                return dir;
             }
         }
 
-        return DevUrl;
+        return null;
     }
 
     private void OnWebMessageReceived(object? sender, CoreWebView2WebMessageReceivedEventArgs e)

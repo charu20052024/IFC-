@@ -1,17 +1,17 @@
 {
   "format": 1,
   "restore": {
-    "C:\\Users\\LOQ\\OneDrive\\Desktop\\IFC\\IFC-\\src\\WeighPOS\\WeighPOS.csproj": {}
+    "C:\\Users\\LOQ\\OneDrive\\Desktop\\ifc\\IFC-\\src\\WeighPOS\\WeighPOS.csproj": {}
   },
   "projects": {
-    "C:\\Users\\LOQ\\OneDrive\\Desktop\\IFC\\IFC-\\src\\WeighPOS\\WeighPOS.csproj": {
+    "C:\\Users\\LOQ\\OneDrive\\Desktop\\ifc\\IFC-\\src\\WeighPOS\\WeighPOS.csproj": {
       "version": "1.0.0",
       "restore": {
-        "projectUniqueName": "C:\\Users\\LOQ\\OneDrive\\Desktop\\IFC\\IFC-\\src\\WeighPOS\\WeighPOS.csproj",
+        "projectUniqueName": "C:\\Users\\LOQ\\OneDrive\\Desktop\\ifc\\IFC-\\src\\WeighPOS\\WeighPOS.csproj",
         "projectName": "WeighPOS",
-        "projectPath": "C:\\Users\\LOQ\\OneDrive\\Desktop\\IFC\\IFC-\\src\\WeighPOS\\WeighPOS.csproj",
+        "projectPath": "C:\\Users\\LOQ\\OneDrive\\Desktop\\ifc\\IFC-\\src\\WeighPOS\\WeighPOS.csproj",
         "packagesPath": "C:\\Users\\LOQ\\.nuget\\packages\\",
-        "outputPath": "C:\\Users\\LOQ\\OneDrive\\Desktop\\IFC\\IFC-\\src\\WeighPOS\\obj\\",
+        "outputPath": "C:\\Users\\LOQ\\OneDrive\\Desktop\\ifc\\IFC-\\src\\WeighPOS\\obj\\",
         "projectStyle": "PackageReference",
         "configFilePaths": [
           "C:\\Users\\LOQ\\AppData\\Roaming\\NuGet\\NuGet.Config"

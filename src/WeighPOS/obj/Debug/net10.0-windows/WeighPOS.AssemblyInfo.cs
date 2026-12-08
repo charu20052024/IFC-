@@ -13,7 +13,7 @@ using System.Reflection;
 [assembly: System.Reflection.AssemblyCompanyAttribute("WeighPOS")]
 [assembly: System.Reflection.AssemblyConfigurationAttribute("Debug")]
 [assembly: System.Reflection.AssemblyFileVersionAttribute("1.0.0.0")]
-[assembly: System.Reflection.AssemblyInformationalVersionAttribute("1.0.0+9501ebaf167b308f3fb2afbf384a5a22fd2c9e24")]
+[assembly: System.Reflection.AssemblyInformationalVersionAttribute("1.0.0+8df1ebeccb6f885f968c12bcfdd7350e77dfabf8")]
 [assembly: System.Reflection.AssemblyProductAttribute("WeighPOS")]
 [assembly: System.Reflection.AssemblyTitleAttribute("WeighPOS")]
 [assembly: System.Reflection.AssemblyVersionAttribute("1.0.0.0")]
