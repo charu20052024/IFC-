@@ -1,20 +1,20 @@
 {
   "format": 1,
   "restore": {
-    "C:\\Users\\LOQ\\OneDrive\\Desktop\\IFC\\IFC-\\src\\WeighPOS\\WeighPOS.csproj": {}
+    "C:\\Users\\Victus\\OneDrive\\Desktop\\Weigh_measure\\IFC-\\src\\WeighPOS\\WeighPOS.csproj": {}
   },
   "projects": {
-    "C:\\Users\\LOQ\\OneDrive\\Desktop\\IFC\\IFC-\\src\\WeighPOS\\WeighPOS.csproj": {
+    "C:\\Users\\Victus\\OneDrive\\Desktop\\Weigh_measure\\IFC-\\src\\WeighPOS\\WeighPOS.csproj": {
       "version": "1.0.0",
       "restore": {
-        "projectUniqueName": "C:\\Users\\LOQ\\OneDrive\\Desktop\\IFC\\IFC-\\src\\WeighPOS\\WeighPOS.csproj",
+        "projectUniqueName": "C:\\Users\\Victus\\OneDrive\\Desktop\\Weigh_measure\\IFC-\\src\\WeighPOS\\WeighPOS.csproj",
         "projectName": "WeighPOS",
-        "projectPath": "C:\\Users\\LOQ\\OneDrive\\Desktop\\IFC\\IFC-\\src\\WeighPOS\\WeighPOS.csproj",
-        "packagesPath": "C:\\Users\\LOQ\\.nuget\\packages\\",
-        "outputPath": "C:\\Users\\LOQ\\OneDrive\\Desktop\\IFC\\IFC-\\src\\WeighPOS\\obj\\",
+        "projectPath": "C:\\Users\\Victus\\OneDrive\\Desktop\\Weigh_measure\\IFC-\\src\\WeighPOS\\WeighPOS.csproj",
+        "packagesPath": "C:\\Users\\Victus\\.nuget\\packages\\",
+        "outputPath": "C:\\Users\\Victus\\OneDrive\\Desktop\\Weigh_measure\\IFC-\\src\\WeighPOS\\obj\\",
         "projectStyle": "PackageReference",
         "configFilePaths": [
-          "C:\\Users\\LOQ\\AppData\\Roaming\\NuGet\\NuGet.Config"
+          "C:\\Users\\Victus\\AppData\\Roaming\\NuGet\\NuGet.Config"
         ],
         "originalTargetFrameworks": [
           "net10.0-windows"
@@ -45,6 +45,22 @@
         "net10.0-windows": {
           "framework": "net10.0-windows7.0",
           "targetAlias": "net10.0-windows",
+          "dependencies": {
+            "Microsoft.EntityFrameworkCore.Sqlite": {
+              "target": "Package",
+              "version": "[10.0.0, )"
+            },
+            "Microsoft.EntityFrameworkCore.Tools": {
+              "include": "Runtime, Build, Native, ContentFiles, Analyzers, BuildTransitive",
+              "suppressParent": "All",
+              "target": "Package",
+              "version": "[10.0.0, )"
+            },
+            "Microsoft.Web.WebView2": {
+              "target": "Package",
+              "version": "[1.0.3065.39, )"
+            }
+          },
           "imports": [
             "net461",
             "net462",

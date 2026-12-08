@@ -1,9 +1,19 @@
+using System;
+using System.IO;
+using System.Threading;
 using System.Collections.ObjectModel;
 using System.ComponentModel;
 using System.Globalization;
 using System.Runtime.CompilerServices;
+using System.Text.Json;
+using System.Threading.Tasks;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Web.WebView2.Core;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Threading;
+using WeighPOS.Data;
+using WeighPOS.Services;
 
 namespace WeighPOS;
 
@@ -31,6 +41,10 @@ public partial class MainWindow : Window, INotifyPropertyChanged
     private SampleCatalogItem _activePreviewItem;
     private SampleCatalogItem? _selectedCatalogItem;
 
+    private FileSystemWatcher? _reactWatcher;
+    private Timer? _reloadTimer;
+    private BridgeMessageHandler? _bridgeHandler;
+
     public MainWindow()
     {
         _activePreviewItem = _allSampleItems[0];
@@ -39,6 +53,83 @@ public partial class MainWindow : Window, INotifyPropertyChanged
         InitializeComponent();
         DataContext = this;
         ApplyCatalogFilter();
+
+        // ── Initialise SQLite database (migrations run automatically) ──
+        using var db = new WeighPOSDbContext(new DbContextOptionsBuilder<WeighPOSDbContext>()
+            .UseSqlite($"Data Source={WeighPOSDbContext.DatabasePath}")
+            .Options);
+        db.Database.Migrate();
+
+        // ── Cache-buster: force WebView2 to fetch fresh from Vite dev server on every run ──
+        ReactWebView.Source = new Uri($"http://localhost:5173?v={DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()}");
+
+        // ── Wire up WebView2 bridge once the core is initialized ──
+        ReactWebView.NavigationCompleted += ReactWebView_NavigationCompleted;
+
+        // Auto-refresh WebView2 when React source files change (Vite hot-reload)
+        StartReactWatcher();
+    }
+
+    private async void ReactWebView_NavigationCompleted(object? sender, CoreWebView2NavigationCompletedEventArgs e)
+    {
+        if (!e.IsSuccess) return;
+        var core = ReactWebView.CoreWebView2;
+        if (core == null) return;
+
+        // Ensure the bridge is set up only once
+        if (_bridgeHandler == null)
+        {
+            var productService = new ProductService(dbContext());
+            _bridgeHandler = new BridgeMessageHandler(core, productService);
+        }
+    }
+
+    private WeighPOSDbContext dbContext() =>
+        new(new DbContextOptionsBuilder<WeighPOSDbContext>()
+            .UseSqlite($"Data Source={WeighPOSDbContext.DatabasePath}")
+            .Options);
+
+    private void StartReactWatcher()
+    {
+        var reactSrc = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, @"..\..\..\..\..\SmartWeighing\smartweighing-ui\src"));
+        if (!Directory.Exists(reactSrc)) return;
+
+        _reactWatcher = new FileSystemWatcher(reactSrc)
+        {
+            IncludeSubdirectories = true,
+            NotifyFilter = NotifyFilters.LastWrite | NotifyFilters.FileName | NotifyFilters.DirectoryName,
+            EnableRaisingEvents = true
+        };
+        _reactWatcher.Changed += OnReactFileChanged;
+        _reactWatcher.Created += OnReactFileChanged;
+        _reactWatcher.Deleted += OnReactFileChanged;
+    }
+
+    private void OnReactFileChanged(object sender, FileSystemEventArgs e)
+    {
+        // Debounce: Vite writes multiple files on a single edit
+        _reloadTimer?.Change(Timeout.Infinite, Timeout.Infinite);
+        _reloadTimer = new Timer(_ =>
+        {
+            Dispatcher.Invoke(() =>
+            {
+                try
+                {
+                    ReactWebView.Source = new Uri($"http://localhost:5173?v={DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()}");
+                }
+                catch
+                {
+                    // WebView2 may not be initialized yet; ignore
+                }
+            });
+        }, null, 800, Timeout.Infinite);
+    }
+
+    protected override void OnClosed(EventArgs e)
+    {
+        _reloadTimer?.Dispose();
+        _reactWatcher?.Dispose();
+        base.OnClosed(e);
     }
 
     public event PropertyChangedEventHandler? PropertyChanged;

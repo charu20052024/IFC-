@@ -18,7 +18,6 @@
             <RowDefinition Height="*"/>
             <RowDefinition Height="Auto"/>
         </Grid.RowDefinitions>
-        <wv2:WebView2 Source="http://localhost:5173" Grid.RowSpan="4"/>
 
         <!-- 1. Top Status Bar (Blueprint §10; placeholder store/terminal state) -->
         <Border Grid.Row="0"
@@ -702,5 +701,6 @@
                            VerticalAlignment="Center"/>
             </DockPanel>
         </Border>
+        <wv2:WebView2 x:Name="ReactWebView" Source="http://localhost:5173?v=2" Grid.RowSpan="4"/>
     </Grid>
 </Window>

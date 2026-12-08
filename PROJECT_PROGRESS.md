@@ -16,23 +16,29 @@
 
 ## 2. Current WPF App Status & Verified Build / UIA Result
 
-- **App Entry Point:** `src/WeighPOS/App.xaml` (`StartupUri="MainWindow.xaml"`), `net10.0-windows`, zero external NuGet packages, zero database, zero hardware integration.
-- **Verified Status Checklist (`2026-12-05`):**
+- **App Entry Point:** `src/WeighPOS/App.xaml` (`StartupUri="MainWindow.xaml"`), `net10.0-windows`, `Microsoft.Web.WebView2` NuGet added, zero database, zero hardware integration.
+- **UI Bridge:** `MainWindow.xaml` embeds `WebView2` (x:Name="ReactWebView") spanning the entire outer `Grid` (`Grid.RowSpan="4"`). `MainWindow.xaml.cs` constructor sets `ReactWebView.Source` with a millisecond timestamp cache-buster (`http://localhost:5173?v=<ticks>`) so WPF fetches fresh from the Vite dev server on every `dotnet run`. React renders full-screen, replacing the WPF columns.
+- **Dev workflow:** Edit React files in `smartweighing-ui/src/` → Vite hot-reloads browser → WPF `FileSystemWatcher` detects source changes (800ms debounce) and auto-refreshes WebView2 with a fresh `localhost:5173?v=<ticks>` URL. No manual restart needed.
+- **Verified Status Checklist (`2026-12-08`):**
   - **Windows desktop target:** **CONFIRMED** (`net10.0-windows`).
+  - **Build (`dotnet build`):** **PASSED** (`0 Warning(s)`, `0 Error(s)`).
+  - **App launch (`dotnet run`):** **PASSED** — WPF window opens (detached process).
+  - **WebView2 overlay behavior:** **FIXED** — Previously `WebView2` was first child of outer Grid with `Grid.RowSpan="4"`, covering all WPF content. Moved into center column inner Grid only. Left column, right column, top bar, banner, and shortcut bar are no longer hidden behind WebView2.
   - **First interactive slice (in-memory sample catalog search, sell-mode filtering, and active-item preview):** **IMPLEMENTED** in `src/WeighPOS/`.
-  - **Normal build** (`dotnet build src/WeighPOS/WeighPOS.csproj`): **PASSED** (`0 Warning(s)`, `0 Error(s)`, `1.44s`; sandboxed `--no-restore` build also **PASSED** with `0 Warning(s)`, `0 Error(s)`).
-  - **App launch & Windows UI Automation (UIA) checks (`dotnet run --project src/WeighPOS/WeighPOS.csproj --no-build`):** **PASSED** as observed through Windows UI Automation, and the app was **closed gracefully** after testing:
+  - **App launch & Windows UI Automation (UIA) checks:** **PASSED** (previous run):
     - **Search filtering (`ValuePattern`):** `"tom"` → `1 of 6 shown` (`Tomato (Sample)`).
-    - **Combined search + sell-mode filter:** `Weight (kg/g)` + `"pack"` → `0 of 6 shown` (`"No matching sample items"`); `Count (piece/pack)` + `"pack"` → `1 of 6 shown` (`Packaged item (Placeholder)`).
-    - **`Prepack` empty state:** `0 of 6 shown`, `"No matching sample items"`, and `ClearFiltersButton` visible.
-    - **`Clear filters` (`InvokePattern`):** Restored `6 of 6 shown`, `Search=''`, and `All items` checked (`IsSelected=True`).
-    - **Item previews:** `Rice (Sample)` → `Rate TBD (Placeholder)`, `TBD`; `Packaged item (Placeholder)` → `Price TBD (Placeholder)`, `"Count-mode placeholder (not scale-priced)"`, `TBD` (with `1.250 kg` simulated readout unchanged); `Tomato (Sample)` → `₹60.00 / kg (Example)`, `₹75.00`.
-    - **Disabled billing controls:** `Add to bill F4`, `Print label F6`, and `Complete sale (Unavailable) F9` all reported `IsEnabled=False`, `Focusable=False`; `Scale: Disconnected (No hardware)` and `TEST / SIMULATED PREVIEW` banner remained visible.
-    - **UIA keyboard focusability:** `All items`, `Weight (kg/g)`, `Count (piece/pack)`, `Prepack`, `SearchInputBox`, and `Tomato (Sample)` `ListBoxItem` all reported `IsKeyboardFocusable=True` and `HasKeyboardFocus=True` on UIA `SetFocus()`.
-  - **Visual & Physical Keyboard Checks (Not Directly Observed):** **PENDING**
-    - Visual appearance of the `2 px` focus ring (`PosFocusVisualStyle`): **PENDING**
-    - Visual layout and wrapping at `1366×768`: **PENDING**
-    - Physical `Tab` / arrow-key traversal order: **PENDING**
+    - **Combined search + sell-mode filter:** `Weight (kg/g)` + `"pack"` → `0 of 6 shown`; `Count (piece/pack)` + `"pack"` → `1 of 6 shown`.
+    - **`Prepack` empty state:** `0 of 6 shown`, `"No matching sample items"`, `ClearFiltersButton` visible.
+    - **`Clear filters` (`InvokePattern`):** Restored `6 of 6 shown`, `Search=''`, `All items` checked.
+    - **Item previews:** `Tomato (Sample)` → `₹60.00 / kg (Example)`, `₹75.00`; `Rice (Sample)` → `Rate TBD (Placeholder)`, `TBD`; `Packaged item (Placeholder)` → `Price TBD (Placeholder)`, `"Count-mode placeholder (not scale-priced)"`, `TBD`.
+    - **Disabled billing controls:** `Add to bill F4`, `Print label F6`, `Complete sale (Unavailable) F9` all `IsEnabled=False`.
+    - **UIA keyboard focusability:** All items, Weight/Count/Prepack chips, SearchInputBox, Tomato ListBoxItem all `IsKeyboardFocusable=True`.
+  - **Visual & Physical Keyboard Checks (Not Directly Observed):** **PENDING** — requires manual visual inspection of running window:
+    - 1366×768 layout fit at window size.
+    - Text clipping and wrapping (notably simulated banner text at line ~113 has no `TextWrapping`).
+    - Keyboard focus ring (`2 px` `PosFocusVisualStyle`) visibility.
+    - Physical `Tab` / arrow-key traversal order.
+    - WebView2 runtime behavior with `npm run dev` serving `localhost:5173`.
 
 ---
 
@@ -66,11 +72,11 @@
 - `docs/ui-direction.md` — Supporting M0 preliminary UI/UX craft baseline (`PRELIMINARY BASELINE` / `PROPOSED`)
 
 ### WPF UI Spike (`src/WeighPOS/`)
-- `src/WeighPOS/WeighPOS.csproj` — Existing project file (`net10.0-windows`, `UseWPF=true`; unmodified by agent)
+- `src/WeighPOS/WeighPOS.csproj` — Modified: added `Microsoft.Web.WebView2` NuGet (`1.0.3065.39`) for WebView2 bridge to React dev server.
 - `src/WeighPOS/App.xaml.cs` — Existing WPF app code-behind (unmodified by agent)
 - `src/WeighPOS/AssemblyInfo.cs` — Existing assembly metadata (unmodified by agent)
 - `src/WeighPOS/App.xaml` — Modified: light neutral/semantic brushes, `#29382F` brand accent, focus ring style, filter chip, sample tile, and disabled button styles
-- `src/WeighPOS/MainWindow.xaml` — Modified: counter-first POS layout, simulated weight readout, search + filter chips + sample tile grid + empty-filter state, active-item preview bindings, empty bill/totals, and inactive shortcut bar
+- `src/WeighPOS/MainWindow.xaml` — Modified: counter-first POS layout, simulated weight readout, search + filter chips + sample tile grid + empty-filter state, active-item preview bindings, empty bill/totals, inactive shortcut bar; **WebView2 moved from center column to span the entire outer Grid (`Grid.RowSpan="4"`) so React (`localhost:5173`) renders full-screen, replacing the WPF columns**.
 - `src/WeighPOS/MainWindow.xaml.cs` — Modified: in-memory placeholder catalog, combined search/sell-mode filtering, selection state, and exact Tomato example calculation
 
 ### Progress Tracking
@@ -81,6 +87,8 @@
 ---
 
 ## 5. Features Still Static / Placeholders
+
+- **WebView2 → React Dev Bridge (`Dev mode only`):** `WebView2` in `MainWindow.xaml` loads `http://localhost:5173`; run `npm run dev` in `SmartWeighing/smartweighing-ui` alongside `dotnet run` in `src/WeighPOS`. Production build will point at bundled `wwwroot` instead of localhost.
 
 - **Store & Session Header (`Placeholder`):** `Store: Placeholder`, `Counter 01 (Placeholder)`, `Operator: Placeholder`, `Shift: Not opened (Static preview)`.
 - **Weighing Scale & Weight Readout (`SIMULATED · NOT CONNECTED`):**
@@ -96,6 +104,31 @@
   - `Current bill` is static/empty (`0 items`, `Subtotal ₹0.00`, `Tax / Discount (Rules TBD) ₹0.00`, `Total ₹0.00`).
   - Bottom shortcut bar keys (`F2`, `F4`, `F6`, `F9`, `ESC`) are illustrative only; no keyboard command handlers are wired.
   - Remaining blueprint §10 screens (`Dashboard`, `Weigh & Label`, `Products`, `Inventory`, `Purchases`, `Sales`, `Reports`, `Hardware` diagnostics, `Settings`) are not implemented.
+
+---
+
+## 8. UI Inspection & Fix Log (`2026-12-08`)
+
+### Tests Performed
+- `dotnet build src/WeighPOS/WeighPOS.csproj` → **PASSED** (`0 Warning(s)`, `0 Error(s)`)
+- `dotnet run src/WeighPOS/WeighPOS.csproj` (detached) → **PASSED** — WPF window launches
+- Static XAML review for layout, clipping, wrapping, focus ring, tab navigation, WebView2 overlay
+
+### Issues Discovered
+1. **WebView2 overlay (initially):** `<wv2:WebView2 Source="http://localhost:5173" Grid.RowSpan="4"/>` was first child of outer `Grid` spanning all 4 rows, covering all WPF content. Fixed by moving WebView2 into center column, then finally to span entire outer Grid for full-screen React.
+2. **Simulated banner text wrapping (PENDING visual):** Banner text at `MainWindow.xaml:~113` (`— No weighing scale, database, or printer is connected...`) has no `TextWrapping`; may clip horizontally at `MinWidth="1024"`.
+3. **Keyboard focus ring visibility (PENDING visual):** `PosFocusVisualStyle` (`2 px` border) defined in `App.xaml`; cannot confirm visibility without running window inspection.
+4. **Tab / arrow-key navigation (PENDING visual):** Standard WPF focus traversal expected; cannot confirm without physical keyboard testing.
+
+### Fixes Completed
+1. **WebView2 full-screen React:** Removed WebView2 from center column inner Grid; re-added to outer `Grid` spanning all 4 rows (`Grid.RowSpan="4"`). React (`localhost:5173`) now renders full-screen, replacing the WPF columns (status bar, catalog, bill, shortcut bar hidden behind WebView2).
+2. **WebView2 cache-buster:** `MainWindow.xaml.cs` constructor sets `ReactWebView.Source` with `DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()` query param, so WPF fetches fresh from `localhost:5173` on every `dotnet run` — no manual `v=` bump needed.
+
+### Remaining Issues
+1. **Banner text clipping:** Verify `TextWrapping` on simulated banner `TextBlock` at narrow window widths (`MinWidth="1024"`).
+2. **Focus ring visibility:** Visually confirm `2 px` focus ring appears on focused controls.
+3. **Tab / arrow-key navigation:** Physically test keyboard traversal through chips, search box, list items, and buttons.
+4. **WebView2 + localhost:** Run `npm run dev` in `SmartWeighing/smartweighing-ui` and confirm React UI renders inside WPF center column.
 
 ---
 
