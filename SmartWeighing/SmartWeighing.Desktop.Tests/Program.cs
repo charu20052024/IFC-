@@ -1,24 +1,33 @@
 using SmartWeighing.Desktop.Tests;
 
-var tests = new (string Name, Action<PurchaseStoreTests> Run)[]
+var tests = new (string Name, Action Run)[]
 {
-    (nameof(PurchaseStoreTests.SharedDatabase_CreatesExpectedSchemaAndMigrations_WithoutStockTables), t => t.SharedDatabase_CreatesExpectedSchemaAndMigrations_WithoutStockTables()),
-    (nameof(PurchaseStoreTests.SaveSupplier_PersistsAndEnforcesUniqueCode), t => t.SaveSupplier_PersistsAndEnforcesUniqueCode()),
-    (nameof(PurchaseStoreTests.SaveDraft_PersistsExactIntegerPaiseAndReconcilesAcrossReopen), t => t.SaveDraft_PersistsExactIntegerPaiseAndReconcilesAcrossReopen()),
-    (nameof(PurchaseStoreTests.SaveDraft_UpdatesExistingDraftAndSupportsInclusiveTax), t => t.SaveDraft_UpdatesExistingDraftAndSupportsInclusiveTax()),
-    (nameof(PurchaseStoreTests.SaveDraft_RejectsInvalidInputsAndRollsBackTransaction), t => t.SaveDraft_RejectsInvalidInputsAndRollsBackTransaction()),
-    (nameof(PurchaseStoreTests.CancelDraft_MarksCancelledAndBlocksFurtherEdits), t => t.CancelDraft_MarksCancelledAndBlocksFurtherEdits()),
+    (nameof(PurchaseStoreTests.SharedDatabase_CreatesExpectedSchemaAndMigrations_WithoutStockTables), () => RunPurchase(t => t.SharedDatabase_CreatesExpectedSchemaAndMigrations_WithoutStockTables())),
+    (nameof(PurchaseStoreTests.SaveSupplier_PersistsAndEnforcesUniqueCode), () => RunPurchase(t => t.SaveSupplier_PersistsAndEnforcesUniqueCode())),
+    (nameof(PurchaseStoreTests.SaveDraft_PersistsExactIntegerPaiseAndReconcilesAcrossReopen), () => RunPurchase(t => t.SaveDraft_PersistsExactIntegerPaiseAndReconcilesAcrossReopen())),
+    (nameof(PurchaseStoreTests.SaveDraft_UpdatesExistingDraftAndSupportsInclusiveTax), () => RunPurchase(t => t.SaveDraft_UpdatesExistingDraftAndSupportsInclusiveTax())),
+    (nameof(PurchaseStoreTests.SaveDraft_RejectsInvalidInputsAndRollsBackTransaction), () => RunPurchase(t => t.SaveDraft_RejectsInvalidInputsAndRollsBackTransaction())),
+    (nameof(PurchaseStoreTests.CancelDraft_MarksCancelledAndBlocksFurtherEdits), () => RunPurchase(t => t.CancelDraft_MarksCancelledAndBlocksFurtherEdits())),
+    (nameof(WebViewMessageParserTests.TryParse_AcceptsStringifiedJsonFromWebviewTs), () => new WebViewMessageParserTests().TryParse_AcceptsStringifiedJsonFromWebviewTs()),
+    (nameof(WebViewMessageParserTests.TryParse_AcceptsObjectFormAndCaseInsensitiveKeys), () => new WebViewMessageParserTests().TryParse_AcceptsObjectFormAndCaseInsensitiveKeys()),
+    (nameof(WebViewMessageParserTests.TryParse_RejectsMissingOrInvalidType_WhilePreservingRequestId), () => new WebViewMessageParserTests().TryParse_RejectsMissingOrInvalidType_WhilePreservingRequestId()),
+    (nameof(WebViewMessageParserTests.TryParse_RejectsMalformedAndNonObjectMessages), () => new WebViewMessageParserTests().TryParse_RejectsMalformedAndNonObjectMessages()),
 };
+
+static void RunPurchase(Action<PurchaseStoreTests> run)
+{
+    using var suite = new PurchaseStoreTests();
+    run(suite);
+}
 
 var passed = 0;
 var failed = 0;
 
 foreach (var (name, run) in tests)
 {
-    using var suite = new PurchaseStoreTests();
     try
     {
-        run(suite);
+        run();
         Console.WriteLine($"PASS  {name}");
         passed++;
     }

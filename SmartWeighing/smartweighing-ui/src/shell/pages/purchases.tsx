@@ -1,16 +1,18 @@
 /* ==========================================================================
    Growth Enzyme WeighPOS — Purchases Shell Page
-   Loads active catalogue products via productService and mounts PurchasesPage.
-   Receipts remain in-memory for this slice (no SQLite or inventory updates).
+   Loads active catalogue products via productService and connects PurchasesPage
+   to SQLite in Desktop mode or in-memory session storage in localhost browser.
    ========================================================================== */
 
 import { useEffect, useMemo, useState } from 'react'
 import PurchasesPageImpl from '../../features/purchases/PurchasesPage'
 import { MOCK_SUPPLIERS } from '../../features/purchases/data/suppliers'
 import {
+  createDesktopPurchaseService,
   createPurchaseService,
   type PurchaseProductInfo,
 } from '../../features/purchases/services/purchaseService'
+import { isDesktop } from '../../webview'
 import { productService } from '../products/mock-data'
 import '../../features/purchases/purchases.css'
 
@@ -51,10 +53,12 @@ const PurchasesShellPage = () => {
 
   const service = useMemo(
     () =>
-      createPurchaseService({
-        suppliers: MOCK_SUPPLIERS,
-        products,
-      }),
+      isDesktop()
+        ? createDesktopPurchaseService(products)
+        : createPurchaseService({
+            suppliers: MOCK_SUPPLIERS,
+            products,
+          }),
     [products]
   )
 

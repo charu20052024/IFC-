@@ -549,7 +549,8 @@ const EXTRA_SEED: Product[] = [
 const SEED_PRODUCTS: Product[] = [...MOCK_PRODUCTS, ...EXTRA_SEED].map((p) => ({ ...p }))
 
 const STORAGE_KEY = 'weighpos-products-v1'
-const SEED_FLAG_KEY = 'weighpos-catalogue-seeded-v1'
+export const BROWSER_SEED_FLAG_KEY = 'weighpos-catalogue-seeded-v1'
+export const DESKTOP_SEED_FLAG_KEY = 'weighpos-desktop-catalogue-seeded-v1'
 
 let products: Product[] = SEED_PRODUCTS
 let idCounter = products.length
@@ -581,7 +582,7 @@ function loadBrowserSync(): void {
     } else {
       products = SEED_PRODUCTS.map((p) => ({ ...p }))
       persistBrowser()
-      localStorage.setItem(SEED_FLAG_KEY, '1')
+      localStorage.setItem(BROWSER_SEED_FLAG_KEY, '1')
     }
   } catch {
     products = SEED_PRODUCTS.map((p) => ({ ...p }))
@@ -615,13 +616,14 @@ async function loadDesktop(): Promise<void> {
   // First run only: push the demo catalogue into SQLite once.
   const alreadySeeded = (() => {
     try {
-      return localStorage.getItem(SEED_FLAG_KEY) === '1'
+      return localStorage.getItem(DESKTOP_SEED_FLAG_KEY) === '1'
     } catch {
       return false
     }
   })()
 
   if (list.length === 0 && !alreadySeeded) {
+    let savedCount = 0
     for (const p of SEED_PRODUCTS) {
       const body: Record<string, unknown> = { ...p }
       delete body.id
@@ -629,17 +631,20 @@ async function loadDesktop(): Promise<void> {
       body.pluAuto = false
       try {
         await callDotnet('product.save', { product: body })
+        savedCount += 1
       } catch {
         // Skip conflicting seed row; keep going.
       }
     }
-    try {
-      localStorage.setItem(SEED_FLAG_KEY, '1')
-    } catch {
-      // ignore
-    }
     const again = await callDotnet<{ products: Product[] }>('product.list')
     list = Array.isArray(again.products) ? again.products : []
+    if (savedCount > 0 || list.length > 0) {
+      try {
+        localStorage.setItem(DESKTOP_SEED_FLAG_KEY, '1')
+      } catch {
+        // ignore
+      }
+    }
   }
 
   products = list

@@ -1,6 +1,7 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import type { ReceiptDraftInput } from '../types'
 import {
+  createDesktopPurchaseService,
   createPurchaseService,
   type PurchaseProductInfo,
 } from './purchaseService'
@@ -56,13 +57,13 @@ const makeDraftInput = (
 })
 
 describe('purchaseService', () => {
-  it('creates a receipt draft using calculation helpers and catalog metadata', () => {
+  it('creates a receipt draft using calculation helpers and catalog metadata', async () => {
     const service = createPurchaseService({
       products: PRODUCTS,
       now: createClock(),
     })
 
-    const res = service.createDraft(makeDraftInput())
+    const res = await service.createDraft(makeDraftInput())
     expect(res.ok).toBe(true)
     if (!res.ok) return
 
@@ -87,13 +88,13 @@ describe('purchaseService', () => {
 
     // Returned objects are defensive clones.
     res.receipt.grandTotal = 0
-    expect(service.getReceipt('grn-1')?.grandTotal).toBe(399)
+    expect((await service.getReceipt('grn-1'))?.grandTotal).toBe(399)
   })
 
-  it('rejects invalid draft creation (unknown supplier, unknown product, empty items)', () => {
+  it('rejects invalid draft creation (unknown supplier, unknown product, empty items)', async () => {
     const service = createPurchaseService({ products: PRODUCTS })
 
-    const badSupplier = service.createDraft(
+    const badSupplier = await service.createDraft(
       makeDraftInput({ supplierId: 's999' })
     )
     expect(badSupplier.ok).toBe(false)
@@ -102,7 +103,7 @@ describe('purchaseService', () => {
       expect(badSupplier.validation.fieldErrors.supplierId).toBeDefined()
     }
 
-    const badProduct = service.createDraft(
+    const badProduct = await service.createDraft(
       makeDraftInput({
         items: [
           {
@@ -122,18 +123,17 @@ describe('purchaseService', () => {
       expect(badProduct.validation.fieldErrors['items.0.productId']).toBeDefined()
     }
 
-    const emptyItems = service.createDraft(makeDraftInput({ items: [] }))
+    const emptyItems = await service.createDraft(makeDraftInput({ items: [] }))
     expect(emptyItems.ok).toBe(false)
-    expect(service.listReceipts()).toHaveLength(0)
+    expect(await service.listReceipts()).toHaveLength(0)
   })
 
-  it('keeps draft validation distinct from confirmation validation', () => {
+  it('keeps draft validation distinct from confirmation validation', async () => {
     const service = createPurchaseService({
       products: PRODUCTS,
       now: createClock(),
     })
 
-    // Draft succeeds without invoice number, with receivedQty = 0, and without expiry on tracked item.
     const draftInput = makeDraftInput({
       supplierInvoiceNo: '',
       items: [
@@ -150,46 +150,44 @@ describe('purchaseService', () => {
     })
     expect(service.validateDraft(draftInput).valid).toBe(true)
 
-    const created = service.createDraft(draftInput)
+    const created = await service.createDraft(draftInput)
     expect(created.ok).toBe(true)
     if (!created.ok) return
 
-    // Confirmation validation fails for the same draft.
-    const confirmCheck = service.validateForConfirmation(created.receipt.id)
+    const confirmCheck = await service.validateForConfirmation(created.receipt.id)
     expect(confirmCheck.valid).toBe(false)
     expect(confirmCheck.fieldErrors.supplierInvoiceNo).toBeDefined()
     expect(confirmCheck.fieldErrors['items.0.receivedQty']).toBeDefined()
     expect(confirmCheck.fieldErrors['items.0.expiryDate']).toBeDefined()
 
-    // confirmReceipt refuses and leaves the receipt in draft status.
-    const failedConfirm = service.confirmReceipt(created.receipt.id)
+    const failedConfirm = await service.confirmReceipt(created.receipt.id)
     expect(failedConfirm.ok).toBe(false)
     if (!failedConfirm.ok) {
       expect(failedConfirm.error).toBe('VALIDATION_FAILED')
     }
-    const stillDraft = service.getReceipt(created.receipt.id)
+    const stillDraft = await service.getReceipt(created.receipt.id)
     expect(stillDraft?.status).toBe('draft')
     expect(stillDraft?.confirmedAt).toBeUndefined()
   })
 
-  it('updates a draft cleanly and preserves stored state on invalid update', () => {
+  it('updates a draft cleanly and preserves stored state on invalid update', async () => {
     const service = createPurchaseService({
       products: PRODUCTS,
       now: createClock(),
     })
 
-    const created = service.createDraft(makeDraftInput())
+    const created = await service.createDraft(makeDraftInput())
     expect(created.ok).toBe(true)
     if (!created.ok) return
 
-    const badUpdate = service.updateDraft(
+    const badUpdate = await service.updateDraft(
       created.receipt.id,
       makeDraftInput({ supplierId: '' })
     )
     expect(badUpdate.ok).toBe(false)
-    expect(service.getReceipt(created.receipt.id)?.supplierId).toBe('s001')
+    expect((await service.getReceipt(created.receipt.id))?.supplierId).toBe('s001')
 
-    const updated = service.updateDraft(
+    const updated = await service.updateDraft(
       created.receipt.id,
       makeDraftInput({
         supplierInvoiceNo: 'INV-900',
@@ -220,13 +218,13 @@ describe('purchaseService', () => {
     expect(updated.receipt.items[0].productName).toBe('Fresh Milk')
   })
 
-  it('confirms a valid draft into received status and prevents later edits or re-confirmation', () => {
+  it('confirms a valid draft into received status and prevents later edits or re-confirmation', async () => {
     const service = createPurchaseService({
       products: PRODUCTS,
       now: createClock(),
     })
 
-    const created = service.createDraft(
+    const created = await service.createDraft(
       makeDraftInput({
         supplierInvoiceNo: 'INV-42',
         items: [
@@ -245,9 +243,9 @@ describe('purchaseService', () => {
     expect(created.ok).toBe(true)
     if (!created.ok) return
 
-    expect(service.validateForConfirmation(created.receipt.id).valid).toBe(true)
+    expect((await service.validateForConfirmation(created.receipt.id)).valid).toBe(true)
 
-    const confirmed = service.confirmReceipt(created.receipt.id)
+    const confirmed = await service.confirmReceipt(created.receipt.id)
     expect(confirmed.ok).toBe(true)
     if (!confirmed.ok) return
 
@@ -255,8 +253,7 @@ describe('purchaseService', () => {
     expect(confirmed.receipt.confirmedAt).toBeTruthy()
     expect(confirmed.receipt.grandTotal).toBe(315)
 
-    // Confirmed receipts cannot be edited, re-confirmed, or cancelled.
-    const editAfterConfirm = service.updateDraft(
+    const editAfterConfirm = await service.updateDraft(
       created.receipt.id,
       makeDraftInput({ supplierInvoiceNo: 'INV-43' })
     )
@@ -265,29 +262,29 @@ describe('purchaseService', () => {
       expect(editAfterConfirm.error).toBe('INVALID_STATUS')
     }
 
-    const reconfirm = service.confirmReceipt(created.receipt.id)
+    const reconfirm = await service.confirmReceipt(created.receipt.id)
     expect(reconfirm.ok).toBe(false)
     if (!reconfirm.ok) {
       expect(reconfirm.error).toBe('INVALID_STATUS')
     }
 
-    const cancelConfirmed = service.cancelDraft(created.receipt.id)
+    const cancelConfirmed = await service.cancelDraft(created.receipt.id)
     expect(cancelConfirmed.ok).toBe(false)
     if (!cancelConfirmed.ok) {
       expect(cancelConfirmed.error).toBe('INVALID_STATUS')
     }
   })
 
-  it('supports cancelling drafts, filtering receipts, and handling missing IDs', () => {
+  it('supports cancelling drafts, filtering receipts, and handling missing IDs', async () => {
     const service = createPurchaseService({
       products: PRODUCTS,
       now: createClock(),
     })
 
-    const r1 = service.createDraft(
+    const r1 = await service.createDraft(
       makeDraftInput({ supplierId: 's001', supplierInvoiceNo: 'INV-A' })
     )
-    const r2 = service.createDraft(
+    const r2 = await service.createDraft(
       makeDraftInput({
         supplierId: 's002',
         supplierInvoiceNo: 'INV-B',
@@ -297,25 +294,45 @@ describe('purchaseService', () => {
     expect(r1.ok && r2.ok).toBe(true)
     if (!r1.ok || !r2.ok) return
 
-    const cancelled = service.cancelDraft(r1.receipt.id)
+    const cancelled = await service.cancelDraft(r1.receipt.id)
     expect(cancelled.ok).toBe(true)
     if (cancelled.ok) {
       expect(cancelled.receipt.status).toBe('cancelled')
       expect(cancelled.receipt.cancelledAt).toBeTruthy()
     }
 
-    expect(service.listReceipts({ status: 'cancelled' })).toHaveLength(1)
-    expect(service.listReceipts({ supplierId: 's002' })).toHaveLength(1)
-    expect(service.listReceipts({ search: 'hillside' })).toHaveLength(1)
-    expect(service.listReceipts({ dateFrom: '2026-12-09' })).toHaveLength(1)
-    expect(service.getSuppliers().length).toBeGreaterThanOrEqual(6)
+    expect(await service.listReceipts({ status: 'cancelled' })).toHaveLength(1)
+    expect(await service.listReceipts({ supplierId: 's002' })).toHaveLength(1)
+    expect(await service.listReceipts({ search: 'hillside' })).toHaveLength(1)
+    expect(await service.listReceipts({ dateFrom: '2026-12-09' })).toHaveLength(1)
+    expect((await service.getSuppliers()).length).toBeGreaterThanOrEqual(6)
 
-    const missingUpdate = service.updateDraft('missing', makeDraftInput())
+    const missingUpdate = await service.updateDraft('missing', makeDraftInput())
     expect(missingUpdate.ok).toBe(false)
     if (!missingUpdate.ok) expect(missingUpdate.error).toBe('NOT_FOUND')
 
-    const missingConfirm = service.confirmReceipt('missing')
+    const missingConfirm = await service.confirmReceipt('missing')
     expect(missingConfirm.ok).toBe(false)
     if (!missingConfirm.ok) expect(missingConfirm.error).toBe('NOT_FOUND')
+  })
+
+  it('desktop service disables confirmation and rejects gracefully outside WebView2', async () => {
+    vi.stubGlobal('window', {})
+    try {
+      const desktop = createDesktopPurchaseService(PRODUCTS)
+      expect(desktop.supportsConfirmation).toBe(false)
+
+      const check = await desktop.validateForConfirmation('grn-1')
+      expect(check.valid).toBe(false)
+      expect(check.fieldErrors.status).toMatch(/not enabled in desktop SQLite/i)
+
+      const confirm = await desktop.confirmReceipt('grn-1')
+      expect(confirm.ok).toBe(false)
+      if (!confirm.ok) expect(confirm.error).toBe('INVALID_STATUS')
+
+      await expect(desktop.listReceipts()).rejects.toThrow('NOT_DESKTOP')
+    } finally {
+      vi.unstubAllGlobals()
+    }
   })
 })

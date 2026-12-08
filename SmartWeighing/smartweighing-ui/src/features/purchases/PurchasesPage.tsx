@@ -1,10 +1,10 @@
 /* ==========================================================================
-   Growth Enzyme WeighPOS — Purchases Page (Isolated Slice)
-   Lists purchase receipts and provides create/edit draft and confirm flows
-   using the in-memory purchaseService. Not wired into shell navigation yet.
+   Growth Enzyme WeighPOS — Purchases Page
+   Loads suppliers & receipts asynchronously from PurchaseService and
+   provides create/edit/cancel draft flows with explicit error & loading states.
    ========================================================================== */
 
-import { useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
 import { Button } from '../../design-system/components'
 import ReceiptForm from './components/ReceiptForm'
 import ReceiptList from './components/ReceiptList'
@@ -13,7 +13,7 @@ import {
   type PurchaseProductInfo,
   type PurchaseService,
 } from './services/purchaseService'
-import type { PurchaseReceipt, ReceiptFilter } from './types'
+import type { PurchaseReceipt, ReceiptFilter, Supplier } from './types'
 import './purchases.css'
 
 export interface PurchasesPageProps {
@@ -48,40 +48,90 @@ const PurchasesPage = ({
 
   const [filter, setFilter] = useState<ReceiptFilter>(INITIAL_FILTER)
   const [viewMode, setViewMode] = useState<'list' | 'form'>('list')
-  const [activeReceiptId, setActiveReceiptId] = useState<string | null>(null)
-  const [revision, setRevision] = useState(0)
+  const [suppliers, setSuppliers] = useState<Supplier[]>([])
+  const [allReceiptsCount, setAllReceiptsCount] = useState(0)
+  const [filteredReceipts, setFilteredReceipts] = useState<PurchaseReceipt[]>([])
+  const [activeReceipt, setActiveReceipt] = useState<PurchaseReceipt | null>(null)
+  const [loadingList, setLoadingList] = useState(true)
+  const [openingReceipt, setOpeningReceipt] = useState(false)
+  const [loadError, setLoadError] = useState<string | null>(null)
   const [notice, setNotice] = useState('')
+  const [revision, setRevision] = useState(0)
 
-  const suppliers = useMemo(() => service.getSuppliers(), [service])
-  const allReceipts = useMemo(() => {
-    void revision
-    return service.listReceipts()
-  }, [service, revision])
+  const refreshData = useCallback(async () => {
+    setLoadError(null)
+    try {
+      const [supList, allList, filteredList] = await Promise.all([
+        service.getSuppliers(),
+        service.listReceipts(),
+        service.listReceipts(filter),
+      ])
+      setSuppliers(supList)
+      setAllReceiptsCount(allList.length)
+      setFilteredReceipts(filteredList)
+    } catch (err) {
+      setLoadError(
+        err instanceof Error ? err.message : 'Failed to load purchases from storage'
+      )
+    } finally {
+      setLoadingList(false)
+    }
+  }, [service, filter])
 
-  const filteredReceipts = useMemo(() => {
-    void revision
-    return service.listReceipts(filter)
+  useEffect(() => {
+    let active = true
+    void (async () => {
+      try {
+        const [supList, allList, filteredList] = await Promise.all([
+          service.getSuppliers(),
+          service.listReceipts(),
+          service.listReceipts(filter),
+        ])
+        if (!active) return
+        setSuppliers(supList)
+        setAllReceiptsCount(allList.length)
+        setFilteredReceipts(filteredList)
+        setLoadError(null)
+      } catch (err) {
+        if (!active) return
+        setLoadError(
+          err instanceof Error ? err.message : 'Failed to load purchases from storage'
+        )
+      } finally {
+        if (active) setLoadingList(false)
+      }
+    })()
+    return () => {
+      active = false
+    }
   }, [service, filter, revision])
 
-  const activeReceipt = useMemo(() => {
-    void revision
-    return activeReceiptId ? service.getReceipt(activeReceiptId) : null
-  }, [service, activeReceiptId, revision])
-
   const handleCreateDraft = () => {
-    setActiveReceiptId(null)
+    setActiveReceipt(null)
     setViewMode('form')
   }
 
-  const handleOpenReceipt = (receipt: PurchaseReceipt) => {
-    setActiveReceiptId(receipt.id)
-    setViewMode('form')
+  const handleOpenReceipt = async (receipt: PurchaseReceipt) => {
+    if (openingReceipt) return
+    setOpeningReceipt(true)
+    setLoadError(null)
+    try {
+      const latest = await service.getReceipt(receipt.id)
+      setActiveReceipt(latest ?? receipt)
+      setViewMode('form')
+    } catch (err) {
+      setLoadError(
+        err instanceof Error ? err.message : 'Failed to load receipt details'
+      )
+    } finally {
+      setOpeningReceipt(false)
+    }
   }
 
   const handleSaved = (_receipt: PurchaseReceipt, message: string) => {
     setRevision((n) => n + 1)
     setNotice(message)
-    setActiveReceiptId(null)
+    setActiveReceipt(null)
     setViewMode('list')
   }
 
@@ -95,7 +145,7 @@ const PurchasesPage = ({
           products={[...products]}
           service={service}
           onBack={() => {
-            setActiveReceiptId(null)
+            setActiveReceipt(null)
             setViewMode('list')
           }}
           onSaved={handleSaved}
@@ -110,12 +160,18 @@ const PurchasesPage = ({
         <div className="purchases-page__heading">
           <h2 className="purchases-page__title">Goods receipts</h2>
           <p className="purchases-page__subtitle">
-            In-memory draft and confirmation slice · {allReceipts.length}{' '}
-            {allReceipts.length === 1 ? 'receipt' : 'receipts'} in session
+            {service.supportsConfirmation
+              ? `Browser preview (in-memory only, not shared with desktop) · ${allReceiptsCount} ${allReceiptsCount === 1 ? 'receipt' : 'receipts'}`
+              : `Desktop SQLite · draft-only persistence (no inventory updates) · ${allReceiptsCount} ${allReceiptsCount === 1 ? 'receipt' : 'receipts'}`}
           </p>
         </div>
         <div className="purchases-page__actions">
-          <Button variant="primary" size="md" onClick={handleCreateDraft}>
+          <Button
+            variant="primary"
+            size="md"
+            disabled={loadingList || openingReceipt || Boolean(loadError)}
+            onClick={handleCreateDraft}
+          >
             New receipt draft
           </Button>
         </div>
@@ -127,18 +183,49 @@ const PurchasesPage = ({
         </div>
       )}
 
-      <ReceiptList
-        receipts={filteredReceipts}
-        suppliers={suppliers}
-        filter={filter}
-        hasAnyReceipts={allReceipts.length > 0}
-        onFilterChange={(updates) =>
-          setFilter((prev) => ({ ...prev, ...updates }))
-        }
-        onClearFilters={() => setFilter(INITIAL_FILTER)}
-        onCreateDraft={handleCreateDraft}
-        onOpenReceipt={handleOpenReceipt}
-      />
+      {loadError && (
+        <div className="receipt-form__validation" role="alert">
+          <p className="receipt-form__validation-title">Failed to load purchases</p>
+          <p className="receipt-form__scope-note">{loadError}</p>
+          <div className="purchases-page__actions" style={{ marginTop: 8 }}>
+            <Button
+              type="button"
+              variant="secondary"
+              size="sm"
+              onClick={() => {
+                setLoadingList(true)
+                void refreshData()
+              }}
+            >
+              Retry
+            </Button>
+          </div>
+        </div>
+      )}
+
+      {loadingList ? (
+        <div className="purchases-list">
+          <div className="purchases-list__empty" role="status" aria-busy="true">
+            <p className="purchases-list__empty-title">Loading purchase receipts…</p>
+            <p className="purchases-list__empty-detail">
+              Reading suppliers and saved drafts
+            </p>
+          </div>
+        </div>
+      ) : (
+        <ReceiptList
+          receipts={filteredReceipts}
+          suppliers={suppliers}
+          filter={filter}
+          hasAnyReceipts={allReceiptsCount > 0}
+          onFilterChange={(updates) =>
+            setFilter((prev) => ({ ...prev, ...updates }))
+          }
+          onClearFilters={() => setFilter(INITIAL_FILTER)}
+          onCreateDraft={handleCreateDraft}
+          onOpenReceipt={(receipt) => void handleOpenReceipt(receipt)}
+        />
+      )}
     </div>
   )
 }

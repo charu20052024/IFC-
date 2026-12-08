@@ -150,6 +150,8 @@ const ReceiptForm = ({
   const [validationMode, setValidationMode] = useState<'draft' | 'confirm' | null>(
     null
   )
+  const [bridgeError, setBridgeError] = useState<string | null>(null)
+  const [submitting, setSubmitting] = useState(false)
   const [confirmDialogOpen, setConfirmDialogOpen] = useState(false)
   const [cancelDialogOpen, setCancelDialogOpen] = useState(false)
 
@@ -232,69 +234,115 @@ const ReceiptForm = ({
     setValidationMode(mode)
   }
 
-  const handleSaveDraft = () => {
-    if (isReadOnly) return
-    const res = isEditing
-      ? service.updateDraft(receipt.id, draftInput)
-      : service.createDraft(draftInput)
+  const handleSaveDraft = async () => {
+    if (isReadOnly || submitting) return
+    setSubmitting(true)
+    setBridgeError(null)
+    try {
+      const res = isEditing
+        ? await service.updateDraft(receipt.id, draftInput)
+        : await service.createDraft(draftInput)
 
-    if (!res.ok) {
-      applyMutationFailure(res, 'draft')
-      return
+      if (!res.ok) {
+        applyMutationFailure(res, 'draft')
+        return
+      }
+
+      setValidation(null)
+      setValidationMode(null)
+      onSaved(
+        res.receipt,
+        isEditing
+          ? `Draft ${res.receipt.receiptNumber} updated`
+          : `Draft ${res.receipt.receiptNumber} created`
+      )
+    } catch (err) {
+      setBridgeError(
+        err instanceof Error ? err.message : 'Failed to save draft through desktop bridge'
+      )
+    } finally {
+      setSubmitting(false)
     }
-
-    setValidation(null)
-    setValidationMode(null)
-    onSaved(
-      res.receipt,
-      isEditing
-        ? `Draft ${res.receipt.receiptNumber} updated`
-        : `Draft ${res.receipt.receiptNumber} created`
-    )
   }
 
-  const handleRequestConfirm = () => {
-    if (!receipt || receipt.status !== 'draft') return
-    const check = service.validateForConfirmation(draftInput)
-    if (!check.valid) {
-      setValidation(check)
-      setValidationMode('confirm')
+  const handleRequestConfirm = async () => {
+    if (!receipt || receipt.status !== 'draft' || !service.supportsConfirmation || submitting) {
       return
     }
-    setValidation(null)
-    setValidationMode(null)
-    setConfirmDialogOpen(true)
+    setSubmitting(true)
+    setBridgeError(null)
+    try {
+      const check = await service.validateForConfirmation(draftInput)
+      if (!check.valid) {
+        setValidation(check)
+        setValidationMode('confirm')
+        return
+      }
+      setValidation(null)
+      setValidationMode(null)
+      setConfirmDialogOpen(true)
+    } catch (err) {
+      setBridgeError(
+        err instanceof Error ? err.message : 'Failed to validate receipt for confirmation'
+      )
+    } finally {
+      setSubmitting(false)
+    }
   }
 
-  const handleConfirmApproved = () => {
-    if (!receipt || receipt.status !== 'draft') return
-    const saved = service.updateDraft(receipt.id, draftInput)
-    if (!saved.ok) {
+  const handleConfirmApproved = async () => {
+    if (!receipt || receipt.status !== 'draft' || !service.supportsConfirmation || submitting) {
+      return
+    }
+    setSubmitting(true)
+    setBridgeError(null)
+    try {
+      const saved = await service.updateDraft(receipt.id, draftInput)
+      if (!saved.ok) {
+        setConfirmDialogOpen(false)
+        applyMutationFailure(saved, 'confirm')
+        return
+      }
+      const confirmed = await service.confirmReceipt(receipt.id)
       setConfirmDialogOpen(false)
-      applyMutationFailure(saved, 'confirm')
-      return
+      if (!confirmed.ok) {
+        applyMutationFailure(confirmed, 'confirm')
+        return
+      }
+      onSaved(
+        confirmed.receipt,
+        `Receipt ${confirmed.receipt.receiptNumber} confirmed in session (inventory and SQLite not updated)`
+      )
+    } catch (err) {
+      setConfirmDialogOpen(false)
+      setBridgeError(
+        err instanceof Error ? err.message : 'Failed to confirm receipt'
+      )
+    } finally {
+      setSubmitting(false)
     }
-    const confirmed = service.confirmReceipt(receipt.id)
-    setConfirmDialogOpen(false)
-    if (!confirmed.ok) {
-      applyMutationFailure(confirmed, 'confirm')
-      return
-    }
-    onSaved(
-      confirmed.receipt,
-      `Receipt ${confirmed.receipt.receiptNumber} confirmed in session (inventory and SQLite not updated)`
-    )
   }
 
-  const handleCancelDraftApproved = () => {
-    if (!receipt || receipt.status !== 'draft') return
-    const res = service.cancelDraft(receipt.id)
-    setCancelDialogOpen(false)
-    if (!res.ok) {
-      applyMutationFailure(res, 'draft')
-      return
+  const handleCancelDraftApproved = async () => {
+    if (!receipt || receipt.status !== 'draft' || submitting) return
+    setSubmitting(true)
+    setBridgeError(null)
+    try {
+      const res = await service.cancelDraft(receipt.id)
+      setCancelDialogOpen(false)
+      if (!res.ok) {
+        applyMutationFailure(res, 'draft')
+        return
+      }
+      onSaved(res.receipt, `Draft ${res.receipt.receiptNumber} cancelled`)
+    } catch (err) {
+      setCancelDialogOpen(false)
+      setBridgeError(
+        err instanceof Error ? err.message : 'Failed to cancel draft through desktop bridge'
+      )
+    } finally {
+      setSubmitting(false)
     }
-    onSaved(res.receipt, `Draft ${res.receipt.receiptNumber} cancelled`)
   }
 
   const statusBadge = receipt
@@ -316,13 +364,22 @@ const ReceiptForm = ({
             <Badge variant={statusBadge.variant}>{statusBadge.label}</Badge>
           </div>
           <p className="receipt-form__scope-note">
-            In-memory session slice — saving or confirming does not update inventory or SQLite
+            {service.supportsConfirmation
+              ? 'Browser preview session — drafts and confirmations are not shared with desktop SQLite'
+              : 'Desktop SQLite draft slice — saving or cancelling persists locally; confirmation and inventory updates are not enabled yet'}
           </p>
         </div>
-        <Button type="button" variant="ghost" size="md" onClick={onBack}>
+        <Button type="button" variant="ghost" size="md" disabled={submitting} onClick={onBack}>
           Back to receipts
         </Button>
       </header>
+
+      {bridgeError && (
+        <div className="receipt-form__validation" role="alert">
+          <p className="receipt-form__validation-title">Desktop bridge error</p>
+          <p className="receipt-form__scope-note">{bridgeError}</p>
+        </div>
+      )}
 
       {validation && !validation.valid && (
         <div className="receipt-form__validation" role="alert">
@@ -787,7 +844,7 @@ const ReceiptForm = ({
 
       <footer className="receipt-form__footer">
         <div className="receipt-form__footer-group">
-          <Button type="button" variant="ghost" size="md" onClick={onBack}>
+          <Button type="button" variant="ghost" size="md" disabled={submitting} onClick={onBack}>
             {isReadOnly ? 'Back to receipts' : 'Cancel'}
           </Button>
           {receipt && receipt.status === 'draft' && (
@@ -795,6 +852,7 @@ const ReceiptForm = ({
               type="button"
               variant="ghost"
               size="md"
+              disabled={submitting}
               onClick={() => setCancelDialogOpen(true)}
             >
               Cancel draft
@@ -806,27 +864,31 @@ const ReceiptForm = ({
           <div className="receipt-form__footer-group">
             <Button
               type="button"
-              variant={isEditing ? 'secondary' : 'primary'}
+              variant={isEditing && service.supportsConfirmation ? 'secondary' : 'primary'}
               size="md"
-              onClick={handleSaveDraft}
+              isLoading={submitting}
+              onClick={() => void handleSaveDraft()}
             >
               {isEditing ? 'Save draft changes' : 'Save draft'}
             </Button>
 
-            {isEditing ? (
+            {isEditing && service.supportsConfirmation ? (
               <div className="receipt-form__confirm-box">
                 <Button
                   type="button"
                   variant="primary"
                   size="md"
-                  onClick={handleRequestConfirm}
+                  disabled={submitting}
+                  onClick={() => void handleRequestConfirm()}
                 >
                   Validate &amp; confirm receipt
                 </Button>
               </div>
             ) : (
               <span className="receipt-form__hint">
-                Save draft first before confirming
+                {service.supportsConfirmation
+                  ? 'Save draft first before confirming'
+                  : 'Draft-only SQLite persistence'}
               </span>
             )}
           </div>
@@ -835,7 +897,9 @@ const ReceiptForm = ({
 
       <Dialog
         open={confirmDialogOpen}
-        onClose={() => setConfirmDialogOpen(false)}
+        onClose={() => {
+          if (!submitting) setConfirmDialogOpen(false)
+        }}
         title="Confirm purchase receipt?"
         description={
           receipt
@@ -845,7 +909,7 @@ const ReceiptForm = ({
         cancelLabel="Keep as draft"
         confirmLabel="Confirm receipt"
         confirmVariant="primary"
-        onConfirm={handleConfirmApproved}
+        onConfirm={() => void handleConfirmApproved()}
       >
         <p className="receipt-form__scope-note">
           Once confirmed, this receipt becomes read-only. Grand total:{' '}
@@ -855,7 +919,9 @@ const ReceiptForm = ({
 
       <Dialog
         open={cancelDialogOpen}
-        onClose={() => setCancelDialogOpen(false)}
+        onClose={() => {
+          if (!submitting) setCancelDialogOpen(false)
+        }}
         title="Cancel this draft?"
         description={
           receipt
@@ -865,7 +931,7 @@ const ReceiptForm = ({
         cancelLabel="Keep draft"
         confirmLabel="Cancel draft"
         confirmVariant="danger"
-        onConfirm={handleCancelDraftApproved}
+        onConfirm={() => void handleCancelDraftApproved()}
       >
         <p className="receipt-form__scope-note">
           Cancelled drafts remain visible in the receipt list as read-only.
