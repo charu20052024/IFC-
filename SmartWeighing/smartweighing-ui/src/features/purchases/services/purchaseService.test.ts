@@ -1,10 +1,38 @@
-import { describe, expect, it, vi } from 'vitest'
-import type { ReceiptDraftInput } from '../types'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import type { PurchaseReceipt, ReceiptDraftInput, Supplier } from '../types'
+import { computeReceiptTotals } from './calculations'
 import {
+  BROWSER_PURCHASE_STORAGE_KEY,
   createDesktopPurchaseService,
+  createHttpPurchaseService,
   createPurchaseService,
+  resolveBrowserPurchaseSession,
   type PurchaseProductInfo,
 } from './purchaseService'
+
+function createMemoryStorage(): Storage {
+  const store = new Map<string, string>()
+  return {
+    get length() {
+      return store.size
+    },
+    clear() {
+      store.clear()
+    },
+    getItem(key: string) {
+      return store.has(key) ? store.get(key)! : null
+    },
+    key(index: number) {
+      return Array.from(store.keys())[index] ?? null
+    },
+    removeItem(key: string) {
+      store.delete(key)
+    },
+    setItem(key: string, value: string) {
+      store.set(key, String(value))
+    },
+  }
+}
 
 const PRODUCTS: PurchaseProductInfo[] = [
   {
@@ -57,6 +85,10 @@ const makeDraftInput = (
 })
 
 describe('purchaseService', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals()
+  })
+
   it('creates a receipt draft using calculation helpers and catalog metadata', async () => {
     const service = createPurchaseService({
       products: PRODUCTS,
@@ -334,5 +366,335 @@ describe('purchaseService', () => {
     } finally {
       vi.unstubAllGlobals()
     }
+  })
+
+  it('HTTP browser service shares drafts across reloads and maps domain errors without memory fallback', async () => {
+    const suppliers: Supplier[] = [
+      {
+        id: 'sup-db-1',
+        name: 'Green Valley Farms',
+        code: 'GVF',
+      },
+    ]
+    const dbProducts: PurchaseProductInfo[] = [
+      {
+        id: 'prod-db-1',
+        nameEn: 'Tomato',
+        sku: 'VEG001',
+        unit: 'kg',
+        expiryTracking: false,
+      },
+    ]
+    const receipts = new Map<string, PurchaseReceipt>()
+    let seq = 0
+
+    const mockApiFetch: typeof fetch = vi.fn(async (input, init) => {
+      const url = new URL(String(input))
+      const method = (init?.method ?? 'GET').toUpperCase()
+      const jsonRes = (status: number, body: unknown) =>
+        new Response(JSON.stringify(body), {
+          status,
+          headers: { 'Content-Type': 'application/json' },
+        })
+
+      if (url.pathname === '/api/products' && method === 'GET') {
+        return jsonRes(200, { products: dbProducts })
+      }
+      if (url.pathname === '/api/suppliers' && method === 'GET') {
+        return jsonRes(200, { suppliers })
+      }
+      if (url.pathname === '/api/purchases' && method === 'GET') {
+        return jsonRes(200, { receipts: Array.from(receipts.values()) })
+      }
+      if (url.pathname === '/api/purchases/drafts' && method === 'POST') {
+        const draft = JSON.parse(String(init?.body ?? '{}')) as ReceiptDraftInput
+        if (draft.items.some((l) => l.productId === 'missing')) {
+          return jsonRes(400, { ok: false, error: 'PRODUCT_NOT_FOUND:missing' })
+        }
+        seq += 1
+        const id = `grn-db-${seq}`
+        const computed = computeReceiptTotals(draft.items, draft.discount, draft.taxMode)
+        const receipt: PurchaseReceipt = {
+          id,
+          receiptNumber: `GRN-${String(seq).padStart(4, '0')}`,
+          supplierId: draft.supplierId,
+          supplierName: 'Green Valley Farms',
+          supplierInvoiceNo: draft.supplierInvoiceNo,
+          invoiceDate: draft.invoiceDate,
+          receivedDate: draft.receivedDate,
+          purchaseOrderRef: draft.purchaseOrderRef,
+          notes: draft.notes,
+          taxMode: draft.taxMode,
+          discount: computed.totals.discount,
+          status: 'draft',
+          items: draft.items.map((line, i) => ({
+            id: `${id}-line-${i + 1}`,
+            productId: line.productId,
+            productName: 'Tomato',
+            sku: 'VEG001',
+            unit: 'kg',
+            orderedQty: line.orderedQty,
+            receivedQty: line.receivedQty,
+            unitCost: line.unitCost,
+            taxRate: line.taxRate,
+            batchNumber: line.batchNumber,
+            expiryDate: line.expiryDate,
+            lineTotal: computed.lines[i].lineTotal,
+            taxAmount: computed.lines[i].taxAmount,
+          })),
+          totalItems: draft.items.length,
+          totalOrderedQty: draft.items.reduce((s, l) => s + l.orderedQty, 0),
+          totalReceivedQty: draft.items.reduce((s, l) => s + l.receivedQty, 0),
+          subtotal: computed.totals.subtotal,
+          taxTotal: computed.totals.taxTotal,
+          grandTotal: computed.totals.grandTotal,
+          createdAt: '2026-12-08T10:00:00Z',
+          updatedAt: '2026-12-08T10:00:00Z',
+        }
+        receipts.set(id, receipt)
+        return jsonRes(201, { receipt })
+      }
+      if (url.pathname.startsWith('/api/purchases/drafts/') && url.pathname.endsWith('/cancel') && method === 'POST') {
+        const id = decodeURIComponent(url.pathname.slice('/api/purchases/drafts/'.length, -'/cancel'.length))
+        const existing = receipts.get(id)
+        if (!existing) return jsonRes(404, { ok: false, error: 'RECEIPT_NOT_FOUND' })
+        if (existing.status !== 'draft') {
+          return jsonRes(409, { ok: false, error: `INVALID_STATUS:Cannot cancel ${existing.status}` })
+        }
+        const cancelled: PurchaseReceipt = {
+          ...existing,
+          status: 'cancelled',
+          cancelledAt: '2026-12-08T10:05:00Z',
+        }
+        receipts.set(id, cancelled)
+        return jsonRes(200, { receipt: cancelled })
+      }
+      if (url.pathname.startsWith('/api/purchases/drafts/') && method === 'PUT') {
+        const id = decodeURIComponent(url.pathname.slice('/api/purchases/drafts/'.length))
+        const existing = receipts.get(id)
+        if (!existing) return jsonRes(404, { ok: false, error: 'RECEIPT_NOT_FOUND' })
+        const draft = JSON.parse(String(init?.body ?? '{}')) as ReceiptDraftInput
+        const computed = computeReceiptTotals(draft.items, draft.discount, draft.taxMode)
+        const updated: PurchaseReceipt = {
+          ...existing,
+          supplierInvoiceNo: draft.supplierInvoiceNo,
+          grandTotal: computed.totals.grandTotal,
+          updatedAt: '2026-12-08T10:02:00Z',
+        }
+        receipts.set(id, updated)
+        return jsonRes(200, { receipt: updated })
+      }
+      if (url.pathname.startsWith('/api/purchases/') && method === 'GET') {
+        const id = decodeURIComponent(url.pathname.slice('/api/purchases/'.length))
+        const found = receipts.get(id)
+        if (!found) return jsonRes(404, { ok: false, error: 'RECEIPT_NOT_FOUND' })
+        return jsonRes(200, { receipt: found })
+      }
+      return jsonRes(404, { ok: false, error: 'NOT_FOUND' })
+    })
+
+    // 1. Browser session selects browser-http with desktop SQLite products when API is reachable.
+    const session = await resolveBrowserPurchaseSession(
+      async () => PRODUCTS,
+      { baseUrl: 'http://127.0.0.1:5174', fetchFn: mockApiFetch }
+    )
+    expect(session.mode).toBe('browser-http')
+    expect(session.products[0]?.id).toBe('prod-db-1')
+
+    const created = await session.service.createDraft(
+      makeDraftInput({
+        supplierId: 'sup-db-1',
+        supplierInvoiceNo: 'INV-HTTP-1',
+        items: [
+          {
+            productId: 'prod-db-1',
+            orderedQty: 5,
+            receivedQty: 5,
+            unitCost: 40,
+            taxRate: 5,
+            batchNumber: 'B1',
+            expiryDate: '',
+          },
+        ],
+      })
+    )
+    expect(created.ok).toBe(true)
+    if (!created.ok) return
+
+    const updated = await session.service.updateDraft(
+      created.receipt.id,
+      makeDraftInput({
+        supplierId: 'sup-db-1',
+        supplierInvoiceNo: 'INV-HTTP-2',
+        items: [
+          {
+            productId: 'prod-db-1',
+            orderedQty: 5,
+            receivedQty: 5,
+            unitCost: 50,
+            taxRate: 5,
+            batchNumber: 'B1',
+            expiryDate: '',
+          },
+        ],
+      })
+    )
+    expect(updated.ok).toBe(true)
+
+    // 2. Simulating localhost page refresh: new service instance still loads the saved & updated draft.
+    const reloadedSession = await resolveBrowserPurchaseSession(
+      async () => PRODUCTS,
+      { baseUrl: 'http://127.0.0.1:5174', fetchFn: mockApiFetch }
+    )
+    expect(reloadedSession.mode).toBe('browser-http')
+    const listedAfterRefresh = await reloadedSession.service.listReceipts()
+    expect(listedAfterRefresh).toHaveLength(1)
+    expect(listedAfterRefresh[0].supplierInvoiceNo).toBe('INV-HTTP-2')
+    expect((await reloadedSession.service.getReceipt(created.receipt.id))?.supplierInvoiceNo).toBe(
+      'INV-HTTP-2'
+    )
+    expect(await reloadedSession.service.getReceipt('non-existent')).toBeNull()
+
+    // 3. Domain 404/409/400 errors map cleanly without crashing.
+    const cancelled = await reloadedSession.service.cancelDraft(created.receipt.id)
+    expect(cancelled.ok).toBe(true)
+    const recancel = await reloadedSession.service.cancelDraft(created.receipt.id)
+    expect(recancel.ok).toBe(false)
+    if (!recancel.ok) expect(recancel.error).toBe('INVALID_STATUS')
+  })
+
+  it('falls back to in-memory only at session startup and never silently falls back after a save failure', async () => {
+    const offlineFetch: typeof fetch = vi.fn().mockRejectedValue(new TypeError('Failed to fetch'))
+    const fallbackSession = await resolveBrowserPurchaseSession(
+      async () => PRODUCTS,
+      { baseUrl: 'http://127.0.0.1:5174', fetchFn: offlineFetch }
+    )
+    expect(fallbackSession.mode).toBe('browser-memory')
+    expect(fallbackSession.service.supportsConfirmation).toBe(true)
+    expect(fallbackSession.apiError).toMatch(/Desktop SQLite API unavailable/i)
+
+    // Mid-session disconnect during createDraft must throw instead of silently saving in memory.
+    const disconnectingHttp = createHttpPurchaseService(PRODUCTS, {
+      baseUrl: 'http://127.0.0.1:5174',
+      fetchFn: offlineFetch,
+    })
+    expect(disconnectingHttp.mode).toBe('browser-http')
+    await expect(disconnectingHttp.createDraft(makeDraftInput())).rejects.toThrow(
+      /Desktop SQLite API unavailable/i
+    )
+    await expect(disconnectingHttp.cancelDraft('grn-1')).rejects.toThrow(
+      /Desktop SQLite API unavailable/i
+    )
+  })
+
+  it('persists browser preview create, update, cancel, list, and get across reloads via localStorage', async () => {
+    const storage = createMemoryStorage()
+    vi.stubGlobal('localStorage', storage)
+
+    const session1 = createPurchaseService({
+      products: PRODUCTS,
+      now: createClock(),
+    })
+
+    const r1 = await session1.createDraft(
+      makeDraftInput({ supplierInvoiceNo: 'BROWSER-001', notes: 'First save' })
+    )
+    const r2 = await session1.createDraft(
+      makeDraftInput({ supplierInvoiceNo: 'BROWSER-002' })
+    )
+    expect(r1.ok && r2.ok).toBe(true)
+    if (!r1.ok || !r2.ok) return
+
+    const updated = await session1.updateDraft(
+      r1.receipt.id,
+      makeDraftInput({ supplierInvoiceNo: 'BROWSER-001-REV', discount: 10 })
+    )
+    expect(updated.ok).toBe(true)
+
+    const cancelled = await session1.cancelDraft(r2.receipt.id)
+    expect(cancelled.ok).toBe(true)
+
+    expect(storage.getItem(BROWSER_PURCHASE_STORAGE_KEY)).toBeTruthy()
+
+    // Simulate page reload with a brand-new service instance backed by the same localStorage.
+    const reloaded = createPurchaseService({
+      products: PRODUCTS,
+      now: createClock(),
+    })
+
+    const allAfterReload = await reloaded.listReceipts()
+    expect(allAfterReload).toHaveLength(2)
+
+    const fetched1 = await reloaded.getReceipt(r1.receipt.id)
+    expect(fetched1?.supplierInvoiceNo).toBe('BROWSER-001-REV')
+    expect(fetched1?.status).toBe('draft')
+    expect(fetched1?.discount).toBe(10)
+
+    const fetched2 = await reloaded.getReceipt(r2.receipt.id)
+    expect(fetched2?.status).toBe('cancelled')
+    expect(fetched2?.cancelledAt).toBeTruthy()
+
+    // Sequence advances past reloaded receipts instead of overwriting GRN-0001/GRN-0002.
+    const r3 = await reloaded.createDraft(
+      makeDraftInput({ supplierInvoiceNo: 'BROWSER-003' })
+    )
+    expect(r3.ok).toBe(true)
+    if (r3.ok) {
+      expect(r3.receipt.id).toBe('grn-3')
+      expect(r3.receipt.receiptNumber).toBe('GRN-0003')
+    }
+  })
+
+  it('handles corrupted, unexpected, and quota-limited localStorage safely without throwing', async () => {
+    const storage = createMemoryStorage()
+    vi.stubGlobal('localStorage', storage)
+
+    // 1. Corrupt JSON string
+    storage.setItem(BROWSER_PURCHASE_STORAGE_KEY, '{not valid json')
+    const fromCorrupt = createPurchaseService({ products: PRODUCTS, now: createClock() })
+    expect(await fromCorrupt.listReceipts()).toEqual([])
+    const createdAfterCorrupt = await fromCorrupt.createDraft(makeDraftInput())
+    expect(createdAfterCorrupt.ok).toBe(true)
+
+    // 2. Mixed valid + invalid records in stored array
+    const validSample = (await fromCorrupt.listReceipts())[0]
+    storage.setItem(
+      BROWSER_PURCHASE_STORAGE_KEY,
+      JSON.stringify({
+        seq: 5,
+        receipts: [
+          validSample,
+          { id: 'bad-1', status: 'unknown-status' },
+          null,
+          42,
+        ],
+      })
+    )
+    const fromMixed = createPurchaseService({ products: PRODUCTS, now: createClock() })
+    const mixedList = await fromMixed.listReceipts()
+    expect(mixedList).toHaveLength(1)
+    expect(mixedList[0].id).toBe(validSample.id)
+
+    const nextAfterMixed = await fromMixed.createDraft(makeDraftInput())
+    expect(nextAfterMixed.ok).toBe(true)
+    if (nextAfterMixed.ok) {
+      expect(nextAfterMixed.receipt.id).toBe('grn-6')
+    }
+
+    // 3. Throwing storage.setItem (quota/private mode) degrades cleanly in-session
+    const quotaStorage: Storage = {
+      ...createMemoryStorage(),
+      setItem() {
+        throw new DOMException('QuotaExceededError')
+      },
+    }
+    const quotaService = createPurchaseService({
+      products: PRODUCTS,
+      now: createClock(),
+      storage: quotaStorage,
+    })
+    const createdInQuota = await quotaService.createDraft(makeDraftInput())
+    expect(createdInQuota.ok).toBe(true)
+    expect(await quotaService.listReceipts()).toHaveLength(1)
   })
 })

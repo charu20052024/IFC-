@@ -1,0 +1,576 @@
+using System.Diagnostics;
+using System.IO;
+using System.Net;
+using System.Net.Sockets;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+
+namespace SmartWeighing.Desktop.Data;
+
+internal sealed record LocalApiRequest(
+    string Method,
+    string Path,
+    IReadOnlyDictionary<string, string> Query,
+    string? Host,
+    string? Origin,
+    string? ContentType,
+    string Body);
+
+internal sealed record LocalApiResponse(
+    int StatusCode,
+    string Body,
+    IReadOnlyDictionary<string, string> Headers);
+
+/// <summary>
+/// Loopback-only HTTP API hosted by the WPF desktop application so the
+/// standalone localhost dev frontend can share the desktop SQLite database.
+/// </summary>
+public sealed class LocalPurchaseApiServer : IDisposable
+{
+    public const int DefaultPort = 5174;
+    private const int MaxRequestBodyBytes = 2 * 1024 * 1024;
+
+    private static readonly string[] DefaultAllowedOrigins =
+    [
+        "http://localhost:5173",
+        "http://127.0.0.1:5173",
+        "http://[::1]:5173",
+    ];
+
+    private static readonly JsonSerializerOptions JsonOptions = new()
+    {
+        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+    };
+
+    private readonly Func<IReadOnlyList<JsonObject>> _listProducts;
+    private readonly Func<PurchaseStore> _getPurchases;
+    private readonly HashSet<string> _allowedOrigins;
+    private readonly object _lifecycleLock = new();
+
+    private HttpListener? _listener;
+    private CancellationTokenSource? _cts;
+    private Task? _listenTask;
+    private bool _disposed;
+
+    public LocalPurchaseApiServer(
+        Func<IReadOnlyList<JsonObject>> listProducts,
+        Func<PurchaseStore> getPurchases,
+        int port = DefaultPort,
+        IEnumerable<string>? allowedOrigins = null)
+    {
+        _listProducts = listProducts ?? throw new ArgumentNullException(nameof(listProducts));
+        _getPurchases = getPurchases ?? throw new ArgumentNullException(nameof(getPurchases));
+
+        if (port is <= 0 or > 65535)
+            throw new ArgumentOutOfRangeException(nameof(port), "Port must be between 1 and 65535.");
+
+        Port = port;
+        BaseUrl = $"http://127.0.0.1:{Port}";
+
+        _allowedOrigins = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var origin in allowedOrigins ?? DefaultAllowedOrigins)
+        {
+            var normalized = NormalizeOrigin(origin);
+            if (normalized is not null) _allowedOrigins.Add(normalized);
+        }
+    }
+
+    public int Port { get; }
+
+    public string BaseUrl { get; }
+
+    public bool IsRunning
+    {
+        get
+        {
+            lock (_lifecycleLock)
+            {
+                return _listener is { IsListening: true };
+            }
+        }
+    }
+
+    public void Start()
+    {
+        lock (_lifecycleLock)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            if (_listener is { IsListening: true }) return;
+
+            var listener = new HttpListener();
+            listener.Prefixes.Add($"{BaseUrl}/");
+
+            try
+            {
+                listener.Start();
+            }
+            catch (Exception ex) when (ex is HttpListenerException or SocketException)
+            {
+                try { listener.Close(); } catch { /* ignore cleanup error */ }
+                throw new InvalidOperationException(
+                    $"Could not start local desktop API on {BaseUrl}/ (port {Port} may already be in use): {ex.Message}",
+                    ex);
+            }
+
+            _listener = listener;
+            _cts = new CancellationTokenSource();
+            var token = _cts.Token;
+            _listenTask = Task.Run(() => AcceptLoopAsync(listener, token), token);
+        }
+    }
+
+    public void Stop()
+    {
+        HttpListener? listener;
+        CancellationTokenSource? cts;
+        Task? listenTask;
+
+        lock (_lifecycleLock)
+        {
+            listener = _listener;
+            cts = _cts;
+            listenTask = _listenTask;
+            _listener = null;
+            _cts = null;
+            _listenTask = null;
+        }
+
+        if (cts is not null)
+        {
+            try { cts.Cancel(); } catch { /* ignore */ }
+        }
+
+        if (listener is not null)
+        {
+            try { listener.Stop(); } catch { /* ignore */ }
+            try { listener.Close(); } catch { /* ignore */ }
+        }
+
+        if (listenTask is not null)
+        {
+            try { listenTask.Wait(TimeSpan.FromSeconds(2)); } catch { /* expected on shutdown */ }
+        }
+
+        cts?.Dispose();
+    }
+
+    public void Dispose()
+    {
+        lock (_lifecycleLock)
+        {
+            if (_disposed) return;
+            _disposed = true;
+        }
+        Stop();
+    }
+
+    internal LocalApiResponse HandleRequest(LocalApiRequest req)
+    {
+        var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+        if (!IsAllowedHost(req.Host))
+        {
+            return JsonError(403, "FORBIDDEN_HOST:Request host is not permitted.", headers);
+        }
+
+        var normalizedOrigin = NormalizeOrigin(req.Origin);
+        if (req.Origin is not null)
+        {
+            if (normalizedOrigin is null || !_allowedOrigins.Contains(normalizedOrigin))
+            {
+                return JsonError(403, "FORBIDDEN_ORIGIN:Origin is not allowed to access the local desktop API.", headers);
+            }
+
+            headers["Access-Control-Allow-Origin"] = normalizedOrigin;
+            headers["Vary"] = "Origin";
+            headers["Access-Control-Allow-Methods"] = "GET, POST, PUT, OPTIONS";
+            headers["Access-Control-Allow-Headers"] = "Content-Type";
+        }
+
+        if (string.Equals(req.Method, "OPTIONS", StringComparison.OrdinalIgnoreCase))
+        {
+            if (normalizedOrigin is null)
+            {
+                return JsonError(403, "FORBIDDEN_ORIGIN:Origin header is required for preflight requests.", headers);
+            }
+
+            headers["Access-Control-Max-Age"] = "600";
+            return new LocalApiResponse(204, string.Empty, headers);
+        }
+
+        if ((string.Equals(req.Method, "POST", StringComparison.OrdinalIgnoreCase) ||
+             string.Equals(req.Method, "PUT", StringComparison.OrdinalIgnoreCase)) &&
+            !IsJsonContentType(req.ContentType))
+        {
+            return JsonError(415, "UNSUPPORTED_MEDIA_TYPE:Content-Type must be application/json.", headers);
+        }
+
+        var path = NormalizePath(req.Path);
+        try
+        {
+            return RouteRequest(req.Method.ToUpperInvariant(), path, req.Query, req.Body, headers);
+        }
+        catch (InvalidOperationException ex)
+        {
+            var status = MapDomainErrorStatus(ex.Message);
+            return JsonError(status, ex.Message, headers);
+        }
+        catch (JsonException ex)
+        {
+            return JsonError(400, $"INVALID_JSON:{ex.Message}", headers);
+        }
+        catch (Exception ex)
+        {
+            Debug.WriteLine($"[POS] Local API error on {req.Method} {path}: {ex}");
+            return JsonError(500, "INTERNAL_ERROR:Unexpected desktop API failure.", headers);
+        }
+    }
+
+    private LocalApiResponse RouteRequest(
+        string method,
+        string path,
+        IReadOnlyDictionary<string, string> query,
+        string body,
+        Dictionary<string, string> headers)
+    {
+        if (path == "/api/health")
+        {
+            if (method != "GET") return MethodNotAllowed(headers);
+            return JsonOk(200, new { ok = true, mode = "desktop-sqlite" }, headers);
+        }
+
+        if (path == "/api/products")
+        {
+            if (method != "GET") return MethodNotAllowed(headers);
+            query.TryGetValue("status", out var statusFilter);
+            var products = ReadPurchaseProducts(statusFilter);
+            return JsonOk(200, new { products }, headers);
+        }
+
+        if (path == "/api/suppliers")
+        {
+            return method switch
+            {
+                "GET" => JsonOk(200, new
+                {
+                    suppliers = _getPurchases().ListSuppliers()
+                        .Select(PurchaseBridgeMapper.ToSupplierDto)
+                        .ToList(),
+                }, headers),
+                "POST" => SaveSupplier(body, headers),
+                _ => MethodNotAllowed(headers),
+            };
+        }
+
+        if (path == "/api/purchases")
+        {
+            if (method != "GET") return MethodNotAllowed(headers);
+            var filter = new PurchaseFilter(
+                Search: query.TryGetValue("search", out var s) ? s : null,
+                Status: query.TryGetValue("status", out var st) ? st : null,
+                SupplierId: query.TryGetValue("supplierId", out var sup) ? sup : null,
+                DateFrom: query.TryGetValue("dateFrom", out var df) ? df : null,
+                DateTo: query.TryGetValue("dateTo", out var dt) ? dt : null);
+
+            var receipts = _getPurchases().List(filter)
+                .Select(PurchaseBridgeMapper.ToReceiptDto)
+                .ToList();
+            return JsonOk(200, new { receipts }, headers);
+        }
+
+        if (path == "/api/purchases/drafts")
+        {
+            if (method != "POST") return MethodNotAllowed(headers);
+            var root = ParseJsonObject(body);
+            var parsed = PurchaseBridgeMapper.ParseDraftInput(root);
+            var saved = _getPurchases().SaveDraft(parsed with { Id = null });
+            return JsonOk(201, new { receipt = PurchaseBridgeMapper.ToReceiptDto(saved) }, headers);
+        }
+
+        const string draftPrefix = "/api/purchases/drafts/";
+        if (path.StartsWith(draftPrefix, StringComparison.Ordinal))
+        {
+            var rest = path[draftPrefix.Length..];
+            if (rest.EndsWith("/cancel", StringComparison.Ordinal))
+            {
+                var id = Uri.UnescapeDataString(rest[..^"/cancel".Length]);
+                if (string.IsNullOrWhiteSpace(id) || id.Contains('/'))
+                    return JsonError(404, "RECEIPT_NOT_FOUND", headers);
+                if (method != "POST") return MethodNotAllowed(headers);
+
+                var cancelled = _getPurchases().CancelDraft(id);
+                return JsonOk(200, new { receipt = PurchaseBridgeMapper.ToReceiptDto(cancelled) }, headers);
+            }
+
+            var draftId = Uri.UnescapeDataString(rest);
+            if (string.IsNullOrWhiteSpace(draftId) || draftId.Contains('/'))
+                return JsonError(404, "NOT_FOUND", headers);
+            if (method != "PUT") return MethodNotAllowed(headers);
+
+            var root = ParseJsonObject(body);
+            var parsed = PurchaseBridgeMapper.ParseDraftInput(root);
+            if (!string.IsNullOrWhiteSpace(parsed.Id) &&
+                !string.Equals(parsed.Id.Trim(), draftId, StringComparison.Ordinal))
+            {
+                throw new InvalidOperationException("INVALID_ID:Draft ID in body does not match URL.");
+            }
+
+            var saved = _getPurchases().SaveDraft(parsed with { Id = draftId });
+            return JsonOk(200, new { receipt = PurchaseBridgeMapper.ToReceiptDto(saved) }, headers);
+        }
+
+        const string purchasePrefix = "/api/purchases/";
+        if (path.StartsWith(purchasePrefix, StringComparison.Ordinal))
+        {
+            var id = Uri.UnescapeDataString(path[purchasePrefix.Length..]);
+            if (string.IsNullOrWhiteSpace(id) || id.Contains('/'))
+                return JsonError(404, "NOT_FOUND", headers);
+            if (method != "GET") return MethodNotAllowed(headers);
+
+            var rec = _getPurchases().Get(id);
+            if (rec is null)
+                return JsonError(404, "RECEIPT_NOT_FOUND", headers);
+
+            return JsonOk(200, new { receipt = PurchaseBridgeMapper.ToReceiptDto(rec) }, headers);
+        }
+
+        return JsonError(404, "NOT_FOUND", headers);
+    }
+
+    private LocalApiResponse SaveSupplier(string body, Dictionary<string, string> headers)
+    {
+        var root = ParseJsonObject(body);
+        var input = PurchaseBridgeMapper.ParseSupplierInput(root);
+        var saved = _getPurchases().SaveSupplier(input);
+        return JsonOk(200, new { supplier = PurchaseBridgeMapper.ToSupplierDto(saved) }, headers);
+    }
+
+    private List<object> ReadPurchaseProducts(string? statusFilter)
+    {
+        var rawProducts = _listProducts();
+        var list = new List<object>(rawProducts.Count);
+        foreach (var obj in rawProducts)
+        {
+
+            var isActive = obj["isActive"]?.GetValue<bool>() ?? true;
+            if (string.Equals(statusFilter, "active", StringComparison.OrdinalIgnoreCase) && !isActive)
+                continue;
+            if (string.Equals(statusFilter, "inactive", StringComparison.OrdinalIgnoreCase) && isActive)
+                continue;
+
+            var id = obj["id"]?.GetValue<string>() ?? string.Empty;
+            var nameEn = obj["nameEn"]?.GetValue<string>() ?? string.Empty;
+            var sku = obj["sku"]?.GetValue<string>() ?? string.Empty;
+            var unit = obj["unit"]?.GetValue<string>() ?? "kg";
+            var expiryTracking = obj["expiryTracking"]?.GetValue<bool>() ?? false;
+
+            if (string.IsNullOrWhiteSpace(id)) continue;
+
+            list.Add(new
+            {
+                id,
+                nameEn,
+                sku,
+                unit,
+                expiryTracking,
+                isActive,
+            });
+        }
+        return list;
+    }
+
+    private async Task AcceptLoopAsync(HttpListener listener, CancellationToken token)
+    {
+        while (!token.IsCancellationRequested && listener.IsListening)
+        {
+            HttpListenerContext context;
+            try
+            {
+                context = await listener.GetContextAsync().ConfigureAwait(false);
+            }
+            catch (HttpListenerException)
+            {
+                break;
+            }
+            catch (ObjectDisposedException)
+            {
+                break;
+            }
+            catch (Exception ex)
+            {
+                Debug.WriteLine($"[POS] Local API accept error: {ex.Message}");
+                continue;
+            }
+
+            _ = Task.Run(() => ProcessContextAsync(context), CancellationToken.None);
+        }
+    }
+
+    private async Task ProcessContextAsync(HttpListenerContext context)
+    {
+        LocalApiResponse response;
+        try
+        {
+            var request = context.Request;
+            if (request.ContentLength64 > MaxRequestBodyBytes)
+            {
+                var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                var normalizedOrigin = NormalizeOrigin(request.Headers["Origin"]);
+                if (normalizedOrigin is not null && _allowedOrigins.Contains(normalizedOrigin))
+                {
+                    headers["Access-Control-Allow-Origin"] = normalizedOrigin;
+                    headers["Vary"] = "Origin";
+                }
+                response = JsonError(413, "PAYLOAD_TOO_LARGE:Request body exceeds size limit.", headers);
+            }
+            else
+            {
+                var body = await ReadBodyAsync(request.InputStream, MaxRequestBodyBytes).ConfigureAwait(false);
+                var query = ParseQueryString(request.Url?.Query);
+                var apiReq = new LocalApiRequest(
+                    Method: request.HttpMethod ?? "GET",
+                    Path: request.Url?.AbsolutePath ?? "/",
+                    Query: query,
+                    Host: request.Headers["Host"],
+                    Origin: request.Headers["Origin"],
+                    ContentType: request.ContentType,
+                    Body: body);
+
+                response = HandleRequest(apiReq);
+            }
+        }
+        catch (PayloadTooLargeException)
+        {
+            response = JsonError(413, "PAYLOAD_TOO_LARGE:Request body exceeds size limit.", new Dictionary<string, string>());
+        }
+        catch (Exception ex)
+        {
+            Debug.WriteLine($"[POS] Local API request processing error: {ex.Message}");
+            response = JsonError(500, "INTERNAL_ERROR:Failed to process request.", new Dictionary<string, string>());
+        }
+
+        try
+        {
+            var httpRes = context.Response;
+            httpRes.StatusCode = response.StatusCode;
+            foreach (var (key, value) in response.Headers)
+            {
+                httpRes.Headers[key] = value;
+            }
+
+            if (response.StatusCode == 204 || string.IsNullOrEmpty(response.Body))
+            {
+                httpRes.ContentLength64 = 0;
+                httpRes.Close();
+                return;
+            }
+
+            var bytes = Encoding.UTF8.GetBytes(response.Body);
+            httpRes.ContentType = "application/json; charset=utf-8";
+            httpRes.ContentLength64 = bytes.Length;
+            await httpRes.OutputStream.WriteAsync(bytes).ConfigureAwait(false);
+            httpRes.Close();
+        }
+        catch (Exception ex)
+        {
+            Debug.WriteLine($"[POS] Local API response write error: {ex.Message}");
+            try { context.Response.Abort(); } catch { /* ignore */ }
+        }
+    }
+
+    private static async Task<string> ReadBodyAsync(Stream stream, int maxBytes)
+    {
+        if (stream == Stream.Null) return string.Empty;
+        using var ms = new MemoryStream();
+        var buffer = new byte[8192];
+        var total = 0;
+        while (true)
+        {
+            var read = await stream.ReadAsync(buffer).ConfigureAwait(false);
+            if (read == 0) break;
+            total += read;
+            if (total > maxBytes) throw new PayloadTooLargeException();
+            ms.Write(buffer, 0, read);
+        }
+        return Encoding.UTF8.GetString(ms.ToArray());
+    }
+
+    private sealed class PayloadTooLargeException : Exception;
+
+    private bool IsAllowedHost(string? host)
+    {
+        if (string.IsNullOrWhiteSpace(host)) return false;
+        var trimmed = host.Trim();
+        return string.Equals(trimmed, $"127.0.0.1:{Port}", StringComparison.OrdinalIgnoreCase) ||
+               string.Equals(trimmed, $"localhost:{Port}", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static string? NormalizeOrigin(string? origin)
+    {
+        if (string.IsNullOrWhiteSpace(origin)) return null;
+        return origin.Trim().TrimEnd('/');
+    }
+
+    private static bool IsJsonContentType(string? contentType)
+    {
+        if (string.IsNullOrWhiteSpace(contentType)) return false;
+        var mediaType = contentType.Split(';', 2)[0].Trim();
+        return string.Equals(mediaType, "application/json", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static string NormalizePath(string path)
+    {
+        if (string.IsNullOrWhiteSpace(path)) return "/";
+        var normalized = path.Trim();
+        return normalized.Length > 1 ? normalized.TrimEnd('/') : normalized;
+    }
+
+    private static Dictionary<string, string> ParseQueryString(string? rawQuery)
+    {
+        var result = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        if (string.IsNullOrWhiteSpace(rawQuery)) return result;
+
+        var query = rawQuery.TrimStart('?');
+        foreach (var pair in query.Split('&', StringSplitOptions.RemoveEmptyEntries))
+        {
+            var parts = pair.Split('=', 2);
+            var key = Uri.UnescapeDataString(parts[0].Replace('+', ' '));
+            var value = parts.Length > 1
+                ? Uri.UnescapeDataString(parts[1].Replace('+', ' '))
+                : string.Empty;
+            if (!string.IsNullOrEmpty(key)) result[key] = value;
+        }
+        return result;
+    }
+
+    private static JsonElement ParseJsonObject(string body)
+    {
+        if (string.IsNullOrWhiteSpace(body))
+            throw new JsonException("Request body cannot be empty.");
+
+        using var doc = JsonDocument.Parse(body);
+        if (doc.RootElement.ValueKind != JsonValueKind.Object)
+            throw new JsonException("Expected a JSON object.");
+
+        return doc.RootElement.Clone();
+    }
+
+    private static int MapDomainErrorStatus(string message)
+    {
+        if (message == "RECEIPT_NOT_FOUND") return 404;
+        if (message.StartsWith("INVALID_STATUS:", StringComparison.Ordinal) ||
+            message == "DUPLICATE_SUPPLIER_CODE")
+            return 409;
+        return 400;
+    }
+
+    private static LocalApiResponse MethodNotAllowed(Dictionary<string, string> headers) =>
+        JsonError(405, "METHOD_NOT_ALLOWED", headers);
+
+    private static LocalApiResponse JsonOk(int statusCode, object payload, Dictionary<string, string> headers) =>
+        new(statusCode, JsonSerializer.Serialize(payload, JsonOptions), headers);
+
+    private static LocalApiResponse JsonError(int statusCode, string error, Dictionary<string, string> headers) =>
+        new(statusCode, JsonSerializer.Serialize(new { ok = false, error }, JsonOptions), headers);
+}

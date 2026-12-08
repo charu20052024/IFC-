@@ -22,12 +22,56 @@ public partial class MainWindow : Window
     private SqliteDatabase? _db;
     private ProductStore? _products;
     private PurchaseStore? _purchases;
+    private LocalPurchaseApiServer? _localApiServer;
 
     public MainWindow()
     {
         InitializeComponent();
-        Closed += (_, _) => _db?.Dispose();
+        Closed += OnWindowClosed;
+        StartLocalPurchaseApi();
         _ = InitializeWebViewAsync();
+    }
+
+    private void StartLocalPurchaseApi()
+    {
+        var server = new LocalPurchaseApiServer(
+            listProducts: () => Db.Read(_ => Products.List()),
+            getPurchases: () => Purchases);
+
+        try
+        {
+            server.Start();
+            _localApiServer = server;
+            Debug.WriteLine($"[POS] Local purchase API listening on {server.BaseUrl}/");
+        }
+        catch (Exception ex)
+        {
+            server.Dispose();
+            Debug.WriteLine($"[POS] Local purchase API failed to start: {ex}");
+            MessageBox.Show(
+                $"The local browser API could not start on http://127.0.0.1:{LocalPurchaseApiServer.DefaultPort}/.\n\n" +
+                $"Desktop persistence will still work normally, but localhost browser access to the desktop database is unavailable.\n\nDetails: {ex.Message}",
+                "Smart Weighing — Local API Warning",
+                MessageBoxButton.OK,
+                MessageBoxImage.Warning);
+        }
+    }
+
+    private void OnWindowClosed(object? sender, EventArgs e)
+    {
+        try
+        {
+            _localApiServer?.Dispose();
+        }
+        catch (Exception ex)
+        {
+            Debug.WriteLine($"[POS] Local purchase API shutdown warning: {ex.Message}");
+        }
+        finally
+        {
+            _localApiServer = null;
+            _db?.Dispose();
+        }
     }
 
     private SqliteDatabase Db
@@ -281,22 +325,26 @@ public partial class MainWindow : Window
             {
                 "supplier.list" => await Task.Run(() => new
                 {
-                    suppliers = Purchases.ListSuppliers().Select(ToSupplierDto).ToList(),
+                    suppliers = Purchases.ListSuppliers()
+                        .Select(PurchaseBridgeMapper.ToSupplierDto)
+                        .ToList(),
                 }),
                 "supplier.save" => await Task.Run(() =>
                 {
                     var supEl = payload.GetProperty("supplier");
-                    var input = ParseSupplierInput(supEl);
-                    return new { supplier = ToSupplierDto(Purchases.SaveSupplier(input)) };
+                    var input = PurchaseBridgeMapper.ParseSupplierInput(supEl);
+                    return new { supplier = PurchaseBridgeMapper.ToSupplierDto(Purchases.SaveSupplier(input)) };
                 }),
                 "purchase.list" => await Task.Run(() =>
                 {
                     var filter = payload.TryGetProperty("filter", out var f) && f.ValueKind == JsonValueKind.Object
-                        ? ParsePurchaseFilter(f)
+                        ? PurchaseBridgeMapper.ParsePurchaseFilter(f)
                         : null;
                     return new
                     {
-                        receipts = Purchases.List(filter).Select(ToReceiptDto).ToList(),
+                        receipts = Purchases.List(filter)
+                            .Select(PurchaseBridgeMapper.ToReceiptDto)
+                            .ToList(),
                     };
                 }),
                 "purchase.get" => await Task.Run(() =>
@@ -304,21 +352,21 @@ public partial class MainWindow : Window
                     var id = payload.GetProperty("id").GetString()
                         ?? throw new InvalidOperationException("RECEIPT_NOT_FOUND");
                     var rec = Purchases.Get(id);
-                    return new { receipt = rec is null ? null : ToReceiptDto(rec) };
+                    return new { receipt = rec is null ? null : PurchaseBridgeMapper.ToReceiptDto(rec) };
                 }),
                 "purchase.saveDraft" => await Task.Run(() =>
                 {
                     var draftEl = payload.GetProperty("draft");
-                    var input = ParseDraftInput(draftEl);
+                    var input = PurchaseBridgeMapper.ParseDraftInput(draftEl);
                     var saved = Purchases.SaveDraft(input);
-                    return new { receipt = ToReceiptDto(saved) };
+                    return new { receipt = PurchaseBridgeMapper.ToReceiptDto(saved) };
                 }),
                 "purchase.cancelDraft" => await Task.Run(() =>
                 {
                     var id = payload.GetProperty("id").GetString()
                         ?? throw new InvalidOperationException("RECEIPT_NOT_FOUND");
                     var cancelled = Purchases.CancelDraft(id);
-                    return new { receipt = ToReceiptDto(cancelled) };
+                    return new { receipt = PurchaseBridgeMapper.ToReceiptDto(cancelled) };
                 }),
                 _ => throw new InvalidOperationException($"Unknown method {type}"),
             };
@@ -338,137 +386,6 @@ public partial class MainWindow : Window
                 payload = new { requestId, ok = false, error = ex.Message },
             });
         }
-    }
-
-    private static SupplierInput ParseSupplierInput(JsonElement el) =>
-        new(
-            Id: GetOptionalString(el, "id"),
-            Code: GetStringOrEmpty(el, "code"),
-            Name: GetStringOrEmpty(el, "name"),
-            Gstin: GetOptionalString(el, "gstin"),
-            Phone: GetOptionalString(el, "phone"),
-            City: GetOptionalString(el, "city"),
-            IsActive: !el.TryGetProperty("isActive", out var active) || active.GetBoolean());
-
-    private static PurchaseFilter ParsePurchaseFilter(JsonElement el) =>
-        new(
-            Search: GetOptionalString(el, "search"),
-            Status: GetOptionalString(el, "status"),
-            SupplierId: GetOptionalString(el, "supplierId"),
-            DateFrom: GetOptionalString(el, "dateFrom"),
-            DateTo: GetOptionalString(el, "dateTo"));
-
-    private static PurchaseDraftInput ParseDraftInput(JsonElement el)
-    {
-        var items = new List<PurchaseLineInput>();
-        if (el.TryGetProperty("items", out var arr) && arr.ValueKind == JsonValueKind.Array)
-        {
-            foreach (var item in arr.EnumerateArray())
-            {
-                items.Add(new PurchaseLineInput(
-                    ProductId: GetStringOrEmpty(item, "productId"),
-                    OrderedQtyMicros: PurchaseStore.QtyToMicros(GetDecimal(item, "orderedQty")),
-                    ReceivedQtyMicros: PurchaseStore.QtyToMicros(GetDecimal(item, "receivedQty")),
-                    UnitCostPaise: PurchaseStore.RupeesToPaise(GetDecimal(item, "unitCost")),
-                    TaxRateScaled: PurchaseStore.TaxPercentToScaled(GetDecimal(item, "taxRate")),
-                    BatchNumber: GetStringOrEmpty(item, "batchNumber"),
-                    ExpiryDate: GetStringOrEmpty(item, "expiryDate")));
-            }
-        }
-
-        return new PurchaseDraftInput(
-            Id: GetOptionalString(el, "id"),
-            SupplierId: GetStringOrEmpty(el, "supplierId"),
-            SupplierInvoiceNo: GetStringOrEmpty(el, "supplierInvoiceNo"),
-            InvoiceDate: GetStringOrEmpty(el, "invoiceDate"),
-            ReceivedDate: GetStringOrEmpty(el, "receivedDate"),
-            PurchaseOrderRef: GetStringOrEmpty(el, "purchaseOrderRef"),
-            Notes: GetStringOrEmpty(el, "notes"),
-            TaxMode: GetStringOrEmpty(el, "taxMode"),
-            DiscountPaise: PurchaseStore.RupeesToPaise(GetDecimal(el, "discount")),
-            Items: items);
-    }
-
-    private static string GetStringOrEmpty(JsonElement el, string name) =>
-        el.TryGetProperty(name, out var prop) && prop.ValueKind == JsonValueKind.String
-            ? prop.GetString() ?? string.Empty
-            : string.Empty;
-
-    private static string? GetOptionalString(JsonElement el, string name) =>
-        el.TryGetProperty(name, out var prop) && prop.ValueKind == JsonValueKind.String
-            ? prop.GetString()
-            : null;
-
-    private static decimal GetDecimal(JsonElement el, string name)
-    {
-        if (!el.TryGetProperty(name, out var prop) || prop.ValueKind != JsonValueKind.Number)
-            return 0m;
-        return prop.GetDecimal();
-    }
-
-    private static object ToSupplierDto(SupplierRecord s) => new
-    {
-        id = s.Id,
-        code = s.Code,
-        name = s.Name,
-        gstin = s.Gstin,
-        phone = s.Phone,
-        city = s.City,
-        isActive = s.IsActive,
-    };
-
-    private static object ToReceiptDto(PurchaseReceiptRecord r)
-    {
-        long totalOrderedMicros = 0;
-        long totalReceivedMicros = 0;
-        var items = new List<object>(r.Items.Count);
-        foreach (var line in r.Items)
-        {
-            totalOrderedMicros += line.OrderedQtyMicros;
-            totalReceivedMicros += line.ReceivedQtyMicros;
-            items.Add(new
-            {
-                id = line.Id,
-                productId = line.ProductId,
-                productName = line.ProductName,
-                sku = line.Sku,
-                unit = line.Unit,
-                orderedQty = (decimal)line.OrderedQtyMicros / PurchaseStore.QtyMicrosPerUnit,
-                receivedQty = (decimal)line.ReceivedQtyMicros / PurchaseStore.QtyMicrosPerUnit,
-                unitCost = (decimal)line.UnitCostPaise / 100m,
-                taxRate = (decimal)line.TaxRateScaled / 10_000m,
-                batchNumber = line.BatchNumber,
-                expiryDate = line.ExpiryDate,
-                lineTotal = (decimal)line.LineTotalPaise / 100m,
-                taxAmount = (decimal)line.TaxAmountPaise / 100m,
-            });
-        }
-
-        return new
-        {
-            id = r.Id,
-            receiptNumber = r.ReceiptNumber,
-            supplierId = r.SupplierId,
-            supplierName = r.SupplierName,
-            supplierInvoiceNo = r.SupplierInvoiceNo,
-            invoiceDate = r.InvoiceDate,
-            receivedDate = r.ReceivedDate,
-            purchaseOrderRef = r.PurchaseOrderRef,
-            notes = r.Notes,
-            taxMode = r.TaxMode,
-            discount = (decimal)r.DiscountPaise / 100m,
-            status = r.Status,
-            items,
-            totalItems = r.Items.Count,
-            totalOrderedQty = (decimal)totalOrderedMicros / PurchaseStore.QtyMicrosPerUnit,
-            totalReceivedQty = (decimal)totalReceivedMicros / PurchaseStore.QtyMicrosPerUnit,
-            subtotal = (decimal)r.SubtotalPaise / 100m,
-            taxTotal = (decimal)r.TaxTotalPaise / 100m,
-            grandTotal = (decimal)r.GrandTotalPaise / 100m,
-            createdAt = r.CreatedAt,
-            updatedAt = r.UpdatedAt,
-            cancelledAt = r.CancelledAt,
-        };
     }
 
     /// <summary>

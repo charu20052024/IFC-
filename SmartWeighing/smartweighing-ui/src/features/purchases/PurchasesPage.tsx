@@ -5,13 +5,14 @@
    ========================================================================== */
 
 import { useCallback, useEffect, useMemo, useState } from 'react'
-import { Button } from '../../design-system/components'
+import { Badge, Button } from '../../design-system/components'
 import ReceiptForm from './components/ReceiptForm'
 import ReceiptList from './components/ReceiptList'
 import {
   createPurchaseService,
   type PurchaseProductInfo,
   type PurchaseService,
+  type PurchaseStorageMode,
 } from './services/purchaseService'
 import type { PurchaseReceipt, ReceiptFilter, Supplier } from './types'
 import './purchases.css'
@@ -19,6 +20,7 @@ import './purchases.css'
 export interface PurchasesPageProps {
   service?: PurchaseService
   products?: readonly PurchaseProductInfo[]
+  onReconnectDesktop?: () => void
 }
 
 const DEFAULT_PURCHASE_PRODUCTS: readonly PurchaseProductInfo[] = [
@@ -37,9 +39,31 @@ const INITIAL_FILTER: ReceiptFilter = {
   dateTo: '',
 }
 
+const STORAGE_STATUS_COPY: Record<
+  PurchaseStorageMode,
+  { badge: string; variant: 'secondary' | 'neutral'; detail: string }
+> = {
+  'desktop-webview': {
+    badge: 'Desktop SQLite',
+    variant: 'secondary',
+    detail: 'Desktop SQLite · draft-only persistence (no inventory updates)',
+  },
+  'browser-http': {
+    badge: 'Connected to desktop SQLite',
+    variant: 'secondary',
+    detail: 'Shared with desktop SQLite via 127.0.0.1:5174 · draft-only persistence',
+  },
+  'browser-memory': {
+    badge: 'Browser local storage',
+    variant: 'neutral',
+    detail: 'Desktop API unavailable · saved in this browser only (not synced to desktop SQLite)',
+  },
+}
+
 const PurchasesPage = ({
   service: externalService,
   products = DEFAULT_PURCHASE_PRODUCTS,
+  onReconnectDesktop,
 }: PurchasesPageProps) => {
   const service = useMemo(
     () => externalService ?? createPurchaseService({ products }),
@@ -154,18 +178,32 @@ const PurchasesPage = ({
     )
   }
 
+  const storageMeta = STORAGE_STATUS_COPY[service.mode]
+
   return (
     <div className="purchases-page">
       <header className="purchases-page__header">
         <div className="purchases-page__heading">
-          <h2 className="purchases-page__title">Goods receipts</h2>
+          <div className="receipt-form__title-row">
+            <h2 className="purchases-page__title">Goods receipts</h2>
+            <Badge variant={storageMeta.variant}>{storageMeta.badge}</Badge>
+          </div>
           <p className="purchases-page__subtitle">
-            {service.supportsConfirmation
-              ? `Browser preview (in-memory only, not shared with desktop) · ${allReceiptsCount} ${allReceiptsCount === 1 ? 'receipt' : 'receipts'}`
-              : `Desktop SQLite · draft-only persistence (no inventory updates) · ${allReceiptsCount} ${allReceiptsCount === 1 ? 'receipt' : 'receipts'}`}
+            {storageMeta.detail} · {allReceiptsCount}{' '}
+            {allReceiptsCount === 1 ? 'receipt' : 'receipts'}
           </p>
         </div>
         <div className="purchases-page__actions">
+          {service.mode === 'browser-memory' && onReconnectDesktop && (
+            <Button
+              variant="secondary"
+              size="md"
+              disabled={loadingList || openingReceipt}
+              onClick={onReconnectDesktop}
+            >
+              Reconnect desktop
+            </Button>
+          )}
           <Button
             variant="primary"
             size="md"

@@ -2,7 +2,8 @@
    Growth Enzyme WeighPOS — Purchase Service
    Coordinates purchase types, calculations, and validation.
    - Desktop (WebView2): persists suppliers & draft/cancelled receipts in SQLite.
-   - Browser preview: in-memory session store only (not shared with desktop).
+   - Localhost HTTP: connects standalone browser to desktop SQLite over 127.0.0.1.
+   - Browser preview: persists receipts in localStorage when desktop API is offline.
    ========================================================================== */
 
 import { callDotnet } from '../../../webview'
@@ -25,10 +26,17 @@ export interface PurchaseProductInfo {
   expiryTracking: boolean
 }
 
+export interface PurchaseStorageAdapter {
+  getItem: (key: string) => string | null
+  setItem: (key: string, value: string) => void
+}
+
 export interface PurchaseServiceOptions {
   suppliers?: readonly Supplier[]
   products?: readonly PurchaseProductInfo[]
   now?: () => string
+  storageKey?: string | null
+  storage?: PurchaseStorageAdapter | null
 }
 
 export type PurchaseServiceErrorCode =
@@ -48,7 +56,19 @@ export type PurchaseMutationResult =
       validation: ReceiptValidation
     }
 
+export type PurchaseStorageMode =
+  | 'desktop-webview'
+  | 'browser-http'
+  | 'browser-memory'
+
+export interface HttpPurchaseServiceOptions {
+  baseUrl?: string
+  fetchFn?: typeof fetch
+  timeoutMs?: number
+}
+
 export interface PurchaseService {
+  readonly mode: PurchaseStorageMode
   readonly supportsConfirmation: boolean
   getSuppliers: () => Promise<Supplier[]>
   listReceipts: (filter?: Partial<ReceiptFilter>) => Promise<PurchaseReceipt[]>
@@ -66,7 +86,25 @@ export interface PurchaseService {
   cancelDraft: (id: string) => Promise<PurchaseMutationResult>
 }
 
+export const BROWSER_PURCHASE_STORAGE_KEY = 'weighpos-purchases-v1'
+export const DEFAULT_DESKTOP_API_BASE_URL = 'http://127.0.0.1:5174'
 const SUPPLIER_SEED_FLAG_KEY = 'weighpos-suppliers-seeded-v1'
+const HTTP_SUPPLIER_SEED_FLAG_KEY = 'weighpos-http-suppliers-seeded-v1'
+
+const validateDraftWithProducts = (
+  input: ReceiptDraftInput,
+  productsById: Map<string, PurchaseProductInfo>
+): ReceiptValidation => {
+  const base = validateReceipt(input, { mode: 'draft', productsById })
+  const extra: Record<string, string> = {}
+  input.items.forEach((line, index) => {
+    const pid = typeof line.productId === 'string' ? line.productId.trim() : ''
+    if (pid && !productsById.has(pid)) {
+      extra[`items.${index}.productId`] = `Line ${index + 1}: selected product does not exist`
+    }
+  })
+  return mergeErrors(base, extra)
+}
 
 const cloneReceipt = (receipt: PurchaseReceipt): PurchaseReceipt => ({
   ...receipt,
@@ -182,7 +220,220 @@ const mapBridgeError = (message: string): Extract<PurchaseMutationResult, { ok: 
   return null
 }
 
-/** In-memory browser/test PurchaseService (no persistence). */
+const isPlainRecord = (v: unknown): v is Record<string, unknown> =>
+  typeof v === 'object' && v !== null && !Array.isArray(v)
+
+const isFiniteNumber = (v: unknown): v is number =>
+  typeof v === 'number' && Number.isFinite(v)
+
+const asString = (v: unknown): string | null => (typeof v === 'string' ? v : null)
+
+const sanitizeStoredItem = (raw: unknown): ReceiptItem | null => {
+  if (!isPlainRecord(raw)) return null
+  const id = asString(raw.id)
+  const productId = asString(raw.productId)?.trim()
+  const productName = asString(raw.productName)
+  const sku = asString(raw.sku)
+  const unit = asString(raw.unit)
+  if (!id || !productId || productName === null || sku === null || unit === null) {
+    return null
+  }
+  if (
+    !isFiniteNumber(raw.orderedQty) ||
+    !isFiniteNumber(raw.receivedQty) ||
+    !isFiniteNumber(raw.unitCost) ||
+    !isFiniteNumber(raw.taxRate) ||
+    !isFiniteNumber(raw.lineTotal) ||
+    !isFiniteNumber(raw.taxAmount)
+  ) {
+    return null
+  }
+  return {
+    id,
+    productId,
+    productName,
+    sku,
+    unit,
+    orderedQty: raw.orderedQty,
+    receivedQty: raw.receivedQty,
+    unitCost: raw.unitCost,
+    taxRate: raw.taxRate,
+    batchNumber: asString(raw.batchNumber) ?? '',
+    expiryDate: asString(raw.expiryDate) ?? '',
+    lineTotal: raw.lineTotal,
+    taxAmount: raw.taxAmount,
+  }
+}
+
+const sanitizeStoredReceipt = (raw: unknown): PurchaseReceipt | null => {
+  if (!isPlainRecord(raw)) return null
+  const id = asString(raw.id)?.trim()
+  const receiptNumber = asString(raw.receiptNumber)?.trim()
+  const supplierId = asString(raw.supplierId)?.trim()
+  const supplierName = asString(raw.supplierName)
+  const invoiceDate = asString(raw.invoiceDate)
+  const receivedDate = asString(raw.receivedDate)
+  const createdAt = asString(raw.createdAt)
+  const updatedAt = asString(raw.updatedAt)
+  const taxMode = raw.taxMode === 'inclusive' || raw.taxMode === 'exclusive' ? raw.taxMode : null
+  const status =
+    raw.status === 'draft' || raw.status === 'received' || raw.status === 'cancelled'
+      ? raw.status
+      : null
+
+  if (
+    !id ||
+    !receiptNumber ||
+    !supplierId ||
+    supplierName === null ||
+    !invoiceDate ||
+    !receivedDate ||
+    !createdAt ||
+    !updatedAt ||
+    !taxMode ||
+    !status ||
+    !Array.isArray(raw.items)
+  ) {
+    return null
+  }
+
+  if (
+    !isFiniteNumber(raw.discount) ||
+    !isFiniteNumber(raw.totalItems) ||
+    !isFiniteNumber(raw.totalOrderedQty) ||
+    !isFiniteNumber(raw.totalReceivedQty) ||
+    !isFiniteNumber(raw.subtotal) ||
+    !isFiniteNumber(raw.taxTotal) ||
+    !isFiniteNumber(raw.grandTotal)
+  ) {
+    return null
+  }
+
+  const items: ReceiptItem[] = []
+  for (const rawItem of raw.items) {
+    const clean = sanitizeStoredItem(rawItem)
+    if (!clean) return null
+    items.push(clean)
+  }
+
+  const confirmedAt = asString(raw.confirmedAt)
+  const cancelledAt = asString(raw.cancelledAt)
+
+  return {
+    id,
+    receiptNumber,
+    supplierId,
+    supplierName,
+    supplierInvoiceNo: asString(raw.supplierInvoiceNo) ?? '',
+    invoiceDate,
+    receivedDate,
+    purchaseOrderRef: asString(raw.purchaseOrderRef) ?? '',
+    notes: asString(raw.notes) ?? '',
+    taxMode,
+    discount: raw.discount,
+    status,
+    items,
+    totalItems: raw.totalItems,
+    totalOrderedQty: raw.totalOrderedQty,
+    totalReceivedQty: raw.totalReceivedQty,
+    subtotal: raw.subtotal,
+    taxTotal: raw.taxTotal,
+    grandTotal: raw.grandTotal,
+    createdAt,
+    updatedAt,
+    ...(confirmedAt ? { confirmedAt } : {}),
+    ...(cancelledAt ? { cancelledAt } : {}),
+  }
+}
+
+const trailingSeq = (value: string): number => {
+  const m = value.match(/(\d+)$/)
+  if (!m) return 0
+  const n = Number(m[1])
+  return Number.isFinite(n) && n > 0 ? Math.floor(n) : 0
+}
+
+const resolveBrowserStorage = (
+  options: PurchaseServiceOptions
+): { key: string; adapter: PurchaseStorageAdapter } | null => {
+  if (options.storageKey === null || options.storage === null) return null
+  const key = options.storageKey ?? BROWSER_PURCHASE_STORAGE_KEY
+  if (!key) return null
+
+  if (options.storage) {
+    return { key, adapter: options.storage }
+  }
+
+  try {
+    const ls = (globalThis as { localStorage?: unknown }).localStorage
+    if (
+      ls &&
+      typeof (ls as PurchaseStorageAdapter).getItem === 'function' &&
+      typeof (ls as PurchaseStorageAdapter).setItem === 'function'
+    ) {
+      return { key, adapter: ls as PurchaseStorageAdapter }
+    }
+  } catch {
+    // Storage unavailable (private mode / SSR / restricted environment).
+  }
+  return null
+}
+
+const loadStoredReceipts = (
+  storageRef: { key: string; adapter: PurchaseStorageAdapter } | null
+): { receipts: Map<string, PurchaseReceipt>; seq: number } => {
+  const receipts = new Map<string, PurchaseReceipt>()
+  let seq = 0
+  if (!storageRef) return { receipts, seq }
+
+  try {
+    const raw = storageRef.adapter.getItem(storageRef.key)
+    if (!raw) return { receipts, seq }
+
+    const parsed: unknown = JSON.parse(raw)
+    let rawList: unknown[] = []
+    if (Array.isArray(parsed)) {
+      rawList = parsed
+    } else if (isPlainRecord(parsed) && Array.isArray(parsed.receipts)) {
+      rawList = parsed.receipts
+      if (isFiniteNumber(parsed.seq) && parsed.seq > 0) {
+        seq = Math.floor(parsed.seq)
+      }
+    } else {
+      return { receipts, seq }
+    }
+
+    for (const entry of rawList) {
+      const clean = sanitizeStoredReceipt(entry)
+      if (!clean) continue
+      receipts.set(clean.id, clean)
+      seq = Math.max(seq, trailingSeq(clean.id), trailingSeq(clean.receiptNumber))
+    }
+  } catch {
+    // Corrupted JSON or storage error — fall back safely to empty state.
+    return { receipts: new Map(), seq: 0 }
+  }
+
+  return { receipts, seq }
+}
+
+const persistStoredReceipts = (
+  storageRef: { key: string; adapter: PurchaseStorageAdapter } | null,
+  receipts: Map<string, PurchaseReceipt>,
+  seq: number
+): void => {
+  if (!storageRef) return
+  try {
+    storageRef.adapter.setItem(
+      storageRef.key,
+      JSON.stringify({ seq, receipts: Array.from(receipts.values()) })
+    )
+  } catch {
+    // Quota exceeded or blocked storage — keep in-memory state intact.
+  }
+}
+
+/** Browser-preview PurchaseService backed by localStorage (with safe in-memory fallback). */
 export function createPurchaseService(
   options: PurchaseServiceOptions = {}
 ): PurchaseService {
@@ -192,9 +443,11 @@ export function createPurchaseService(
     (options.products ?? []).map((p) => [p.id, p])
   )
   const now = options.now ?? (() => new Date().toISOString())
+  const storageRef = resolveBrowserStorage(options)
 
-  const receipts = new Map<string, PurchaseReceipt>()
-  let receiptSeq = 0
+  const initial = loadStoredReceipts(storageRef)
+  const receipts = initial.receipts
+  let receiptSeq = initial.seq
 
   const validateWithContext = (
     input: ReceiptDraftInput,
@@ -272,6 +525,7 @@ export function createPurchaseService(
   }
 
   return {
+    mode: 'browser-memory',
     supportsConfirmation: true,
 
     getSuppliers: async () => suppliers.map((s) => ({ ...s })),
@@ -334,6 +588,7 @@ export function createPurchaseService(
       const stamp = now()
       const receipt = buildReceiptRecord(id, receiptNumber, input, stamp, stamp)
       receipts.set(id, receipt)
+      persistStoredReceipts(storageRef, receipts, receiptSeq)
       return { ok: true, receipt: cloneReceipt(receipt), validation }
     },
 
@@ -370,6 +625,7 @@ export function createPurchaseService(
         now()
       )
       receipts.set(id, updated)
+      persistStoredReceipts(storageRef, receipts, receiptSeq)
       return { ok: true, receipt: cloneReceipt(updated), validation }
     },
 
@@ -413,6 +669,7 @@ export function createPurchaseService(
         confirmedAt: stamp,
       }
       receipts.set(id, confirmed)
+      persistStoredReceipts(storageRef, receipts, receiptSeq)
       return { ok: true, receipt: cloneReceipt(confirmed), validation }
     },
 
@@ -444,6 +701,7 @@ export function createPurchaseService(
         updatedAt: stamp,
       }
       receipts.set(id, cancelled)
+      persistStoredReceipts(storageRef, receipts, receiptSeq)
       return {
         ok: true,
         receipt: cloneReceipt(cancelled),
@@ -459,17 +717,8 @@ export function createDesktopPurchaseService(
 ): PurchaseService {
   const productsById = new Map(products.map((p) => [p.id, p]))
 
-  const validateDraftLocal = (input: ReceiptDraftInput): ReceiptValidation => {
-    const base = validateReceipt(input, { mode: 'draft', productsById })
-    const extra: Record<string, string> = {}
-    input.items.forEach((line, index) => {
-      const pid = typeof line.productId === 'string' ? line.productId.trim() : ''
-      if (pid && !productsById.has(pid)) {
-        extra[`items.${index}.productId`] = `Line ${index + 1}: selected product does not exist`
-      }
-    })
-    return mergeErrors(base, extra)
-  }
+  const validateDraftLocal = (input: ReceiptDraftInput): ReceiptValidation =>
+    validateDraftWithProducts(input, productsById)
 
   const saveThroughBridge = async (
     id: string | undefined,
@@ -494,6 +743,7 @@ export function createDesktopPurchaseService(
   }
 
   return {
+    mode: 'desktop-webview',
     supportsConfirmation: false,
 
     getSuppliers: async () => {
@@ -586,5 +836,359 @@ export function createDesktopPurchaseService(
         throw err
       }
     },
+  }
+}
+
+class HttpDomainError extends Error {
+  constructor(message: string) {
+    super(message)
+    this.name = 'HttpDomainError'
+  }
+}
+
+function normalizeBaseUrl(baseUrl?: string): string {
+  return (baseUrl ?? DEFAULT_DESKTOP_API_BASE_URL).trim().replace(/\/+$/, '')
+}
+
+async function fetchApiJson<T>(
+  baseUrl: string,
+  path: string,
+  init: RequestInit,
+  options: { fetchFn: typeof fetch; timeoutMs: number }
+): Promise<{ status: number; data: T }> {
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), options.timeoutMs)
+  let response: Response
+  try {
+    response = await options.fetchFn(`${baseUrl}${path}`, {
+      ...init,
+      signal: controller.signal,
+    })
+  } catch (err) {
+    const reason =
+      err instanceof Error && err.name === 'AbortError'
+        ? `timed out after ${options.timeoutMs}ms`
+        : err instanceof Error
+          ? err.message
+          : 'network error'
+    throw new Error(
+      `Desktop SQLite API unavailable at ${baseUrl} (${reason}). Ensure SmartWeighing Desktop is running.`
+    )
+  } finally {
+    clearTimeout(timer)
+  }
+
+  let parsed: unknown = null
+  try {
+    parsed = await response.json()
+  } catch {
+    parsed = null
+  }
+
+  if (!response.ok) {
+    const serverError =
+      parsed &&
+      typeof parsed === 'object' &&
+      'error' in parsed &&
+      typeof (parsed as { error?: unknown }).error === 'string'
+        ? (parsed as { error: string }).error
+        : `HTTP ${response.status}`
+
+    if (response.status >= 400 && response.status < 500) {
+      throw new HttpDomainError(serverError)
+    }
+    throw new Error(`Desktop SQLite API error (${response.status}): ${serverError}`)
+  }
+
+  return { status: response.status, data: parsed as T }
+}
+
+/** Reads active SQLite products from the desktop HTTP API. */
+export async function fetchDesktopPurchaseProducts(
+  options: HttpPurchaseServiceOptions = {}
+): Promise<PurchaseProductInfo[]> {
+  const baseUrl = normalizeBaseUrl(options.baseUrl)
+  const fetchFn = options.fetchFn ?? fetch
+  const timeoutMs = options.timeoutMs ?? 2000
+
+  const { data } = await fetchApiJson<{ products?: PurchaseProductInfo[] }>(
+    baseUrl,
+    '/api/products?status=active',
+    {
+      method: 'GET',
+      headers: { Accept: 'application/json' },
+    },
+    { fetchFn, timeoutMs }
+  )
+
+  return Array.isArray(data?.products)
+    ? data.products.map((p) => ({
+        id: p.id,
+        nameEn: p.nameEn,
+        sku: p.sku,
+        unit: p.unit,
+        expiryTracking: Boolean(p.expiryTracking),
+      }))
+    : []
+}
+
+/** Standalone browser PurchaseService backed by the desktop loopback HTTP API. */
+export function createHttpPurchaseService(
+  products: readonly PurchaseProductInfo[],
+  options: HttpPurchaseServiceOptions = {}
+): PurchaseService {
+  const baseUrl = normalizeBaseUrl(options.baseUrl)
+  const fetchFn = options.fetchFn ?? fetch
+  const timeoutMs = options.timeoutMs ?? 8000
+  const productsById = new Map(products.map((p) => [p.id, p]))
+
+  const validateDraftLocal = (input: ReceiptDraftInput): ReceiptValidation =>
+    validateDraftWithProducts(input, productsById)
+
+  const saveThroughHttp = async (
+    id: string | undefined,
+    input: ReceiptDraftInput
+  ): Promise<PurchaseMutationResult> => {
+    const validation = validateDraftLocal(input)
+    if (!validation.valid) {
+      return { ok: false, error: 'VALIDATION_FAILED', validation }
+    }
+
+    const path = id
+      ? `/api/purchases/drafts/${encodeURIComponent(id)}`
+      : '/api/purchases/drafts'
+    const method = id ? 'PUT' : 'POST'
+
+    try {
+      const { data } = await fetchApiJson<{ receipt: PurchaseReceipt }>(
+        baseUrl,
+        path,
+        {
+          method,
+          headers: {
+            Accept: 'application/json',
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify(id ? { ...input, id } : input),
+        },
+        { fetchFn, timeoutMs }
+      )
+      return { ok: true, receipt: data.receipt, validation }
+    } catch (err) {
+      if (err instanceof HttpDomainError) {
+        const mapped = mapBridgeError(err.message)
+        if (mapped) return mapped
+      }
+      throw err
+    }
+  }
+
+  return {
+    mode: 'browser-http',
+    supportsConfirmation: false,
+
+    getSuppliers: async () => {
+      const res = await fetchApiJson<{ suppliers?: Supplier[] }>(
+        baseUrl,
+        '/api/suppliers',
+        {
+          method: 'GET',
+          headers: { Accept: 'application/json' },
+        },
+        { fetchFn, timeoutMs }
+      )
+      let list = Array.isArray(res.data?.suppliers) ? res.data.suppliers : []
+
+      const alreadySeeded = (() => {
+        try {
+          return localStorage.getItem(HTTP_SUPPLIER_SEED_FLAG_KEY) === '1'
+        } catch {
+          return false
+        }
+      })()
+
+      if (list.length === 0 && !alreadySeeded) {
+        for (const s of MOCK_SUPPLIERS) {
+          try {
+            await fetchApiJson(
+              baseUrl,
+              '/api/suppliers',
+              {
+                method: 'POST',
+                headers: {
+                  Accept: 'application/json',
+                  'Content-Type': 'application/json',
+                },
+                body: JSON.stringify({
+                  code: s.code,
+                  name: s.name,
+                  gstin: s.gstin,
+                  phone: s.phone,
+                  city: s.city,
+                  isActive: true,
+                }),
+              },
+              { fetchFn, timeoutMs }
+            )
+          } catch (err) {
+            if (err instanceof HttpDomainError && err.message === 'DUPLICATE_SUPPLIER_CODE') {
+              continue
+            }
+            throw err
+          }
+        }
+        try {
+          localStorage.setItem(HTTP_SUPPLIER_SEED_FLAG_KEY, '1')
+        } catch {
+          // Ignore storage error
+        }
+        const again = await fetchApiJson<{ suppliers?: Supplier[] }>(
+          baseUrl,
+          '/api/suppliers',
+          {
+            method: 'GET',
+            headers: { Accept: 'application/json' },
+          },
+          { fetchFn, timeoutMs }
+        )
+        list = Array.isArray(again.data?.suppliers) ? again.data.suppliers : []
+      }
+
+      return list
+    },
+
+    listReceipts: async (filter = {}) => {
+      const params = new URLSearchParams()
+      if (filter.search) params.set('search', filter.search)
+      if (filter.status) params.set('status', filter.status)
+      if (filter.supplierId) params.set('supplierId', filter.supplierId)
+      if (filter.dateFrom) params.set('dateFrom', filter.dateFrom)
+      if (filter.dateTo) params.set('dateTo', filter.dateTo)
+      const qs = params.toString()
+
+      const res = await fetchApiJson<{ receipts?: PurchaseReceipt[] }>(
+        baseUrl,
+        qs ? `/api/purchases?${qs}` : '/api/purchases',
+        {
+          method: 'GET',
+          headers: { Accept: 'application/json' },
+        },
+        { fetchFn, timeoutMs }
+      )
+      return Array.isArray(res.data?.receipts) ? res.data.receipts : []
+    },
+
+    getReceipt: async (id) => {
+      try {
+        const res = await fetchApiJson<{ receipt: PurchaseReceipt | null }>(
+          baseUrl,
+          `/api/purchases/${encodeURIComponent(id)}`,
+          {
+            method: 'GET',
+            headers: { Accept: 'application/json' },
+          },
+          { fetchFn, timeoutMs }
+        )
+        return res.data?.receipt ?? null
+      } catch (err) {
+        if (err instanceof HttpDomainError && err.message === 'RECEIPT_NOT_FOUND') {
+          return null
+        }
+        throw err
+      }
+    },
+
+    validateDraft: validateDraftLocal,
+
+    validateForConfirmation: async () =>
+      validationFailure(
+        'status',
+        'Receipt confirmation is not enabled in desktop SQLite yet'
+      ),
+
+    createDraft: (input) => saveThroughHttp(undefined, input),
+
+    updateDraft: (id, input) => saveThroughHttp(id, input),
+
+    confirmReceipt: async () => ({
+      ok: false,
+      error: 'INVALID_STATUS',
+      validation: validationFailure(
+        'status',
+        'Receipt confirmation is not enabled in desktop SQLite yet'
+      ),
+    }),
+
+    cancelDraft: async (id) => {
+      try {
+        const res = await fetchApiJson<{ receipt: PurchaseReceipt }>(
+          baseUrl,
+          `/api/purchases/drafts/${encodeURIComponent(id)}/cancel`,
+          {
+            method: 'POST',
+            headers: {
+              Accept: 'application/json',
+              'Content-Type': 'application/json',
+            },
+            body: '{}',
+          },
+          { fetchFn, timeoutMs }
+        )
+        return {
+          ok: true,
+          receipt: res.data.receipt,
+          validation: { valid: true, fieldErrors: {}, summary: [] },
+        }
+      } catch (err) {
+        if (err instanceof HttpDomainError) {
+          const mapped = mapBridgeError(err.message)
+          if (mapped) return mapped
+        }
+        throw err
+      }
+    },
+  }
+}
+
+export interface BrowserPurchaseSession {
+  mode: Extract<PurchaseStorageMode, 'browser-http' | 'browser-memory'>
+  products: PurchaseProductInfo[]
+  service: PurchaseService
+  apiError: string | null
+}
+
+/**
+ * Resolves standalone browser purchase persistence: connects to the desktop
+ * HTTP API when running, or explicitly falls back to in-memory preview.
+ */
+export async function resolveBrowserPurchaseSession(
+  loadFallbackProducts: () => Promise<PurchaseProductInfo[]>,
+  options: HttpPurchaseServiceOptions = {}
+): Promise<BrowserPurchaseSession> {
+  try {
+    const products = await fetchDesktopPurchaseProducts({
+      ...options,
+      timeoutMs: options.timeoutMs ?? 2000,
+    })
+    return {
+      mode: 'browser-http',
+      products,
+      service: createHttpPurchaseService(products, {
+        baseUrl: options.baseUrl,
+        fetchFn: options.fetchFn,
+      }),
+      apiError: null,
+    }
+  } catch (err) {
+    const fallbackProducts = await loadFallbackProducts()
+    return {
+      mode: 'browser-memory',
+      products: fallbackProducts,
+      service: createPurchaseService({
+        suppliers: MOCK_SUPPLIERS,
+        products: fallbackProducts,
+      }),
+      apiError: err instanceof Error ? err.message : 'Desktop SQLite API unavailable',
+    }
   }
 }

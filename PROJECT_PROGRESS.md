@@ -1,6 +1,6 @@
 # Project Progress
 
-**Last Updated:** 2026-12-05  
+**Last Updated:** 2026-12-08  
 **Repository Root:** `IFC-` (confirmed project root; no nested `weighpos/` directory)  
 **Blueprint Source of Truth:** [Growth_Enzyme_Weighing_Scale_Product_Blueprint.md](./Growth_Enzyme_Weighing_Scale_Product_Blueprint.md)
 
@@ -153,3 +153,48 @@
 
 1. **Complete Pending Visual & Physical Keyboard Checks:** Visually spot-check `WeighPOS.exe` (`PENDING`: `2 px` focus-ring appearance, `1366×768` layout/wrapping, and physical `Tab`/arrow-key traversal order).
 2. **Complete M0 Field Discovery & Confirm Architecture Gate:** Fill in [hardware-discovery-checklist.md](./docs/hardware-discovery-checklist.md) and [compliance-checklist.md](./docs/compliance-checklist.md) with real store/hardware details and confirm the V1 host architecture in [ADR-001](./docs/decisions/ADR-001-desktop-architecture.md) before scaffolding `Domain`, `Infrastructure` (`SQLite`), or real hardware adapters.
+
+---
+
+## 9. Purchases Browser Preview `localStorage` Persistence (`2026-12-08`)
+
+- **Summary of Change:** Replaced volatile in-memory-only `Map` storage in `createPurchaseService()` with `localStorage` persistence under `BROWSER_PURCHASE_STORAGE_KEY` (`'weighpos-purchases-v1'`) for the localhost browser-preview fallback (`mode: 'browser-memory'`). Desktop SQLite (`createDesktopPurchaseService`, `createHttpPurchaseService`, `MainWindow.xaml.cs`, `PurchaseStore.cs`, and SQLite schema) was kept unchanged.
+- **Behavior Implemented:**
+  - Persists `createDraft`, `updateDraft`, `confirmReceipt`, and `cancelDraft` mutations in `localStorage` and hydrates `listReceipts` / `getReceipt` plus monotonic `receiptSeq` (`GRN-000N`) across reloads.
+  - Validates and sanitizes stored entries (`sanitizeStoredReceipt`, `sanitizeStoredItem`); safely ignores malformed JSON, unexpected payloads, or corrupt entries and catches `localStorage` quota/private-mode errors without crashing.
+  - Updated browser-preview labels in `PurchasesPage.tsx` (`Browser local storage`) and `ReceiptForm.tsx` to state clearly that fallback drafts are saved in this browser only and are not synced with desktop SQLite.
+- **Files Modified:**
+  - `SmartWeighing/smartweighing-ui/src/features/purchases/services/purchaseService.ts`
+  - `SmartWeighing/smartweighing-ui/src/features/purchases/services/purchaseService.test.ts`
+  - `SmartWeighing/smartweighing-ui/src/features/purchases/PurchasesPage.tsx`
+  - `SmartWeighing/smartweighing-ui/src/features/purchases/components/ReceiptForm.tsx`
+  - `SmartWeighing/smartweighing-ui/src/shell/pages/purchases.tsx`
+  - `PROJECT_PROGRESS.md`
+- **Verified Frontend Checks (post-edit):**
+  - `npm test` (`vitest run`): **28 passed, 0 failed** across 3 files (`calculations.test.ts`: 13, `purchaseService.test.ts`: 11 including reload & corrupt/quota `localStorage` tests, `mock-data.test.ts`: 4).
+  - `npm run lint` (`oxlint`): **0 errors** (12 pre-existing warnings in unrelated shell components).
+  - `npm run build` (`tsc -b && vite build`): **PASSED** in 437 ms.
+- **Remaining Limitations:**
+  - Browser-preview `localStorage` drafts (`weighpos-purchases-v1`) live per browser origin/profile only and are **not** synced to `%LOCALAPPDATA%\SmartWeighing\weighpos.db` when the desktop app is offline.
+  - `SmartWeighing.Desktop/wwwroot` was left untouched since desktop SQLite code was excluded from this change.
+- **Live Browser Verification (`2026-12-08`, `http://localhost:5173`):** **BLOCKED / NOT EXECUTED.**
+  - Prepared isolated standalone localhost mode (stopped background `SmartWeighing.Desktop.exe` `task-683` so `127.0.0.1:5174` was offline and localhost would exercise `Browser local storage` / `localStorage` fallback).
+  - Browser automation (`chrome_devtools` MCP) could not attach to Google Chrome (`ENOENT: no such file or directory, open 'C:\Users\LOQ\AppData\Local\Google\Chrome\User Data\DevToolsActivePort'`).
+  - As a result, live draft creation, page reload persistence, post-refresh editing, and cancellation in Chrome could not be executed or confirmed; reload persistence remains verified only by Vitest unit tests (`28 passed, 0 failed`).
+
+---
+
+## 10. Architecture Decision: Desktop vs. Localhost Data Sharing (`2026-12-08`)
+
+- **Decision:** **Shared purchase data between standalone `localhost` browsers and the desktop application is NOT required for V1.** Keep the desktop WPF/WebView2 + local SQLite bridge as the sole authoritative production persistence path, and treat standalone `localhost` browser persistence (`localStorage` / dev-only loopback HTTP) as non-production development/preview behavior.
+- **Confirmed Requirements (`Growth_Enzyme_Weighing_Scale_Product_Blueprint.md` & `ADR-001`):**
+  - **V1 Single-Terminal Desktop App (Blueprint §3, §3.1, §18; ADR-001 §2.2, §2.4):** Runs locally on Windows (`C# .NET 10`, `WPF`, `WebView2`, bundled `React` assets, local NTFS `SQLite`). One desktop process owns the local database (`%LOCALAPPDATA%\SmartWeighing\weighpos.db`).
+  - **No Local HTTP Server in V1 Production (Blueprint §3 L101; ADR-001 §2.2 L36–L37):** *"No local HTTP server is needed for the single-terminal version"* and WebView2 must not navigate to remote content in production builds.
+  - **Purchases P0 Functional Requirement (Blueprint §4 L120, §8.4, §9, M3):** Purchases must support goods receipt confirmation that atomically creates `stock_movements` and updates `stock_balances` in SQLite inside one transaction.
+- **Assumptions & Unconfirmed / Non-Blueprint Items:**
+  - `http://localhost:5173` is assumed to be a developer-only Vite preview (`PROJECT_PROGRESS.md` §2, §5), not an end-user deployment surface.
+  - The already-implemented `LocalPurchaseApiServer` (`127.0.0.1:5174`) and `localStorage` fallback (`weighpos-purchases-v1`) are **dev/preview conveniences**, not Blueprint requirements. If shared browser/desktop access during development is still desired by the project owner, **assumption:** keeping `LocalPurchaseApiServer` restricted to debug/dev builds (`#if DEBUG`) avoids conflicting with Blueprint §3's single-terminal production boundary.
+  - Multi-counter / multi-client HTTP API access belongs to **Multi-counter LAN (`M6` / P2, Blueprint §3 L82 & §3.1 L106)** and remains out of V1 scope.
+- **Smallest Next Step:**
+  - **Default V1 path (per Blueprint):** Implement **atomic purchase receipt confirmation (`received` status + `stock_movements` / `stock_balances` updates)** in desktop `PurchaseStore` / WebView2 bridge + `ReceiptForm` (while gating `LocalPurchaseApiServer` to `#if DEBUG` if retained for dev).
+  - **If owner explicitly keeps dev-time browser/desktop sharing:** Enable Chrome remote debugging (`chrome://inspect/#remote-debugging`) and run one live side-by-side verification pass between `SmartWeighing.Desktop.exe` (`127.0.0.1:5174`) and `http://localhost:5173` before adding confirmation.

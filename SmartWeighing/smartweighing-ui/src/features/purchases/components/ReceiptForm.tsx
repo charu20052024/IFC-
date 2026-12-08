@@ -355,6 +355,20 @@ const ReceiptForm = ({
       ? `Edit draft · ${receipt.receiptNumber}`
       : `Purchase receipt · ${receipt.receiptNumber}`
 
+  const scopeNote =
+    service.mode === 'browser-http'
+      ? 'Connected to desktop SQLite (127.0.0.1:5174) — saving or cancelling persists directly to the shared desktop database'
+      : service.mode === 'desktop-webview'
+        ? 'Desktop SQLite draft slice — saving or cancelling persists locally; confirmation and inventory updates are not enabled yet'
+        : 'Browser preview session — drafts save to this browser (localStorage) and are not shared with desktop SQLite'
+
+  const errorAlertTitle =
+    service.mode === 'browser-http'
+      ? 'Desktop API connection error'
+      : service.mode === 'desktop-webview'
+        ? 'Desktop bridge error'
+        : 'Save error'
+
   return (
     <div className="receipt-form">
       <header className="receipt-form__header">
@@ -363,11 +377,7 @@ const ReceiptForm = ({
             <h2 className="receipt-form__title">{headingTitle}</h2>
             <Badge variant={statusBadge.variant}>{statusBadge.label}</Badge>
           </div>
-          <p className="receipt-form__scope-note">
-            {service.supportsConfirmation
-              ? 'Browser preview session — drafts and confirmations are not shared with desktop SQLite'
-              : 'Desktop SQLite draft slice — saving or cancelling persists locally; confirmation and inventory updates are not enabled yet'}
-          </p>
+          <p className="receipt-form__scope-note">{scopeNote}</p>
         </div>
         <Button type="button" variant="ghost" size="md" disabled={submitting} onClick={onBack}>
           Back to receipts
@@ -376,7 +386,7 @@ const ReceiptForm = ({
 
       {bridgeError && (
         <div className="receipt-form__validation" role="alert">
-          <p className="receipt-form__validation-title">Desktop bridge error</p>
+          <p className="receipt-form__validation-title">{errorAlertTitle}</p>
           <p className="receipt-form__scope-note">{bridgeError}</p>
         </div>
       )}
@@ -886,9 +896,11 @@ const ReceiptForm = ({
               </div>
             ) : (
               <span className="receipt-form__hint">
-                {service.supportsConfirmation
+                {service.mode === 'browser-memory'
                   ? 'Save draft first before confirming'
-                  : 'Draft-only SQLite persistence'}
+                  : service.mode === 'browser-http'
+                    ? 'Shared desktop SQLite persistence'
+                    : 'Draft-only SQLite persistence'}
               </span>
             )}
           </div>
