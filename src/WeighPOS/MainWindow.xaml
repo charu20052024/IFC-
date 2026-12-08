@@ -1,6 +1,7 @@
 <Window x:Class="WeighPOS.MainWindow"
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:wv2="clr-namespace:Microsoft.Web.WebView2.Wpf;assembly=Microsoft.Web.WebView2.Wpf"
         Title="WeighPOS — Static Counter Preview (Simulated)"
         Width="1366"
         Height="768"
@@ -17,6 +18,7 @@
             <RowDefinition Height="*"/>
             <RowDefinition Height="Auto"/>
         </Grid.RowDefinitions>
+        <wv2:WebView2 Source="http://localhost:5173" Grid.RowSpan="4"/>
 
         <!-- 1. Top Status Bar (Blueprint §10; placeholder store/terminal state) -->
         <Border Grid.Row="0"
