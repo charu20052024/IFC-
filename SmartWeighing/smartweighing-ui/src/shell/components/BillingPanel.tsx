@@ -94,9 +94,9 @@ const BillingPanel = ({
             <svg
               className="billing-panel__empty-icon"
               xmlns="http://www.w3.org/2000/svg"
-              width="28"
-              height="28"
-              viewBox="0 0 16 16"
+              width="24"
+              height="24"
+              viewBox="0 0 24 24"
               fill="none"
               stroke="currentColor"
               strokeWidth="1.5"
@@ -104,9 +104,9 @@ const BillingPanel = ({
               strokeLinejoin="round"
               aria-hidden
             >
-              <circle cx="5.5" cy="13.5" r="1.5" />
-              <circle cx="10.5" cy="13.5" r="1.5" />
-              <path d="M1 5h4l1 9H2zM7 5h6l1 9H7z" />
+              <circle cx="9" cy="20" r="1.5" />
+              <circle cx="17" cy="20" r="1.5" />
+              <path d="M3 4h2.5l2.2 11.5h10.8l2-8H6.5" />
             </svg>
             <p className="billing-panel__empty-title">Empty cart</p>
             <p className="billing-panel__empty-sub">
