@@ -1045,4 +1045,99 @@ public sealed class LocalPurchaseApiTests : IDisposable
             AssertEqual(1.5m, dGetDoc.RootElement.GetProperty("context").GetProperty("lineStates")[0].GetProperty("returnableQty").GetDecimal(), "Remaining returnableQty = 1.5");
         }
     }
+
+    public void HttpApi_OrdersFiltersStatusDetailAndBridgeParity_DoNotMutateStock()
+    {
+        var day1 = new DateOnly(2026, 12, 8);
+        var (db, products, purchases, salesDay1, server) = CreatePosFixture(day1);
+        using (db)
+        using (server)
+        {
+            var okraObj = products.Save(new JsonObject
+            {
+                ["nameEn"] = "Okra",
+                ["shortLabel"] = "OKRA",
+                ["category"] = "Vegetables",
+                ["sellMode"] = "weight",
+                ["unit"] = "kg",
+                ["sellingPrice"] = 60.0,
+                ["isActive"] = true,
+                ["batchTracking"] = true,
+                ["expiryTracking"] = true,
+                ["skuAuto"] = true,
+                ["pluAuto"] = true,
+            });
+            var okraId = okraObj["id"]!.GetValue<string>();
+            purchases.PostOpeningStock(new OpeningStockInput(
+                "open-okra", okraId, 4_000_000L, 3000L, "Opening", "OKR-1", "2026-12-30"));
+
+            var s1 = salesDay1.FinalizeSale(new FinalizeSaleInput(
+                "api-ord-1", "c1", "Karthik", 0, "upi", 0,
+                [new PosCheckoutLineInput(okraId, 1_000_000L)])).Sale;
+
+            var salesDay2 = new SaleStore(db, todayProvider: () => new DateOnly(2026, 12, 9));
+            var s2 = salesDay2.FinalizeSale(new FinalizeSaleInput(
+                "api-ord-2", "c2", "Divya", 0, "cash", 10000L,
+                [new PosCheckoutLineInput(okraId, 1_500_000L)])).Sale;
+
+            var movBefore = db.Read(c =>
+            {
+                using var cmd = c.CreateCommand();
+                cmd.CommandText = "SELECT COUNT(*) FROM stock_movements;";
+                return Convert.ToInt32(cmd.ExecuteScalar());
+            });
+
+            var filteredRes = server.HandleRequest(MakeReq(
+                "GET",
+                "/api/pos/sales",
+                query: new Dictionary<string, string>
+                {
+                    ["search"] = "Divya",
+                    ["businessDate"] = "2026-12-09",
+                    ["paymentMethod"] = "cash",
+                }));
+            AssertEqual(200, filteredRes.StatusCode, "Filtered GET /api/pos/sales returns 200");
+            using (var doc = JsonDocument.Parse(filteredRes.Body))
+            {
+                var arr = doc.RootElement.GetProperty("sales");
+                AssertEqual(1, arr.GetArrayLength(), "Combined HTTP filters return matching sale");
+                var row = arr[0];
+                AssertEqual(s2.InvoiceNumber, row.GetProperty("invoiceNumber").GetString(), "Invoice matches");
+                AssertEqual("completed", row.GetProperty("status").GetString(), "Summary status exposed");
+                AssertEqual(90m, row.GetProperty("netCollected").GetDecimal(), "Net collected exposed");
+            }
+
+            var detailRes = server.HandleRequest(MakeReq("GET", $"/api/pos/sales/{s2.Id}"));
+            AssertEqual(200, detailRes.StatusCode, "GET /api/pos/sales/{id} returns 200");
+            using (var detDoc = JsonDocument.Parse(detailRes.Body))
+            {
+                var saleNode = detDoc.RootElement.GetProperty("context").GetProperty("sale");
+                AssertEqual("recorded", saleNode.GetProperty("payment").GetProperty("status").GetString(), "Payment detail included");
+                AssertEqual(100m, saleNode.GetProperty("payment").GetProperty("receivedAmount").GetDecimal(), "Tender received amount included");
+                AssertEqual("OKR-1", saleNode.GetProperty("allocations")[0].GetProperty("batchNumber").GetString(), "FEFO lot allocation included");
+            }
+
+            using var bridgeReq = JsonDocument.Parse(JsonSerializer.Serialize(new
+            {
+                requestId = "ord-bridge-1",
+                search = "Karthik",
+                businessDate = "2026-12-08",
+                paymentMethod = "upi",
+            }));
+            var bridgeJson = JsonSerializer.Serialize(
+                PosBridgeDispatcher.Dispatch("pos.listSales", bridgeReq.RootElement, products, salesDay2));
+            using (var brDoc = JsonDocument.Parse(bridgeJson))
+            {
+                AssertEqual(s1.Id, brDoc.RootElement.GetProperty("sales")[0].GetProperty("id").GetString(), "Bridge pos.listSales forwards businessDate & paymentMethod");
+            }
+
+            var movAfter = db.Read(c =>
+            {
+                using var cmd = c.CreateCommand();
+                cmd.CommandText = "SELECT COUNT(*) FROM stock_movements;";
+                return Convert.ToInt32(cmd.ExecuteScalar());
+            });
+            AssertEqual(movBefore, movAfter, "HTTP/bridge invoice reads never mutate stock");
+        }
+    }
 }

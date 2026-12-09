@@ -94,6 +94,12 @@ public static class PosBridgeDispatcher
         var search = payload.TryGetProperty("search", out var s) && s.ValueKind == JsonValueKind.String
             ? s.GetString()
             : null;
+        var businessDate = payload.TryGetProperty("businessDate", out var bd) && bd.ValueKind == JsonValueKind.String
+            ? bd.GetString()
+            : null;
+        var paymentMethod = payload.TryGetProperty("paymentMethod", out var pm) && pm.ValueKind == JsonValueKind.String
+            ? pm.GetString()
+            : null;
         var limit = 50;
         if (payload.TryGetProperty("limit", out var lim) &&
             lim.ValueKind == JsonValueKind.Number &&
@@ -103,7 +109,7 @@ public static class PosBridgeDispatcher
             limit = parsedLimit;
         }
 
-        var list = sales.ListSales(search, limit)
+        var list = sales.ListSales(search, limit, businessDate, paymentMethod)
             .Select(ToSaleSummaryDto)
             .ToList();
         return new { sales = list };
@@ -245,6 +251,16 @@ public static class PosBridgeDispatcher
         status = s.Status,
         businessDate = s.BusinessDate,
         createdAt = s.CreatedAt,
+        payment = new
+        {
+            id = s.Payment.Id,
+            method = s.Payment.Method,
+            amount = (decimal)s.Payment.AmountPaise / 100m,
+            receivedAmount = (decimal)s.Payment.ReceivedPaise / 100m,
+            changeAmount = (decimal)s.Payment.ChangePaise / 100m,
+            status = s.Payment.Status,
+            createdAt = s.Payment.CreatedAt,
+        },
         lines = s.Lines.Select(l => new
         {
             id = l.Id,
@@ -282,11 +298,13 @@ public static class PosBridgeDispatcher
         taxTotal = (decimal)s.TaxTotalPaise / 100m,
         grandTotal = (decimal)s.GrandTotalPaise / 100m,
         paymentMethod = s.PaymentMethod,
+        status = s.Status,
         businessDate = s.BusinessDate,
         createdAt = s.CreatedAt,
         lineCount = s.LineCount,
         returnCount = s.ReturnCount,
         totalRefunded = (decimal)s.TotalRefundedPaise / 100m,
+        netCollected = (decimal)Math.Max(0L, s.GrandTotalPaise - s.TotalRefundedPaise) / 100m,
     };
 
     public static object ToSaleReturnDto(SaleReturnRecord r) => new

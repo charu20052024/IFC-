@@ -8,6 +8,7 @@ import DashboardPageImpl from './pages/DashboardPage'
 import ProductsPageImpl from './pages/products'
 import PurchasesPageImpl from './pages/purchases'
 import InventoryPageImpl from './pages/inventory'
+import OrdersPageImpl from './pages/orders'
 import SalesReturnsPageImpl from './pages/sales-returns'
 
 interface PlaceholderPageProps {
@@ -32,9 +33,7 @@ export const PosBillingPage = PosBillingPageImpl
 
 export const ProductsPage = ProductsPageImpl
 
-export const OrdersPage = () => (
-  <PlaceholderPage title="Orders" subtitle="View and manage customer orders" />
-)
+export const OrdersPage = () => <OrdersPageImpl />
 
 export const PurchasesPage = PurchasesPageImpl
 

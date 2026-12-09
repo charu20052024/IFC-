@@ -555,6 +555,69 @@ public sealed class SaleStoreTests : IDisposable
         }
     }
 
+    public void ListSalesAndGetContext_FilterBySearchDatePaymentAndReturnCompleteSnapshotWithoutStockMutation()
+    {
+        var (db, products, purchases, _) = CreateFixture();
+        using (db)
+        {
+            var tomatoId = CreateProduct(products, "Tomato", sellingPrice: 80m, batchTracking: true, expiryTracking: true);
+            SeedStockLot(purchases, "ord-lot-1", tomatoId, 5.0m, 40m, batch: "ORD-A", expiry: "2026-12-30");
+
+            var salesDay1 = new SaleStore(db, todayProvider: () => new DateOnly(2026, 12, 8));
+            var s1 = salesDay1.FinalizeSale(new FinalizeSaleInput(
+                "ord-s1", "c1", "Ananya Rao", 0, "upi", 0,
+                [new PosCheckoutLineInput(tomatoId, 1_000_000L)])).Sale;
+
+            var salesDay2 = new SaleStore(db, todayProvider: () => new DateOnly(2026, 12, 9));
+            var s2 = salesDay2.FinalizeSale(new FinalizeSaleInput(
+                "ord-s2", "c2", "Bala Murugan", 1000, "cash", 20000L,
+                [new PosCheckoutLineInput(tomatoId, 2_000_000L)])).Sale;
+
+            salesDay2.PostReturn(new PostSaleReturnInput(
+                "ord-ret-1",
+                s2.Id,
+                "cash",
+                [new SaleReturnLineInput(s2.Lines[0].Id, 500_000L, "damaged", "Bruised")]));
+
+            var movBefore = db.Read(c =>
+            {
+                using var cmd = c.CreateCommand();
+                cmd.CommandText = "SELECT COUNT(*) FROM stock_movements;";
+                return Convert.ToInt32(cmd.ExecuteScalar());
+            });
+            var stockBefore = products.Get(tomatoId)!["sellableStock"]!.GetValue<decimal>();
+
+            AssertEqual(1, salesDay2.ListSales(search: "Ananya").Count, "Search by customer name filters to WP-0001");
+            AssertEqual(1, salesDay2.ListSales(businessDate: "2026-12-08").Count, "Date filter 2026-12-08 returns s1");
+            AssertEqual(1, salesDay2.ListSales(paymentMethod: "CASH").Count, "Case-insensitive paymentMethod filter returns s2");
+            AssertEqual(0, salesDay2.ListSales(businessDate: "2026-12-09", paymentMethod: "upi").Count, "Combined date + payment mismatch returns empty");
+
+            var s2Summary = salesDay2.ListSales(search: s2.InvoiceNumber).Single();
+            AssertEqual("completed", s2Summary.Status, "Summary exposes completed status");
+            AssertEqual(1, s2Summary.ReturnCount, "Summary tracks linked return count");
+            AssertTrue(s2Summary.TotalRefundedPaise > 0, "Summary tracks total refunded paise");
+
+            var detail = salesDay2.GetSaleReturnContext(s2.InvoiceNumber)!;
+            AssertEqual(s2.Id, detail.Sale.Id, "Context lookup by invoice returns committed sale");
+            AssertEqual(20000L, detail.Sale.Payment.ReceivedPaise, "Payment tender received amount preserved");
+            AssertTrue(detail.Sale.Payment.ChangePaise > 0, "Cash change amount preserved");
+            AssertEqual(1, detail.Sale.Allocations.Count, "FEFO lot deduction preserved");
+            AssertEqual(1, detail.Returns.Count, "Linked return preserved");
+
+            // Repeated read calls never create sales or mutate stock.
+            _ = salesDay2.ListSales();
+            _ = salesDay2.GetSaleReturnContext(s1.Id);
+            var movAfter = db.Read(c =>
+            {
+                using var cmd = c.CreateCommand();
+                cmd.CommandText = "SELECT COUNT(*) FROM stock_movements;";
+                return Convert.ToInt32(cmd.ExecuteScalar());
+            });
+            AssertEqual(movBefore, movAfter, "Order queries/reprints never create stock_movements");
+            AssertEqual(stockBefore, products.Get(tomatoId)!["sellableStock"]!.GetValue<decimal>(), "Order queries never alter product stock");
+        }
+    }
+
     private static void AssertThrowsCode(Action act, string expectedPrefix)
     {
         try

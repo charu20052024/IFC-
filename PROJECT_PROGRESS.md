@@ -669,3 +669,29 @@
   - **Live interactive verification** inside running `SmartWeighing.Desktop.exe` + Chrome `http://localhost:5173` remains pending manual check.
   - Standalone localhost **Products** page (`mock-data.ts`) still uses browser `localStorage` rather than reading live SQLite over HTTP (`GET /api/products`, Desktop **Products**, POS, Inventory, and Sales Returns all read/write desktop SQLite).
   - **Next Slices (`Blueprint §§5, 6.2, 8.4, 8.6, 16, 17`):** **Purchase Returns** (`purchase-return` from received supplier bills), **Stock Counts / Transfers**, **Reports** (`Blueprint §8.6`), and **Settings / Roles / Shifts / Configurable Tax** (`Blueprint §§5, 6.2`).
+
+---
+
+## 28. Orders & Invoices History + Copy Reprint Vertical Slice (`2026-12-09`)
+
+- **Scope & Blueprint Basis (§4 POS P0 `invoices, receipts`, §8.1, §9 L274, §10 L301–302, §17 PT01):** Implemented read-only **Orders & Invoices** lookup, filtering, full invoice inspection, and copy-marked receipt reprint across `SaleStore`, `PosBridgeDispatcher`, `LocalPurchaseApiServer`, `ordersService.ts`, `OrdersPage`, and shell navigation (`pages.tsx`), replacing `<PlaceholderPage title="Orders" ... />`.
+- **Verified Implementation:**
+  - `SmartWeighing/SmartWeighing.Desktop/Data/SaleStore.cs`, `PosBridgeDispatcher.cs`, & `LocalPurchaseApiServer.cs`:
+    - Extended `SaleStore.ListSales` with optional parameterized `businessDate` and `paymentMethod` filters alongside `search` (invoice number / customer name), and added `Status` (`'completed'`) to `SaleSummaryRecord`.
+    - Exposed `status` and `netCollected` in `PosBridgeDispatcher.ToSaleSummaryDto`, exposed the `payment` record (`id`, `method`, `amount`, `receivedAmount`, `changeAmount`, `status`, `createdAt`) inside `PosBridgeDispatcher.ToSaleDto`, and forwarded `businessDate` and `paymentMethod` through both `pos.listSales` and `GET /api/pos/sales`.
+    - Kept every invoice lookup, detail, and reprint path strictly read-only (`_db.Read` only; never creates sales, issues invoice numbers, or modifies stock).
+  - `SmartWeighing/smartweighing-ui/src/features/orders/` (`types/index.ts`, `services/ordersService.ts`, `services/ordersService.test.ts`, `OrdersPage.tsx`, `orders.css`), `src/shell/pages/orders.tsx`, & `src/shell/pages.tsx`:
+    - Built search (`WP-xxxx` / customer name), business date, and payment-method (`all | cash | upi | card`) filters, integer-paise `computeFilteredOrdersTotals` summary strip (`Matching invoices`, `Gross billed`, `Refunded via returns`, `Net collected`), and master-detail committed invoice view showing line snapshots, FEFO lot deductions, discount/tax breakdown, payment tender/change, and linked returns (`RET-xxxx`).
+    - Added single `Reprint receipt` CTA rendering a print-ready copy receipt explicitly marked **`REPRINT · COPY — <invoiceNumber>`** (`Read-only duplicate · No new sale or stock deduction`) with `@media print` styling.
+    - Supported Desktop WebView2 and connected localhost (`127.0.0.1:5174`), showing explicit `Desktop required` and `Reconnect desktop` when disconnected with zero `localStorage` fallback.
+    - Rebuilt `SmartWeighing.Desktop/wwwroot` via `npm run build:desktop`.
+- **Verification Results (post-final-code-edit):**
+  - `npm test` (`vitest run`): **57 passed, 0 failed** across 9 test files (including 4 new tests in `ordersService.test.ts`).
+  - `npm run lint` (`oxlint`): **0 errors** (`12` pre-existing warnings; `0` new warnings).
+  - `npm run build:desktop`: **PASSED** (`539 ms`).
+  - `dotnet build` (`SmartWeighing.Desktop.csproj` and `SmartWeighing.Desktop.Tests.csproj`, `-c Release --no-restore`): **PASSED** (`0 Error(s)`, `1 Warning(s)` pre-existing `NU1903`).
+  - `SmartWeighing.Desktop.Tests.exe` (sandboxed): `44 passed, 1 failed` (`HttpListener_RoundTripsAndHandlesPortConflictGracefully` failed solely on sandbox port-binding restriction: `The handle is invalid`).
+  - `SmartWeighing.Desktop.Tests.exe` (`BypassSandbox: true`, host): **45 passed, 0 failed** (including `SaleStoreTests.ListSalesAndGetContext_FilterBySearchDatePaymentAndReturnCompleteSnapshotWithoutStockMutation` and `LocalPurchaseApiTests.HttpApi_OrdersFiltersStatusDetailAndBridgeParity_DoNotMutateStock`).
+- **Remaining Limitations:**
+  - Live interactive desktop + browser run (`SmartWeighing.Desktop.exe` + Chrome `http://localhost:5173`) has not yet been manually tested for `OrdersPage`.
+  - **Held Bills**, **Void Invoice**, **Shifts**, **Purchase Returns**, **Wastage route deduplication**, **Reports**, **Dashboard live metrics**, and **Settings / Users & Roles** remain pending.

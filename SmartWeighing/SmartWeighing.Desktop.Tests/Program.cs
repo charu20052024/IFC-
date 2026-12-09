@@ -32,6 +32,7 @@ var tests = new (string Name, Action Run)[]
     (nameof(SaleStoreTests.PostReturn_DiscountedInvoiceComputesProportionalPaiseAndFinalPartialReconcilesExactGrandTotal), () => RunSale(t => t.PostReturn_DiscountedInvoiceComputesProportionalPaiseAndFinalPartialReconcilesExactGrandTotal())),
     (nameof(SaleStoreTests.PostReturn_SpoiledDamagedExpiredRecordWasteWithoutStockIncrease_AndBlocksResellableExpiredLot), () => RunSale(t => t.PostReturn_SpoiledDamagedExpiredRecordWasteWithoutStockIncrease_AndBlocksResellableExpiredLot())),
     (nameof(SaleStoreTests.PostReturn_EnforcesIdempotencyConflictRollbackAndValidation), () => RunSale(t => t.PostReturn_EnforcesIdempotencyConflictRollbackAndValidation())),
+    (nameof(SaleStoreTests.ListSalesAndGetContext_FilterBySearchDatePaymentAndReturnCompleteSnapshotWithoutStockMutation), () => RunSale(t => t.ListSalesAndGetContext_FilterBySearchDatePaymentAndReturnCompleteSnapshotWithoutStockMutation())),
     (nameof(WebViewMessageParserTests.TryParse_AcceptsStringifiedJsonFromWebviewTs), () => new WebViewMessageParserTests().TryParse_AcceptsStringifiedJsonFromWebviewTs()),
     (nameof(WebViewMessageParserTests.TryParse_AcceptsObjectFormAndCaseInsensitiveKeys), () => new WebViewMessageParserTests().TryParse_AcceptsObjectFormAndCaseInsensitiveKeys()),
     (nameof(WebViewMessageParserTests.TryParse_RejectsMissingOrInvalidType_WhilePreservingRequestId), () => new WebViewMessageParserTests().TryParse_RejectsMissingOrInvalidType_WhilePreservingRequestId()),
@@ -45,6 +46,7 @@ var tests = new (string Name, Action Run)[]
     (nameof(LocalPurchaseApiTests.HttpApi_PosCheckoutValidatesStockAppliesFefoHandlesRetryAndUpdatesProductsStock), () => RunApi(t => t.HttpApi_PosCheckoutValidatesStockAppliesFefoHandlesRetryAndUpdatesProductsStock())),
     (nameof(LocalPurchaseApiTests.HttpApi_InventoryBalancesWastageAndAdjustmentsUpdateStocksSafely), () => RunApi(t => t.HttpApi_InventoryBalancesWastageAndAdjustmentsUpdateStocksSafely())),
     (nameof(LocalPurchaseApiTests.HttpApi_PosSalesReturnsListContextPostRetryConflictAndErrors), () => RunApi(t => t.HttpApi_PosSalesReturnsListContextPostRetryConflictAndErrors())),
+    (nameof(LocalPurchaseApiTests.HttpApi_OrdersFiltersStatusDetailAndBridgeParity_DoNotMutateStock), () => RunApi(t => t.HttpApi_OrdersFiltersStatusDetailAndBridgeParity_DoNotMutateStock())),
 };
 
 static void RunSale(Action<SaleStoreTests> run)

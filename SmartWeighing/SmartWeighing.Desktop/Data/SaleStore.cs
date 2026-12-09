@@ -138,6 +138,7 @@ public sealed record SaleSummaryRecord(
     long TaxTotalPaise,
     long GrandTotalPaise,
     string PaymentMethod,
+    string Status,
     string BusinessDate,
     string CreatedAt,
     int LineCount,
@@ -596,31 +597,50 @@ public sealed class SaleStore
         return _db.Read(conn => ReadSaleById(conn, null, id.Trim()));
     }
 
-    public IReadOnlyList<SaleSummaryRecord> ListSales(string? search = null, int limit = 50)
+    public IReadOnlyList<SaleSummaryRecord> ListSales(
+        string? search = null,
+        int limit = 50,
+        string? businessDate = null,
+        string? paymentMethod = null)
     {
         var cappedLimit = Math.Clamp(limit, 1, 200);
         var trimmedSearch = search?.Trim() ?? string.Empty;
+        var trimmedDate = businessDate?.Trim() ?? string.Empty;
+        var trimmedMethod = (paymentMethod?.Trim() ?? string.Empty).ToLowerInvariant();
+        if (trimmedMethod == "all") trimmedMethod = string.Empty;
 
         return _db.Read(conn =>
         {
             using var cmd = conn.CreateCommand();
-            var where = string.Empty;
+            var clauses = new List<string>();
             if (!string.IsNullOrEmpty(trimmedSearch))
             {
-                where = "WHERE s.invoice_number LIKE $q ESCAPE '\\' OR s.customer_name LIKE $q ESCAPE '\\'";
+                clauses.Add("(s.invoice_number LIKE $q ESCAPE '\\' OR s.customer_name LIKE $q ESCAPE '\\')");
                 var escaped = trimmedSearch
                     .Replace("\\", "\\\\", StringComparison.Ordinal)
                     .Replace("%", "\\%", StringComparison.Ordinal)
                     .Replace("_", "\\_", StringComparison.Ordinal);
                 cmd.Parameters.AddWithValue("$q", $"%{escaped}%");
             }
+            if (!string.IsNullOrEmpty(trimmedDate))
+            {
+                clauses.Add("s.business_date = $bdate");
+                cmd.Parameters.AddWithValue("$bdate", trimmedDate);
+            }
+            if (!string.IsNullOrEmpty(trimmedMethod))
+            {
+                clauses.Add("s.payment_method = $pm");
+                cmd.Parameters.AddWithValue("$pm", trimmedMethod);
+            }
+
+            var where = clauses.Count > 0 ? "WHERE " + string.Join(" AND ", clauses) : string.Empty;
 
             cmd.CommandText =
                 $"""
                 SELECT
                   s.id, s.invoice_number, s.customer_id, s.customer_name,
                   s.subtotal_paise, s.discount_paise, s.tax_total_paise, s.grand_total_paise,
-                  s.payment_method, s.business_date, s.created_at,
+                  s.payment_method, s.status, s.business_date, s.created_at,
                   (SELECT COUNT(*) FROM sale_lines sl WHERE sl.sale_id = s.id) AS line_count,
                   (SELECT COUNT(*) FROM returns r WHERE r.sale_id = s.id) AS return_count,
                   COALESCE((SELECT SUM(r.total_refund_paise) FROM returns r WHERE r.sale_id = s.id), 0) AS total_refunded
@@ -647,9 +667,10 @@ public sealed class SaleStore
                     r.GetString(8),
                     r.GetString(9),
                     r.GetString(10),
-                    r.GetInt32(11),
+                    r.GetString(11),
                     r.GetInt32(12),
-                    r.GetInt64(13)));
+                    r.GetInt32(13),
+                    r.GetInt64(14)));
             }
             return list;
         });

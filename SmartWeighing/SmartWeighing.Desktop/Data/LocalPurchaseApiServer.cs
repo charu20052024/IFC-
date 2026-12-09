@@ -424,6 +424,8 @@ public sealed class LocalPurchaseApiServer : IDisposable
             return JsonError(503, "POS_UNAVAILABLE:POS sales service is not configured.", headers);
 
         query.TryGetValue("search", out var search);
+        query.TryGetValue("businessDate", out var businessDate);
+        query.TryGetValue("paymentMethod", out var paymentMethod);
         var limit = 50;
         if (query.TryGetValue("limit", out var rawLim) &&
             int.TryParse(rawLim, out var parsedLim) &&
@@ -432,7 +434,7 @@ public sealed class LocalPurchaseApiServer : IDisposable
             limit = parsedLim;
         }
 
-        var sales = _getSales().ListSales(search, limit)
+        var sales = _getSales().ListSales(search, limit, businessDate, paymentMethod)
             .Select(PosBridgeDispatcher.ToSaleSummaryDto)
             .ToList();
         return JsonOk(200, new { sales }, headers);
