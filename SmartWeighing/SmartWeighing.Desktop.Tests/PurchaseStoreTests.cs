@@ -42,7 +42,8 @@ public sealed class PurchaseStoreTests : IDisposable
         string name,
         string category = "Vegetables",
         string unit = "kg",
-        bool expiryTracking = false)
+        bool expiryTracking = false,
+        bool batchTracking = false)
     {
         var draft = new JsonObject
         {
@@ -53,6 +54,7 @@ public sealed class PurchaseStoreTests : IDisposable
             ["unit"] = unit,
             ["sellingPrice"] = 60.0,
             ["isActive"] = true,
+            ["batchTracking"] = batchTracking,
             ["expiryTracking"] = expiryTracking,
             ["skuAuto"] = true,
             ["pluAuto"] = true,
@@ -529,6 +531,285 @@ public sealed class PurchaseStoreTests : IDisposable
             AssertTrue(after.ConfirmedAt is null, "ConfirmedAt rolled back to null");
             AssertEqual(0, purchases.ListMovements(sourceDocumentId: draft.Id).Count, "Line 1 movement rolled back");
             AssertEqual(0, purchases.ListBalances(tomatoId).Count, "Line 1 stock balance rolled back");
+        }
+    }
+
+    public void PostOpeningStock_PostsMovementUpdatesBalanceAndProjectsProductCurrentStock()
+    {
+        string tomatoId;
+        string zeroCostId;
+
+        using (var db1 = new SqliteDatabase(_dbPath))
+        {
+            var products = new ProductStore(db1);
+            var purchases = new PurchaseStore(db1);
+
+            tomatoId = SaveSampleProduct(products, "Tomato", "Vegetables", "kg")["id"]!.GetValue<string>();
+            zeroCostId = SaveSampleProduct(products, "Coriander", "Herbs", "kg")["id"]!.GetValue<string>();
+
+            var res = purchases.PostOpeningStock(new OpeningStockInput(
+                RequestId: "open-req-1",
+                ProductId: tomatoId,
+                QuantityMicros: 2_500_000,
+                UnitCostPaise: 6_000,
+                Reason: "Initial store count"));
+
+            AssertTrue(!res.AlreadyPosted, "First post is not marked as already posted");
+            AssertEqual("opening", res.Movement.MovementType, "Movement type is opening");
+            AssertEqual("opening_stock", res.Movement.SourceType, "Source type is opening_stock");
+            AssertEqual("open-req-1", res.Movement.SourceLineId, "RequestId recorded in source_line_id");
+            AssertEqual(2_500_000L, res.Movement.SignedQtyMicros, "Positive opening qty recorded");
+            AssertEqual(6_000L, res.Movement.UnitCostPaise, "Unit cost paise recorded");
+            AssertEqual(15_000L, res.Movement.TotalValuePaise, "Total value paise computed exactly");
+            AssertEqual("Initial store count", res.Movement.Reason, "Reason recorded");
+            AssertEqual(2_500_000L, res.Balance.QuantityMicros, "Balance qty updated");
+            AssertEqual(6_000L, res.Balance.AvgUnitCostPaise, "Balance avg cost updated");
+
+            var zeroRes = purchases.PostOpeningStock(new OpeningStockInput(
+                RequestId: "open-req-zero",
+                ProductId: zeroCostId,
+                QuantityMicros: 1_000_000,
+                UnitCostPaise: 0,
+                Reason: "Free sample stock"));
+            AssertEqual(0L, zeroRes.Movement.UnitCostPaise, "Zero unit cost allowed");
+            AssertEqual(0L, zeroRes.Balance.AvgUnitCostPaise, "Zero avg unit cost allowed");
+        }
+
+        using (var db2 = new SqliteDatabase(_dbPath))
+        {
+            var products2 = new ProductStore(db2);
+            var purchases2 = new PurchaseStore(db2);
+
+            var tomato = products2.Get(tomatoId)!;
+            AssertEqual(2.5m, tomato["currentStock"]!.GetValue<decimal>(), "Product currentStock projects opening ledger stock");
+
+            var listed = products2.List().First(p => p["id"]!.GetValue<string>() == tomatoId);
+            AssertEqual(2.5m, listed["currentStock"]!.GetValue<decimal>(), "List() also projects opening ledger stock");
+
+            var movs = purchases2.ListMovements(tomatoId);
+            AssertEqual(1, movs.Count, "Single opening movement persisted across reopen");
+        }
+    }
+
+    public void PostOpeningStock_EnforcesBatchAndExpiryTrackingRules_AndAllowsExpiredDates()
+    {
+        var (db, products, purchases) = OpenStores();
+        using (db)
+        {
+            var batchTrackedId = SaveSampleProduct(products, "Spice Mix", "Spices", "kg", expiryTracking: false, batchTracking: true)["id"]!.GetValue<string>();
+            var plainId = SaveSampleProduct(products, "Onion", "Vegetables", "kg", expiryTracking: false, batchTracking: false)["id"]!.GetValue<string>();
+            var expiryTrackedId = SaveSampleProduct(products, "Yogurt", "Dairy", "litre", expiryTracking: true, batchTracking: true)["id"]!.GetValue<string>();
+
+            var missingBatch = AssertThrowsInvalidOp(() =>
+                purchases.PostOpeningStock(new OpeningStockInput(
+                    "req-batch-missing", batchTrackedId, 1_000_000, 5_000, "Count", BatchNumber: "   ")),
+                "Missing batch on batch-tracked product");
+            AssertTrue(missingBatch.Message.StartsWith("INVALID_BATCH_NUMBER:", StringComparison.Ordinal), "Missing batch error code");
+
+            var okBatch = purchases.PostOpeningStock(new OpeningStockInput(
+                "req-batch-ok", batchTrackedId, 1_000_000, 5_000, "Count", BatchNumber: "  LOT-01  "));
+            AssertEqual("LOT-01", okBatch.Movement.BatchNumber, "Batch number trimmed and persisted");
+
+            var normalizedPlain = purchases.PostOpeningStock(new OpeningStockInput(
+                "req-plain-norm", plainId, 3_000_000, 2_000, "Count", BatchNumber: "IGNORED-BATCH", ExpiryDate: ""));
+            AssertEqual(string.Empty, normalizedPlain.Movement.BatchNumber, "Non-batch-tracked product normalizes batch_number to empty");
+            AssertEqual(string.Empty, normalizedPlain.Balance.BatchNumber, "Balance batch_number normalized to empty");
+
+            var badPlainDate = AssertThrowsInvalidOp(() =>
+                purchases.PostOpeningStock(new OpeningStockInput(
+                    "req-plain-bad-date", plainId, 1_000_000, 2_000, "Count", ExpiryDate: "2026-02-30")),
+                "Malformed optional expiry date");
+            AssertTrue(badPlainDate.Message.StartsWith("INVALID_EXPIRY_DATE:", StringComparison.Ordinal), "Malformed optional expiry rejected");
+
+            var missingExpiry = AssertThrowsInvalidOp(() =>
+                purchases.PostOpeningStock(new OpeningStockInput(
+                    "req-exp-missing", expiryTrackedId, 2_000_000, 4_000, "Count", BatchNumber: "Y1", ExpiryDate: "")),
+                "Missing expiry on expiry-tracked product");
+            AssertTrue(missingExpiry.Message.StartsWith("INVALID_EXPIRY_DATE:", StringComparison.Ordinal), "Missing expiry error code");
+
+            var expiredPhysical = purchases.PostOpeningStock(new OpeningStockInput(
+                "req-exp-past", expiryTrackedId, 2_000_000, 4_000, "Physical expired shelf count", BatchNumber: "Y1", ExpiryDate: "2020-01-15"));
+            AssertEqual("2020-01-15", expiredPhysical.Movement.ExpiryDate, "Expired date allowed for physical opening stock");
+
+            var yogurt = products.Get(expiryTrackedId)!;
+            AssertEqual(2m, yogurt["currentStock"]!.GetValue<decimal>(), "currentStock includes expired physical stock");
+        }
+    }
+
+    public void PostOpeningStock_AccumulatesMultipleEntriesOnSameLot_WithWeightedAverageCost()
+    {
+        var (db, products, purchases) = OpenStores();
+        using (db)
+        {
+            var tomatoId = SaveSampleProduct(products, "Tomato", "Vegetables", "kg", batchTracking: true)["id"]!.GetValue<string>();
+
+            purchases.PostOpeningStock(new OpeningStockInput(
+                "req-lot-1", tomatoId, 2_000_000, 6_000, "Shelf A count", BatchNumber: "B1"));
+
+            var second = purchases.PostOpeningStock(new OpeningStockInput(
+                "req-lot-2", tomatoId, 1_000_000, 9_000, "Backroom B1 count", BatchNumber: "B1"));
+
+            AssertEqual(3_000_000L, second.Balance.QuantityMicros, "Accumulated qty on same lot");
+            AssertEqual(7_000L, second.Balance.AvgUnitCostPaise, "Weighted average (2*6000 + 1*9000)/3 = 7000");
+
+            // Add 1 kg at 0 paise -> (3*7000 + 1*0)/4 = 5250 paise
+            var third = purchases.PostOpeningStock(new OpeningStockInput(
+                "req-lot-3", tomatoId, 1_000_000, 0, "Zero-cost bonus lot", BatchNumber: "B1"));
+
+            AssertEqual(4_000_000L, third.Balance.QuantityMicros, "Accumulated qty after zero-cost entry");
+            AssertEqual(5_250L, third.Balance.AvgUnitCostPaise, "Weighted average blends zero cost correctly");
+            AssertEqual(3, purchases.ListMovements(tomatoId).Count, "Three distinct opening movements recorded");
+            AssertEqual(4m, products.Get(tomatoId)!["currentStock"]!.GetValue<decimal>(), "Projected total physical stock matches");
+        }
+    }
+
+    public void PostOpeningStock_RetriesWithSameRequestId_ReturnIdempotentlyWithoutDoubleCrediting()
+    {
+        var (db, products, purchases) = OpenStores();
+        using (db)
+        {
+            var spiceId = SaveSampleProduct(products, "Spice Mix", "Spices", "kg", batchTracking: true)["id"]!.GetValue<string>();
+
+            var first = purchases.PostOpeningStock(new OpeningStockInput(
+                "req-idemp-1", spiceId, 5_000_000, 4_000, "Go-live count", BatchNumber: "LOT-01"));
+            AssertTrue(!first.AlreadyPosted, "Initial call sets AlreadyPosted=false");
+
+            var retry = purchases.PostOpeningStock(new OpeningStockInput(
+                "  req-idemp-1  ", spiceId, 5_000_000, 4_000, "  Go-live count  ", BatchNumber: "  LOT-01  "));
+
+            AssertTrue(retry.AlreadyPosted, "Retry sets AlreadyPosted=true");
+            AssertEqual(first.Movement.Id, retry.Movement.Id, "Retry returns original movement ID");
+            AssertEqual(first.Movement.CreatedAt, retry.Movement.CreatedAt, "Retry returns original timestamp");
+            AssertEqual(5_000_000L, retry.Balance.QuantityMicros, "Stock balance not credited twice");
+            AssertEqual(4_000L, retry.Balance.AvgUnitCostPaise, "Average cost unchanged on retry");
+            AssertEqual(1, purchases.ListMovements(spiceId).Count, "Only one opening movement exists");
+            AssertEqual(5m, products.Get(spiceId)!["currentStock"]!.GetValue<decimal>(), "Product currentStock unchanged on retry");
+        }
+    }
+
+    public void PostOpeningStock_RejectsMismatchedRequestIdReuseWithoutAlteringStock()
+    {
+        var (db, products, purchases) = OpenStores();
+        using (db)
+        {
+            var yogurtId = SaveSampleProduct(products, "Yogurt", "Dairy", "litre", expiryTracking: true, batchTracking: true)["id"]!.GetValue<string>();
+            var tomatoId = SaveSampleProduct(products, "Tomato", "Vegetables", "kg")["id"]!.GetValue<string>();
+
+            var original = purchases.PostOpeningStock(new OpeningStockInput(
+                "req-conflict-1", yogurtId, 5_000_000, 4_000, "Initial count",
+                BatchNumber: "LOT-1", ExpiryDate: "2027-01-15", SourceDocumentId: "doc-1"));
+
+            void AssertConflict(string label, OpeningStockInput mismatched)
+            {
+                var ex = AssertThrowsInvalidOp(() => purchases.PostOpeningStock(mismatched), label);
+                AssertTrue(ex.Message.StartsWith("CONFLICT_REQUEST_ID:", StringComparison.Ordinal), $"{label} error code");
+            }
+
+            AssertConflict("Different existing product", new OpeningStockInput(
+                "req-conflict-1", tomatoId, 5_000_000, 4_000, "Initial count", SourceDocumentId: "doc-1"));
+            AssertConflict("Different missing product", new OpeningStockInput(
+                "req-conflict-1", "missing-prod", 5_000_000, 4_000, "Initial count", SourceDocumentId: "doc-1"));
+            AssertConflict("Different quantity", new OpeningStockInput(
+                "req-conflict-1", yogurtId, 6_000_000, 4_000, "Initial count",
+                BatchNumber: "LOT-1", ExpiryDate: "2027-01-15", SourceDocumentId: "doc-1"));
+            AssertConflict("Different unit cost", new OpeningStockInput(
+                "req-conflict-1", yogurtId, 5_000_000, 4_500, "Initial count",
+                BatchNumber: "LOT-1", ExpiryDate: "2027-01-15", SourceDocumentId: "doc-1"));
+            AssertConflict("Different batch number", new OpeningStockInput(
+                "req-conflict-1", yogurtId, 5_000_000, 4_000, "Initial count",
+                BatchNumber: "LOT-2", ExpiryDate: "2027-01-15", SourceDocumentId: "doc-1"));
+            AssertConflict("Blank batch number mismatch", new OpeningStockInput(
+                "req-conflict-1", yogurtId, 5_000_000, 4_000, "Initial count",
+                BatchNumber: "", ExpiryDate: "2027-01-15", SourceDocumentId: "doc-1"));
+            AssertConflict("Different expiry date", new OpeningStockInput(
+                "req-conflict-1", yogurtId, 5_000_000, 4_000, "Initial count",
+                BatchNumber: "LOT-1", ExpiryDate: "2027-02-01", SourceDocumentId: "doc-1"));
+            AssertConflict("Different reason", new OpeningStockInput(
+                "req-conflict-1", yogurtId, 5_000_000, 4_000, "Corrected reason",
+                BatchNumber: "LOT-1", ExpiryDate: "2027-01-15", SourceDocumentId: "doc-1"));
+            AssertConflict("Different source document", new OpeningStockInput(
+                "req-conflict-1", yogurtId, 5_000_000, 4_000, "Initial count",
+                BatchNumber: "LOT-1", ExpiryDate: "2027-01-15", SourceDocumentId: "doc-2"));
+
+            var yogurtMovs = purchases.ListMovements(yogurtId);
+            AssertEqual(1, yogurtMovs.Count, "Original opening movement preserved");
+            AssertEqual(original.Movement.Id, yogurtMovs[0].Id, "Original movement ID unchanged");
+
+            var yogurtBal = purchases.ListBalances(yogurtId);
+            AssertEqual(1, yogurtBal.Count, "Single balance row for Yogurt");
+            AssertEqual(5_000_000L, yogurtBal[0].QuantityMicros, "Yogurt balance quantity unchanged");
+            AssertEqual(4_000L, yogurtBal[0].AvgUnitCostPaise, "Yogurt weighted cost unchanged");
+
+            AssertEqual(0, purchases.ListMovements(tomatoId).Count, "Tomato has no movements");
+            AssertEqual(0, purchases.ListBalances(tomatoId).Count, "Tomato has no balances");
+            AssertEqual(5m, products.Get(yogurtId)!["currentStock"]!.GetValue<decimal>(), "Yogurt currentStock unchanged");
+            AssertEqual(0m, products.Get(tomatoId)!["currentStock"]!.GetValue<decimal>(), "Tomato currentStock remains 0");
+        }
+    }
+
+    public void PostOpeningStock_RejectsInvalidInputsAndRollsBackTransaction()
+    {
+        var (db, products, purchases) = OpenStores();
+        using (db)
+        {
+            var tomatoId = SaveSampleProduct(products, "Tomato", "Vegetables", "kg")["id"]!.GetValue<string>();
+
+            var noReq = AssertThrowsInvalidOp(() =>
+                purchases.PostOpeningStock(new OpeningStockInput("  ", tomatoId, 1_000_000, 1_000, "Count")),
+                "Blank request ID");
+            AssertTrue(noReq.Message.StartsWith("INVALID_REQUEST_ID:", StringComparison.Ordinal), "Blank request ID rejected");
+
+            var noProd = AssertThrowsInvalidOp(() =>
+                purchases.PostOpeningStock(new OpeningStockInput("req-bad-prod", "missing-prod", 1_000_000, 1_000, "Count")),
+                "Missing product");
+            AssertTrue(noProd.Message.StartsWith("PRODUCT_NOT_FOUND:", StringComparison.Ordinal), "Missing product rejected");
+
+            var badQty = AssertThrowsInvalidOp(() =>
+                purchases.PostOpeningStock(new OpeningStockInput("req-zero-qty", tomatoId, 0, 1_000, "Count")),
+                "Zero quantity");
+            AssertTrue(badQty.Message.StartsWith("INVALID_QUANTITY:", StringComparison.Ordinal), "Zero quantity rejected");
+
+            var negCost = AssertThrowsInvalidOp(() =>
+                purchases.PostOpeningStock(new OpeningStockInput("req-neg-cost", tomatoId, 1_000_000, -1, "Count")),
+                "Negative unit cost");
+            AssertTrue(negCost.Message.StartsWith("INVALID_COST:", StringComparison.Ordinal), "Negative cost rejected");
+
+            var noReason = AssertThrowsInvalidOp(() =>
+                purchases.PostOpeningStock(new OpeningStockInput("req-no-reason", tomatoId, 1_000_000, 1_000, "  ")),
+                "Blank reason");
+            AssertTrue(noReason.Message.StartsWith("INVALID_REASON:", StringComparison.Ordinal), "Blank reason rejected");
+
+            // Force SQLite error during stock_balances write after stock_movements insert to prove atomic rollback.
+            db.Write((conn, tx) =>
+            {
+                using var trig = conn.CreateCommand();
+                trig.Transaction = tx;
+                trig.CommandText =
+                    """
+                    CREATE TRIGGER trg_fail_balance_insert
+                    BEFORE INSERT ON stock_balances
+                    BEGIN
+                      SELECT RAISE(ABORT, 'simulated balance write failure');
+                    END;
+                    """;
+                trig.ExecuteNonQuery();
+            });
+
+            var sqlFailed = false;
+            try
+            {
+                purchases.PostOpeningStock(new OpeningStockInput(
+                    "req-sql-rollback", tomatoId, 2_000_000, 5_000, "Trigger rollback check"));
+            }
+            catch (Microsoft.Data.Sqlite.SqliteException)
+            {
+                sqlFailed = true;
+            }
+
+            AssertTrue(sqlFailed, "Expected SQLite failure from stock_balances trigger");
+            AssertEqual(0, purchases.ListMovements(tomatoId).Count, "Opening movement rolled back when balance insert failed");
+            AssertEqual(0, purchases.ListBalances(tomatoId).Count, "No stock balance row created");
+            AssertEqual(0m, products.Get(tomatoId)!["currentStock"]!.GetValue<decimal>(), "Product currentStock remains 0");
         }
     }
 }

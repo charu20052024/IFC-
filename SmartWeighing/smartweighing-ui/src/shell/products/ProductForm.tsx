@@ -15,6 +15,10 @@ import {
   validatePluFormat,
   validateSkuFormat,
 } from './mock-data'
+import {
+  isDesktopProductMode,
+  resolveProductFormStock,
+} from './desktopStockMode'
 import type {
   Barcode,
   BarcodeType,
@@ -31,6 +35,7 @@ interface ProductFormProps {
   onSaveAndAdd: (product: ProductDraft) => Promise<void> | void
   onCancel: () => void
   isLoading?: boolean
+  isDesktopMode?: boolean
 }
 
 const SELL_MODES: { value: SellMode; label: string; hint: string }[] = [
@@ -126,8 +131,10 @@ const ProductForm = ({
   onSaveAndAdd,
   onCancel,
   isLoading = false,
+  isDesktopMode,
 }: ProductFormProps) => {
   const isEdit = !!product
+  const desktopMode = isDesktopProductMode(isDesktopMode)
 
 
   const [nameEn, setNameEn] = useState(product?.nameEn ?? '')
@@ -239,6 +246,16 @@ const ProductForm = ({
 
   const [errors, setErrors] = useState<Record<string, string>>({})
   const [saving, setSaving] = useState(false)
+
+  const stockResolution = useMemo(
+    () =>
+      resolveProductFormStock({
+        desktopMode,
+        existingProduct: product,
+        openingStockInput: openingStock,
+      }),
+    [desktopMode, product, openingStock]
+  )
 
   const isScaleUnit = SCALE_UNITS.includes(unit.toLowerCase())
   const isNonScale = !isScaleUnit
@@ -407,7 +424,7 @@ const ProductForm = ({
       taxCategory,
       hsnCode: hsnCode.trim() || undefined,
       reorderThreshold,
-      openingStock,
+      openingStock: stockResolution.openingStock,
       batchTracking,
       expiryTracking,
       minStockAlert,
@@ -420,7 +437,9 @@ const ProductForm = ({
             purchaseReference: purchaseReference.trim() || undefined,
           }
         : undefined,
-      currentStock: product?.currentStock ?? openingStock ?? 0,
+      ...(stockResolution.currentStock !== undefined
+        ? { currentStock: stockResolution.currentStock }
+        : {}),
       // Backend allocates final codes when the field is still on auto (create only).
       ...(product
         ? {}
@@ -434,7 +453,7 @@ const ProductForm = ({
     isActive, image, barcodes, sellMode, unit, pricingBaseQty, minSaleQty, maxSaleQty,
     weightTare, prepackWeight, prepackUnit, pricePerPack, isNonScale, convFactor,
     convBaseUnit, purchaseCost, sellingPrice, mrp, taxCategory, hsnCode,
-    reorderThreshold, openingStock, batchTracking, expiryTracking, minStockAlert,
+    reorderThreshold, stockResolution, batchTracking, expiryTracking, minStockAlert,
     maxStockAlert, supplierId, supplierProductCode, purchaseReference, product,
   ])
 
@@ -1069,18 +1088,21 @@ const ProductForm = ({
                 </div>
                 <div className="product-form__field">
                   <label className="product-form__field-label" htmlFor="pf-opening">
-                    Opening stock
+                    {desktopMode ? 'Ledger stock (opening stock)' : 'Opening stock'}
                   </label>
                   <Input
                     id="pf-opening"
                     type="number"
                     min="0"
                     step="any"
-                    value={openingStock ?? ''}
-                    placeholder={isEdit ? 'Unchanged' : '0'}
+                    value={desktopMode ? '' : (openingStock ?? '')}
+                    placeholder={stockResolution.placeholder}
                     onChange={(e) => setOpeningStock(toNumber(e.target.value))}
-                    disabled={isEdit}
+                    disabled={stockResolution.openingStockDisabled}
                   />
+                  {stockResolution.note && (
+                    <span className="product-form__field-label">{stockResolution.note}</span>
+                  )}
                 </div>
                 <div className="product-form__field">
                   <label className="product-form__field-label" htmlFor="pf-minalert">

@@ -7,7 +7,13 @@
 
 import { useCallback, useMemo, useState } from 'react'
 import { Button, Select, Badge } from '../../design-system/components'
-import type { Product, ProductDraft, SellMode, TaxCategory } from './types'
+import {
+  buildCsvImportDraft,
+  getCsvImportStockNotice,
+  isDesktopProductMode,
+  parseCsvNumber,
+} from './desktopStockMode'
+import type { Product, ProductDraft } from './types'
 
 interface BulkImportExportProps {
   open: boolean
@@ -19,6 +25,7 @@ interface BulkImportExportProps {
   /** Known products for duplicate detection. */
   products: Product[]
   filteredCount: number
+  isDesktopMode?: boolean
 }
 
 type Step = 'upload' | 'map' | 'preview' | 'result'
@@ -109,12 +116,6 @@ const guessMapping = (headers: string[]): Record<string, string> => {
   return mapping
 }
 
-const parseNumber = (v: string): number | undefined => {
-  if (!v || !v.trim()) return undefined
-  const n = Number(v.replace(/[₹,\s]/g, ''))
-  return Number.isFinite(n) ? n : undefined
-}
-
 const BulkImportExport = ({
   open,
   onClose,
@@ -122,7 +123,9 @@ const BulkImportExport = ({
   onExport,
   products,
   filteredCount,
+  isDesktopMode,
 }: BulkImportExportProps) => {
+  const desktopMode = isDesktopProductMode(isDesktopMode)
   const [step, setStep] = useState<Step>('upload')
   const [fileName, setFileName] = useState('')
   const [headers, setHeaders] = useState<string[]>([])
@@ -211,7 +214,7 @@ const BulkImportExport = ({
         seenPlu.add(values.plu)
       }
       if (!values.category) errors.push('Category is required')
-      if (!values.sellingPrice || parseNumber(values.sellingPrice) == null) {
+      if (!values.sellingPrice || parseCsvNumber(values.sellingPrice) == null) {
         errors.push('A numeric selling price is required')
       }
       if (values.sellMode && !['weight', 'count', 'prepack'].includes(values.sellMode.toLowerCase())) {
@@ -234,40 +237,19 @@ const BulkImportExport = ({
 
   const validRows = useMemo(() => preview.filter((r) => r.errors.length === 0), [preview])
   const invalidRows = useMemo(() => preview.filter((r) => r.errors.length > 0), [preview])
-
-  const toDraft = (r: ParsedRow): ProductDraft => {
-    const v = r.values
-    const sellMode = (v.sellMode?.toLowerCase() as SellMode) || 'count'
-    const unit = v.unit || (sellMode === 'weight' ? 'kg' : 'pack')
-    const price = parseNumber(v.sellingPrice) ?? 0
-    return {
-      nameEn: v.nameEn,
-      nameTamil: v.nameTamil || undefined,
-      shortLabel: v.shortLabel || v.nameEn.slice(0, 12).toUpperCase(),
-      sku: v.sku,
-      plu: v.plu,
-      brand: v.brand || '',
-      category: v.category,
-      isFavorite: false,
-      isActive: (v.isActive ?? 'true').toLowerCase() !== 'false',
-      images: [{ id: `img-${r.row}`, url: null, alt: v.nameEn, isPrimary: true }],
-      barcodes: [{ id: `bc-${r.row}`, type: 'plu', value: v.plu, isPrimary: true }],
-      sellMode,
-      unit,
-      pricingBaseQty: parseNumber(v.pricingBaseQty) ?? 1,
-      minSaleQty: sellMode === 'weight' ? 0.1 : 1,
-      purchaseCost: parseNumber(v.purchaseCost) ?? 0,
-      sellingPrice: price,
-      mrp: parseNumber(v.mrp),
-      taxCategory: ((v.taxCategory?.toLowerCase() as TaxCategory) || 'inclusive'),
-      hsnCode: v.hsnCode || undefined,
-      reorderThreshold: parseNumber(v.reorderThreshold) ?? 0,
-      openingStock: parseNumber(v.currentStock),
-      batchTracking: false,
-      expiryTracking: false,
-      currentStock: parseNumber(v.currentStock) ?? 0,
-    }
-  }
+  const visibleTemplateHeaders = useMemo(
+    () => (desktopMode ? CSV_HEADERS.filter((h) => h !== 'currentStock') : CSV_HEADERS),
+    [desktopMode]
+  )
+  const importStockNotice = useMemo(
+    () =>
+      getCsvImportStockNotice({
+        desktopMode,
+        mappedCurrentStockHeader: mapping.currentStock,
+        rows: preview,
+      }),
+    [desktopMode, mapping.currentStock, preview]
+  )
 
   const downloadErrorReport = useCallback(() => {
     const lines = ['row,field,message']
@@ -289,10 +271,15 @@ const BulkImportExport = ({
   }, [invalidRows])
 
   const downloadTemplate = useCallback(() => {
-    const sample = [
-      'nameEn,nameTamil,shortLabel,sku,plu,brand,category,sellMode,unit,purchaseCost,sellingPrice,mrp,taxCategory,hsnCode,reorderThreshold,currentStock,isActive',
-      'Carrot,கேரட்,CARROT,VEG004,1004,FreshFarm,Vegetables,weight,kg,28,42,45,inclusive,0706,20,60,true',
-    ]
+    const sample = desktopMode
+      ? [
+          'nameEn,nameTamil,shortLabel,sku,plu,brand,category,sellMode,unit,purchaseCost,sellingPrice,mrp,taxCategory,hsnCode,reorderThreshold,isActive',
+          'Carrot,கேரட்,CARROT,VEG004,1004,FreshFarm,Vegetables,weight,kg,28,42,45,inclusive,0706,20,true',
+        ]
+      : [
+          'nameEn,nameTamil,shortLabel,sku,plu,brand,category,sellMode,unit,purchaseCost,sellingPrice,mrp,taxCategory,hsnCode,reorderThreshold,currentStock,isActive',
+          'Carrot,கேரட்,CARROT,VEG004,1004,FreshFarm,Vegetables,weight,kg,28,42,45,inclusive,0706,20,60,true',
+        ]
     const blob = new Blob(['\uFEFF' + sample.join('\r\n')], { type: 'text/csv;charset=utf-8' })
     const url = URL.createObjectURL(blob)
     const a = document.createElement('a')
@@ -302,20 +289,20 @@ const BulkImportExport = ({
     a.click()
     document.body.removeChild(a)
     URL.revokeObjectURL(url)
-  }, [])
+  }, [desktopMode])
 
   const confirmImport = useCallback(async () => {
     if (validRows.length === 0) return
     setBusy(true)
     try {
       // Transactional: every valid row is inserted; existing products are untouched.
-      await onImport(validRows.map(toDraft))
+      await onImport(validRows.map((r) => buildCsvImportDraft(r.values, r.row, { desktopMode })))
       setResult({ imported: validRows.length, skipped: invalidRows.length })
       setStep('result')
     } finally {
       setBusy(false)
     }
-  }, [validRows, invalidRows, onImport])
+  }, [validRows, invalidRows, onImport, desktopMode])
 
   if (!open) return null
 
@@ -373,7 +360,7 @@ const BulkImportExport = ({
                 />
                 <span className="import-export__drop-zone-title">Choose a CSV file</span>
                 <span className="import-export__drop-zone-sub">
-                  Or drop it here · headers: {CSV_HEADERS.join(', ')}
+                  Or drop it here · headers: {visibleTemplateHeaders.join(', ')}
                 </span>
               </label>
               {parseError && (
@@ -398,11 +385,18 @@ const BulkImportExport = ({
               <p className="import-export__hint">
                 Match each product field to a column from your file. Required fields are marked.
               </p>
+              {importStockNotice && (
+                <p className="import-export__hint" role="status">
+                  {importStockNotice}
+                </p>
+              )}
               <div className="import-export__mapping">
                 {TARGET_FIELDS.map((field) => (
                   <div key={field.key} className="import-export__map-row">
                     <label htmlFor={`map-${field.key}`} className="import-export__map-label">
-                      {field.label}
+                      {desktopMode && field.key === 'currentStock'
+                        ? 'Current stock (ignored on desktop)'
+                        : field.label}
                       {field.required && <span aria-hidden> *</span>}
                     </label>
                     <Select
@@ -461,6 +455,12 @@ const BulkImportExport = ({
                   <span className="import-export__summary-value">{products.length}</span>
                 </div>
               </div>
+
+              {importStockNotice && (
+                <p className="import-export__hint" role="status">
+                  {importStockNotice}
+                </p>
+              )}
 
               {invalidRows.length > 0 && (
                 <div className="import-export__error-block">
@@ -554,6 +554,9 @@ const BulkImportExport = ({
               </div>
               <p className="import-export__hint">
                 New products were added with fresh internal IDs. Existing products were not modified.
+                {desktopMode
+                  ? ' Imported products start with 0 ledger stock; enter initial stock through the opening-stock workflow or purchase receipts.'
+                  : ''}
               </p>
               <div className="import-export__actions">
                 <Button variant="ghost" size="md" onClick={reset}>

@@ -12,6 +12,15 @@ var tests = new (string Name, Action Run)[]
     (nameof(PurchaseStoreTests.Confirm_RejectsDuplicateOrCancelledConfirmationWithoutDoublePosting), () => RunPurchase(t => t.Confirm_RejectsDuplicateOrCancelledConfirmationWithoutDoublePosting())),
     (nameof(PurchaseStoreTests.Confirm_RejectsInvalidDraftsWithoutPartialUpdates), () => RunPurchase(t => t.Confirm_RejectsInvalidDraftsWithoutPartialUpdates())),
     (nameof(PurchaseStoreTests.Confirm_RollsBackReceiptStatusAndEarlierMovements_WhenLaterSqlWriteFails), () => RunPurchase(t => t.Confirm_RollsBackReceiptStatusAndEarlierMovements_WhenLaterSqlWriteFails())),
+    (nameof(PurchaseStoreTests.PostOpeningStock_PostsMovementUpdatesBalanceAndProjectsProductCurrentStock), () => RunPurchase(t => t.PostOpeningStock_PostsMovementUpdatesBalanceAndProjectsProductCurrentStock())),
+    (nameof(PurchaseStoreTests.PostOpeningStock_EnforcesBatchAndExpiryTrackingRules_AndAllowsExpiredDates), () => RunPurchase(t => t.PostOpeningStock_EnforcesBatchAndExpiryTrackingRules_AndAllowsExpiredDates())),
+    (nameof(PurchaseStoreTests.PostOpeningStock_AccumulatesMultipleEntriesOnSameLot_WithWeightedAverageCost), () => RunPurchase(t => t.PostOpeningStock_AccumulatesMultipleEntriesOnSameLot_WithWeightedAverageCost())),
+    (nameof(PurchaseStoreTests.PostOpeningStock_RetriesWithSameRequestId_ReturnIdempotentlyWithoutDoubleCrediting), () => RunPurchase(t => t.PostOpeningStock_RetriesWithSameRequestId_ReturnIdempotentlyWithoutDoubleCrediting())),
+    (nameof(PurchaseStoreTests.PostOpeningStock_RejectsMismatchedRequestIdReuseWithoutAlteringStock), () => RunPurchase(t => t.PostOpeningStock_RejectsMismatchedRequestIdReuseWithoutAlteringStock())),
+    (nameof(PurchaseStoreTests.PostOpeningStock_RejectsInvalidInputsAndRollsBackTransaction), () => RunPurchase(t => t.PostOpeningStock_RejectsInvalidInputsAndRollsBackTransaction())),
+    (nameof(ProductStoreTests.Save_StripsCurrentStockFromStoredJsonAndDefaultsDerivedStockToZero), () => RunProduct(t => t.Save_StripsCurrentStockFromStoredJsonAndDefaultsDerivedStockToZero())),
+    (nameof(ProductStoreTests.ListAndGet_DeriveCurrentStockFromStockBalancesAcrossBatchesAndEdits), () => RunProduct(t => t.ListAndGet_DeriveCurrentStockFromStockBalancesAcrossBatchesAndEdits())),
+    (nameof(ProductStoreTests.ListAndGet_OverrideLegacyJsonCurrentStockWithLedgerBalance), () => RunProduct(t => t.ListAndGet_OverrideLegacyJsonCurrentStockWithLedgerBalance())),
     (nameof(WebViewMessageParserTests.TryParse_AcceptsStringifiedJsonFromWebviewTs), () => new WebViewMessageParserTests().TryParse_AcceptsStringifiedJsonFromWebviewTs()),
     (nameof(WebViewMessageParserTests.TryParse_AcceptsObjectFormAndCaseInsensitiveKeys), () => new WebViewMessageParserTests().TryParse_AcceptsObjectFormAndCaseInsensitiveKeys()),
     (nameof(WebViewMessageParserTests.TryParse_RejectsMissingOrInvalidType_WhilePreservingRequestId), () => new WebViewMessageParserTests().TryParse_RejectsMissingOrInvalidType_WhilePreservingRequestId()),
@@ -25,6 +34,12 @@ var tests = new (string Name, Action Run)[]
 static void RunPurchase(Action<PurchaseStoreTests> run)
 {
     using var suite = new PurchaseStoreTests();
+    run(suite);
+}
+
+static void RunProduct(Action<ProductStoreTests> run)
+{
+    using var suite = new ProductStoreTests();
     run(suite);
 }
 

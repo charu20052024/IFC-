@@ -284,3 +284,196 @@
   4. **`ProductForm` / `BulkImportExport` fields:** Whether editable `currentStock` / `openingStock` inputs on the Products form/CSV import are removed/made read-only in desktop mode or routed explicitly into the opening-stock ledger workflow (with role/reason capture).
 - **Next Implementation Step:**
   - Update `ProductStore` (`List` / `Get` / `Save`) so `Products.currentStock` derives read-only from `stock_balances` (`SUM(quantity_micros)` per `product_id`, eliminating competing `products.data.currentStock` persistence), while preserving an explicit `'opening'` `stock_movements` path so real opening stock can be added cleanly in a subsequent slice once batch/expiry/cost rules are confirmed.
+
+---
+
+## 15. `ProductStore` Ledger-Derived `currentStock` Projection (`2026-12-09`)
+
+- **Summary of Implementation:** Made desktop `ProductStore.List()` and `ProductStore.Get()` compute `currentStock` read-only from `stock_balances` (`SUM(quantity_micros) / PurchaseStore.QtyMicrosPerUnit`), and stopped `ProductStore.Save()` from storing a separate `currentStock` value inside `products.data`.
+- **Implementation Details (`ProductStore.cs`):**
+  - Ensured `stock_balances` exists in `ProductStore.EnsureSchema` so `List()` / `Get()` work safely even if `ProductStore` is initialized before `PurchaseStore`.
+  - Updated `List()` and `Get()` (now synchronized under `lock (_gate)`) to `LEFT JOIN stock_balances` per `product_id`, setting `node["currentStock"]` from `COALESCE(SUM(sb.quantity_micros), 0) / 1_000_000m` (`0` when no ledger movements exist, overriding any stale legacy JSON `currentStock` without inventing a migration).
+  - Updated `Save()` to strip `currentStock` from `products.data` before `INSERT`/`UPDATE` while preserving unrelated product fields (`openingStock`, `reorderThreshold`, `purchaseCost`, etc.) and attaching the ledger-derived `currentStock` to the returned DTO.
+- **`ProductForm` & CSV Import Inspection Findings (`ProductForm.tsx`, `BulkImportExport.tsx`):**
+  - `ProductForm.tsx` (`L410, L423, L1071-L1084`) still renders an `Opening stock` input on create and sends `openingStock` + `currentStock` on submit; `BulkImportExport.tsx` (`L48, L265, L268, L293`) maps a CSV `Current stock` column into both `openingStock` and `currentStock`.
+  - Desktop `ProductStore.Save()` strips `currentStock` and does **not** post `stock_movements` or `stock_balances` from `openingStock`/`currentStock`, so neither UI can silently create or overwrite ledger stock.
+  - **Smallest Safe Follow-up Needed:** Disable/hide `Opening stock` on desktop `ProductForm` (with a clear note directing operators to the opening-stock ledger workflow) and reject/skip `Current stock` ledger mutation during desktop CSV import until the explicit `'opening'` workflow rules are confirmed.
+- **Files Modified:**
+  - `SmartWeighing/SmartWeighing.Desktop/Data/ProductStore.cs`
+  - `SmartWeighing/SmartWeighing.Desktop.Tests/ProductStoreTests.cs` (created)
+  - `SmartWeighing/SmartWeighing.Desktop.Tests/Program.cs`
+  - `PROJECT_PROGRESS.md`
+- **Verification Results (post-edit):**
+  - `dotnet build SmartWeighing/SmartWeighing.Desktop.Tests/SmartWeighing.Desktop.Tests.csproj -c Release --no-restore`: **PASSED** (`0 Error(s)`, `1 Warning(s)` pre-existing `NU1903`).
+  - `SmartWeighing.Desktop.Tests.exe` (Release): **21 passed, 0 failed** (including `Save_StripsCurrentStockFromStoredJsonAndDefaultsDerivedStockToZero`, `ListAndGet_DeriveCurrentStockFromStockBalancesAcrossBatchesAndEdits`, and `ListAndGet_OverrideLegacyJsonCurrentStockWithLedgerBalance`).
+  - Frontend (`SmartWeighing/smartweighing-ui`): `npm test` **28 passed, 0 failed**, `npm run lint` **0 errors** (12 pre-existing warnings), `npm run build` **PASSED**.
+- **Remaining Decisions:** Opening-stock batch/expiry/unit-cost rules (Section 14), expired-lot sellable exclusion rules, `ProductForm`/`BulkImportExport` desktop opening-stock UX follow-up, and wiring `purchase.confirm` into the desktop UI.
+
+---
+
+## 16. Desktop Product Entry & CSV Import Stock Guard (`2026-12-09`)
+
+- **Summary of Implementation:** Updated desktop `ProductForm` and `BulkImportExport` (`isDesktop()`) so neither product creation/editing nor CSV import implies that stock was added to SQLite, while preserving standalone browser `localStorage` preview behavior unchanged.
+- **Changes Made (`SmartWeighing/smartweighing-ui/`):**
+  - Added `src/shell/products/desktopStockMode.ts` (`isDesktopProductMode`, `resolveProductFormStock`, `buildCsvImportDraft`, `getCsvImportStockNotice`, `parseCsvNumber`).
+  - Updated `ProductForm.tsx`: in desktop mode, disables the `Opening stock` field on both create and edit (`0 (ledger starts at zero)` / `<N> in ledger`), displays an explicit note that product details do not add stock (directing operators to the opening-stock workflow or purchase receipts), and omits `currentStock` / new `openingStock` from submitted `ProductDraft` payloads. Browser mode (`!isDesktop()`) remains unchanged.
+  - Updated `BulkImportExport.tsx`: in desktop mode, omits `currentStock` from the CSV upload hint and template download, labels mapped `Current stock (ignored on desktop)`, shows clear status notices on Map, Preview, and Result steps stating that imported products start at `0` ledger stock and any mapped `Current stock` values are ignored, and strips `openingStock`/`currentStock` via `buildCsvImportDraft`. Browser mode (`!isDesktop()`) preserves CSV `currentStock` import.
+  - Added `src/shell/products/desktopStockMode.test.ts` (4 focused Vitest tests covering desktop vs. browser detection, `ProductForm` stock resolution, CSV draft building, and CSV notices) and synced `SmartWeighing.Desktop/wwwroot` via `npm run build:desktop`.
+- **Verification Results (post-edit):**
+  - `npm test` (`vitest run`): **32 passed, 0 failed** across 4 test files (`calculations.test.ts`: 13, `purchaseService.test.ts`: 11, `mock-data.test.ts`: 4, `desktopStockMode.test.ts`: 4).
+  - `npm run lint` (`oxlint`): **0 errors** (12 pre-existing warnings in unrelated shell files).
+  - `npm run build:desktop` (`tsc -b && vite build` + sync to `SmartWeighing.Desktop/wwwroot`): **PASSED** (536 ms).
+- **Remaining Decisions (Before Implementing Explicit Opening-Stock Workflow):**
+  - Open business rules audited in Section 17 below (all four policy items marked **Pending Approval**).
+  - Wiring `purchase.confirm` (`PurchaseStore.Confirm`) into the desktop Purchases UI (`MainWindow.xaml.cs`, `purchaseService.ts`, `ReceiptForm.tsx`).
+
+---
+
+## 17. Opening-Stock Workflow Rules Audit & Recommendations (`2026-12-09`)
+
+- **Purpose:** Pre-implementation audit of `Growth_Enzyme_Weighing_Scale_Product_Blueprint.md`, `docs/hardware-discovery-checklist.md`, desktop SQLite ledger schema/stores (`PurchaseStore.cs`, `ProductStore.cs`), and POS/inventory frontend files to isolate confirmed requirements from open policy decisions before coding the explicit opening-stock workflow. No application code or UI wiring was modified.
+- **Confirmed Baselines (Blueprint & Existing Desktop Ledger):**
+  - **Opening stock is explicit & ledger-backed:** Blueprint `§4`, `§9`, `§14`, and `§17` (`IN01`) specify `'opening'` (`Opening balance`) as an append-only `stock_movements` entry that updates `stock_balances` transactionally after commit only, storing quantities in fixed integer micro-units (`1,000,000` per base unit in `PurchaseStore.QtyMicrosPerUnit`) and currency in integer paise (`§6.2`).
+  - **Existing SQLite schema already supports `'opening'`:** `stock_movements` (`PurchaseStore.cs`) permits `movement_type = 'opening'`, `signed_qty_micros <> 0`, `batch_number` (`DEFAULT ''`), `expiry_date` (`DEFAULT ''`), `unit_cost_paise >= 0`, `total_value_paise`, `source_type`, `source_document_id`, `source_line_id`, `reason`, `created_at`, and `UNIQUE (movement_type, source_type, source_line_id)`. `stock_balances` is keyed on `(product_id, batch_number, expiry_date)` with `quantity_micros >= 0` and `avg_unit_cost_paise >= 0`.
+  - **Auditability & access control:** Blueprint `§5` limits inventory/purchase adjustments to `Owner/Admin`, `Manager`, and `Assigned` inventory roles, and requires reason capture plus user/terminal attribution on important actions (`§5`, `§11`).
+  - **Costing & tracking baseline:** Blueprint `§9` proposes weighted-average costing for V1 (with `PurchaseStore.UpsertStockBalance` already applying half-away-from-zero weighted-average updates on `avg_unit_cost_paise`), and `§6.1` makes batch/expiry tracking optional per product (`batchTracking`, `expiryTracking`). However, `docs/hardware-discovery-checklist.md` still lists `Batch / Lot & Expiry Tracking Required?` as `TBD` / `UNCONFIRMED`, and Blueprint `§18` requires batch needs to be confirmed at discovery.
+  - **Current `Confirm`, `ProductStore`, and POS gaps:** `PurchaseStore.ValidateConfirmation` enforces non-empty valid `yyyy-MM-dd` `expiryDate` when `products.data.expiryTracking == true` (allowing optional valid `yyyy-MM-dd` when `false`), but does **not** enforce `batchTracking`. `ProductStore.List()`/`Get()` project `currentStock` from `COALESCE(SUM(stock_balances.quantity_micros), 0)` across all rows regardless of `expiry_date`, while `pos-billing.tsx` (`toPosProduct` in `productTypes.ts`) does not yet read `currentStock`, `batchTracking`, `expiryTracking`, or deduct stock.
+- **Unresolved Decisions (All Marked `Pending Approval` — Recommendations Only, Not Established Requirements):**
+  1. **`batch_number` when `batchTracking` is on/off (`Pending Approval`):**
+     - *Gap:* Blueprint notes optional batch tracking and FEFO/batch picking, but neither the Blueprint nor `PurchaseStore.Confirm` enforces whether `batch_number` is mandatory when `batchTracking = true` or prohibited/normalized when `batchTracking = false`.
+     - *Recommendation:* Require trimmed non-empty `batch_number` when `batchTracking = true`; normalize to `''` (disabling lot split) when `batchTracking = false` so unbatched opening stock consolidates in `(product_id, '', expiry_date)`. Decide separately whether `PurchaseStore.ValidateConfirmation` should adopt the same `batchTracking` check.
+  2. **`expiry_date` when `expiryTracking` is on/off (`Pending Approval`):**
+     - *Gap:* Blueprint does not specify opening-stock expiry validation or whether already-expired goods (`expiry_date < today`) can be entered as opening stock.
+     - *Recommendation:* Match `PurchaseStore.ValidateConfirmation`: require valid `yyyy-MM-dd` `expiry_date` when `expiryTracking = true`, and allow optional valid `yyyy-MM-dd` (default `''`) when `expiryTracking = false`. Additionally reject `expiry_date < today` on opening-stock entry so expired goods go to wastage/disposal rather than sellable stock.
+  3. **Expired stock in displayed on-hand `currentStock` vs. POS sellability (`Pending Approval`):**
+     - *Gap:* Blueprint `§9` separates `quarantine/damaged` from `sellable` (`Available = on-hand - reservations`) and calls for FEFO picking, but does not define whether un-wasted expired rows (`expiry_date < today`) stay included in `Products.currentStock` or are strictly excluded at POS checkout. Currently `ProductStore` sums all `stock_balances` rows without date filtering.
+     - *Recommendation:* Keep all physical lots in `stock_balances`, block expired lots (`expiry_date <> '' AND expiry_date < today`) from POS FEFO sale allocation once POS ledger deduction is wired, and confirm whether `Products.currentStock` should continue showing total physical on-hand stock (with an expiry warning) or switch to unexpired sellable stock only.
+  4. **Opening-stock `unit_cost_paise` source & validation (`Pending Approval`):**
+     - *Gap:* Blueprint does not state whether opening stock pre-fills from `Product.purchaseCost` or requires manual entry, whether `0` unit cost is permitted (`CHECK >= 0`), or whether `purchaseCost` represents ex-tax vs tax-inclusive valuation for weighted-average `avg_unit_cost_paise`.
+     - *Recommendation:* Pre-fill from `Product.purchaseCost` (converted to integer paise) with operator override allowed, validate `unit_cost_paise >= 0` (matching schema `CHECK`, with optional UI warning if `0` when `purchaseCost > 0`), and compute `total_value_paise = RoundDivHalfAwayFromZero(qtyMicros * unitCostPaise, QtyMicrosPerUnit)`.
+  5. **Business-level duplicate-opening policy (`Pending Approval`):**
+     - *Gap:* Technical idempotency is covered by `stock_movements` `UNIQUE (movement_type, source_type, source_line_id)`, but product policy is needed on whether a `(product_id, batch_number, expiry_date)` key can receive only one `'opening'` entry (`strict once-per-lot`, later fixes via `'adjustment'`) vs additive `'opening'` entries with an existing-stock warning.
+- **Recommended Smallest Consistent Opening-Stock Form & Ledger Transaction:**
+  - **UI Form (Desktop-only):** Focused Opening Stock action/dialog (launched from Products or Inventory, disabled/hidden in browser preview or clearly browser-separate) capturing `productId` (showing `sku`, `unit`, `batchTracking`, `expiryTracking`, current ledger `currentStock`), `quantity > 0`, `unitCost` (INR pre-filled per approved rule), conditional `batchNumber` / `expiryDate`, `reason` (default `"Opening balance entry"`), and an explicit review/confirm action with a submit-in-flight guard and client-generated `clientRequestId`.
+  - **C# Ledger Transaction (`_db.Write`):** Inside one SQLite transaction, re-read the product from `products`, apply the approved `batchTracking` / `expiryTracking` / `unitCostPaise` rules, insert into `stock_movements` (`movement_type = 'opening'`, `signed_qty_micros > 0`, `source_type = 'opening_stock'`, `source_document_id`, `source_line_id = clientRequestId`), upsert `stock_balances` on `(product_id, batch_number, expiry_date)` using the same weighted-average formula as `PurchaseStore.UpsertStockBalance`, and enforce the approved duplicate-post prevention (unique `source_line_id` + optional one-opening-per-lot guard).
+- **Proposed Next Implementation Step:**
+  - Refined into the concrete plan and `PENDING APPROVAL` rules in **Section 18** below.
+
+---
+
+## 18. Opening-Stock Proposed Rules & Backend Implementation Plan (`2026-12-09`)
+
+- **Confirmed Blueprint Requirements (Already Established):**
+  - Opening stock is an explicit `'opening'` (`Opening balance`) ledger entry (`Blueprint §4, §9, §14, §17 IN01`), not a silent product-record field.
+  - Ledger is append-only (`stock_movements`) with transactional balance projection updates (`stock_balances`, `Blueprint §9`), storing quantities in fixed integer micro-units (`PurchaseStore.QtyMicrosPerUnit = 1_000_000L`) and currency in integer paise (`Blueprint §6.2`).
+  - Unique source line/movement identity must prevent duplicate stock postings (`Blueprint §11`; schema enforces `UNIQUE (movement_type, source_type, source_line_id)` on `stock_movements`).
+  - Reason capture, authenticated user/terminal attribution, and role restrictions apply (`Blueprint §5, §11`; Owner/Admin, Manager, Assigned inventory clerk).
+  - Weighted-average costing is proposed for V1 (`Blueprint §9`; `PurchaseStore.UpsertStockBalance` computes weighted-average `avg_unit_cost_paise` via `RoundDivHalfAwayFromZero`).
+  - Quarantine/spoiled stock is kept separate from sellable availability, and FEFO picking applies where appropriate (`Blueprint §8.5, §9`).
+- **Proposed Opening-Stock Rules (`PENDING APPROVAL` — Not Yet Enacted or Coded):**
+  1. **Batch number (`PENDING APPROVAL`):** Require a non-empty `batch_number` when `batchTracking` is enabled on the product; otherwise normalize/store `''`. *(Note: `PurchaseStore.ValidateConfirmation` does not yet enforce `batchTracking`; whether receipts should align later is a separate decision.)*
+  2. **Expiry date (`PENDING APPROVAL`):** Require a valid `yyyy-MM-dd` `expiry_date` when `expiryTracking` is enabled; otherwise allow blank `''` (and validate format if supplied).
+  3. **Expired physical stock (`PENDING APPROVAL`):** Allow recording already-expired physical stock during opening-stock entry, but exclude expired lots (`expiry_date <> '' AND expiry_date < today`) from POS sellable stock when POS inventory deduction is implemented.
+  4. **Product stock display (`PENDING APPROVAL`):** `Products` should display total physical on-hand stock (`currentStock` continues summing all `stock_balances` rows), and expired quantity should be distinguishable in the UI/projection (e.g., an `expiredStock` indicator/projection in a subsequent Products/UI slice).
+  5. **Opening unit cost (`PENDING APPROVAL`):** Pre-fill opening unit cost from `Product.purchaseCost` and allow operator correction; leave **tax-inclusive vs. ex-tax cost basis unresolved** (`UNRESOLVED`).
+  6. **Multiple entries & retry prevention (`PENDING APPROVAL`):** Allow multiple legitimate `'opening'` entries for the same `(product_id, batch_number, expiry_date)` lot; prevent duplicate retries using a unique request identity (`source_type = 'opening_stock'`, `source_line_id = requestId` backed by `UNIQUE (movement_type, source_type, source_line_id)`). Corrections to posted stock must use explicit `'adjustment'` movements rather than editing or overwriting opening movements.
+- **Smallest Backend-Only Implementation Slice (`PostOpeningStock` — Deferred Until Approval):**
+  - **Scope:** Desktop C# SQLite layer and unit tests only (`SmartWeighing/SmartWeighing.Desktop` + `SmartWeighing/SmartWeighing.Desktop.Tests`). Do **not** build the Opening Stock UI, add WebView2/HTTP handlers, modify POS, or wire `purchase.confirm` into the UI in this slice.
+  - **Schema Reuse (No SQLite migrations required):**
+    - `products`: read `id`, `name_en`, `sku`, and `data` JSON (`unit`, `batchTracking`, `expiryTracking`).
+    - `stock_movements`: insert `movement_type = 'opening'`, `signed_qty_micros > 0`, `batch_number`, `expiry_date`, `unit_cost_paise`, `total_value_paise`, `source_type = 'opening_stock'`, `source_document_id`, `source_line_id` (unique `requestId`), `reason`, `created_at`.
+    - `stock_balances`: upsert `(product_id, batch_number, expiry_date)` using the same weighted-average `avg_unit_cost_paise` logic already implemented in `PurchaseStore.UpsertStockBalance`.
+    - `ProductStore.List()` / `Get()`: continues projecting total physical `currentStock` from `SUM(stock_balances.quantity_micros)` with no changes required for this first backend slice.
+  - **Transaction & Validation (`PurchaseStore.PostOpeningStock` inside `_db.Write`):**
+    - Validate required non-empty `requestId`, `productId` (must exist in `products`), `quantityMicros > 0`, `unitCostPaise >= 0`, `reason`, `batchTracking` rule (`batch_number` required vs normalized `''`), and `expiryTracking` rule (valid `yyyy-MM-dd` required vs optional `''`, allowing expired dates).
+    - Compute `total_value_paise = RoundDivHalfAwayFromZero((BigInteger)quantityMicros * unitCostPaise, QtyMicrosPerUnit)`.
+    - Insert `'opening'` movement + upsert `stock_balances` inside one `_db.Write` transaction so any constraint or validation failure rolls back atomically.
+    - Enforce duplicate-retry prevention via `UNIQUE (movement_type, source_type, source_line_id)` using `source_line_id = requestId`, while permitting multiple distinct `requestId` opening posts on the same `(product_id, batch_number, expiry_date)`.
+  - **Focused C# Unit Tests (`SmartWeighing.Desktop.Tests`):**
+    - Valid opening entry writes `'opening'` movement, updates `stock_balances`, and updates `ProductStore.Get()`/`List()` `currentStock`.
+    - `batchTracking = true` rejects blank `batch_number`; `batchTracking = false` stores `''`.
+    - `expiryTracking = true` rejects missing/invalid `expiry_date`; `expiryTracking = false` allows blank; past (`expired`) `expiry_date` succeeds.
+    - Two legitimate opening entries with different `requestId` values on the same `(product_id, batch_number, expiry_date)` accumulate `quantity_micros` and update weighted-average `avg_unit_cost_paise`.
+    - Retry with the same `requestId` fails/idempotently avoids double-crediting `stock_balances`.
+    - Invalid input or SQL error rolls back the entire transaction cleanly.
+- **Unresolved Decisions Blocking Implementation:**
+  1. **Product-owner sign-off on all 6 `PENDING APPROVAL` rules above.**
+  2. **Tax-inclusive vs. ex-tax `unit_cost_paise` cost basis (Explicitly Unresolved):** Determines what valuation `unit_cost_paise` represents in `stock_movements` and weighted-average `stock_balances.avg_unit_cost_paise` (and whether `Product.purchaseCost` needs net/tax conversion or matches direct input).
+  3. **Minor backend semantics to confirm before coding `PostOpeningStock`:**
+     - Whether duplicate `requestId` retries should **throw a conflict error** vs. **return the existing movement idempotently**.
+     - Whether `unit_cost_paise == 0` is permitted (`>= 0`, matching SQLite `CHECK`) or blocked (`> 0`).
+  *(Non-blocking for this backend slice, deferred to UI/POS slices: how `expiredStock` is exposed alongside `currentStock` on Products, and FEFO expired-lot blocking in POS.)*
+- **Next Step:**
+  - Rules approved in **Section 19** for backend `PostOpeningStock` (with tax cost basis explicitly remaining **UNRESOLVED**). See **Section 19** below for implementation and remaining work.
+
+---
+
+## 19. Backend `PostOpeningStock` Implementation (`2026-12-09`)
+
+- **Summary of Implementation:** Implemented the backend-only `PostOpeningStock` ledger slice in `PurchaseStore` using the approved Section 18 opening-stock rules, existing SQLite schema (`002`/`003`), and `_db.Write` single-transaction guarantees. No UI, WebView2/HTTP handlers, POS deduction, `ProductStore` display changes, or `purchase.confirm` UI wiring were modified.
+- **Verified Cost & Tax Semantics (`PurchaseStore.Confirm` Inspection):**
+  - Inspected `PurchaseStore.ComputeTotalsPaise`, `PurchaseStore.Confirm`, `PurchaseStore.UpsertStockBalance` (`SmartWeighing.Desktop/Data/PurchaseStore.cs`), and `computeReceiptTotalsPaise` (`smartweighing-ui/src/features/purchases/services/calculations.ts`).
+  - `PurchaseStore.Confirm` persists caller-supplied `line.UnitCostPaise` verbatim into `stock_movements.unit_cost_paise` and blends it into `stock_balances.avg_unit_cost_paise` regardless of receipt `taxMode` (`inclusive` vs. `exclusive`) or invoice discount (`total_value_paise` holds `line.LineTotalPaise`).
+  - `PostOpeningStock` reuses those exact pass-through semantics: it validates `UnitCostPaise >= 0` (allowing `0`, matching SQLite `CHECK`), writes `UnitCostPaise` verbatim to `stock_movements.unit_cost_paise`, computes `total_value_paise = RoundDivHalfAwayFromZero((BigInteger)QuantityMicros * UnitCostPaise, QtyMicrosPerUnit)`, and updates `stock_balances.avg_unit_cost_paise` via `UpsertStockBalance`.
+  - **Unresolved Cost Basis:** Existing code does **not** establish a normalized tax-inclusive vs. ex-tax valuation basis across `Product.purchaseCost` and `stock_balances.avg_unit_cost_paise`; that policy decision remains **UNRESOLVED**.
+- **Changes Made:**
+  - `SmartWeighing/SmartWeighing.Desktop/Data/PurchaseStore.cs`:
+    - Added `OpeningStockInput` (`RequestId`, `ProductId`, `QuantityMicros`, `UnitCostPaise`, `Reason`, `BatchNumber`, `ExpiryDate`, `SourceDocumentId`) and `OpeningStockResult` (`Movement`, `Balance`, `AlreadyPosted`).
+    - Added `PostOpeningStock(OpeningStockInput)` inside `_db.Write`: validates required `RequestId`, existing `ProductId`, `QuantityMicros > 0`, `UnitCostPaise >= 0`, required `Reason`; enforces `batchTracking` (`batch_number` required when `true`, normalized to `''` when `false`) and `expiryTracking` (`yyyy-MM-dd` required when `true`, optional valid `yyyy-MM-dd` or blank `''` when `false`, allowing past/expired dates).
+    - Enforces idempotent retry via `UNIQUE (movement_type, source_type, source_line_id)` with `source_type = 'opening_stock'` and `source_line_id = requestId` (`ReadMovementBySource` + `ReadBalance` return the original posted `Movement`, live `Balance`, and `AlreadyPosted = true` without double-crediting), while allowing multiple distinct `RequestId` entries on the same `(product_id, batch_number, expiry_date)`.
+    - Refactored `UpsertStockBalance` cleanly to share the exact weighted-average balance update between `Confirm` and `PostOpeningStock`, and added `ReadProductOpeningMetadata`.
+  - `SmartWeighing/SmartWeighing.Desktop.Tests/PurchaseStoreTests.cs` & `Program.cs`:
+    - Added and registered 5 focused tests covering: valid posting + `unit_cost_paise == 0` + `ProductStore.Get()`/`List()` `currentStock` projection across reopen; `batchTracking` / `expiryTracking` enforcement + normalization + expired-date acceptance; multiple legitimate entries accumulating on the same lot with weighted-average cost; idempotent `requestId` retry without double-crediting; and invalid input + trigger-induced SQLite rollback atomicity.
+  - `PROJECT_PROGRESS.md`.
+- **Verification Results (post-edit):**
+  - `dotnet build IFC-/SmartWeighing/SmartWeighing.Desktop/SmartWeighing.Desktop.csproj -c Release --no-restore`: **PASSED** (`0 Error(s)`, `1 Warning(s)` pre-existing `NU1903`).
+  - `dotnet build IFC-/SmartWeighing/SmartWeighing.Desktop.Tests/SmartWeighing.Desktop.Tests.csproj -c Release --no-restore`: **PASSED** (`0 Error(s)`, `1 Warning(s)` pre-existing `NU1903`).
+  - `SmartWeighing.Desktop.Tests.exe` inside sandbox: `25 passed, 1 failed` (`HttpListener_RoundTripsAndHandlesPortConflictGracefully` blocked by sandbox port-binding restriction).
+  - `SmartWeighing.Desktop.Tests.exe` outside sandbox (`BypassSandbox: true`): **26 passed, 0 failed** (all 5 new `PostOpeningStock_*` tests + all 21 existing tests).
+- **Remaining Work:**
+  - Decide the unresolved tax-inclusive vs. ex-tax valuation basis for `unit_cost_paise` / `avg_unit_cost_paise` / `Product.purchaseCost`.
+  - Implement Desktop Opening Stock UI + WebView2/HTTP bridge wiring (pre-filling `unitCost` from `Product.purchaseCost` and making expired quantity distinguishable alongside total physical `Products.currentStock`).
+  - Wire `purchase.confirm` (`PurchaseStore.Confirm`) into the desktop Purchases UI (`MainWindow.xaml.cs`, `purchaseService.ts`, `ReceiptForm.tsx`).
+  - Implement explicit `'adjustment'` / `'wastage'` ledger operations and POS inventory deduction (`pos-billing.tsx` / `sale.finalize`) excluding expired lots (`expiry_date <> '' AND expiry_date < today`) from sellable FEFO allocation.
+
+---
+
+## 20. `PostOpeningStock` Idempotency Conflict Guard (`2026-12-09`)
+
+- **Review Finding:** In Section 19's initial `PostOpeningStock`, `ReadMovementBySource(conn, tx, "opening", "opening_stock", requestId)` returned `AlreadyPosted = true` with the earlier movement whenever `requestId` matched an existing `'opening'` row, without verifying whether `ProductId`, `QuantityMicros`, `UnitCostPaise`, normalized `BatchNumber`/`ExpiryDate`, `Reason`, or `SourceDocumentId` matched the original request. Reusing an existing `requestId` with different payload data could therefore silently mask a caller conflict as a successful idempotent retry.
+- **Fix Implemented:**
+  - `SmartWeighing/SmartWeighing.Desktop/Data/PurchaseStore.cs`:
+    - Updated `PostOpeningStock(OpeningStockInput)` to check `ReadMovementBySource(conn, tx, "opening", "opening_stock", requestId)` inside `_db.Write` and compare the normalized incoming payload against the stored movement via `MatchesOpeningPayload` (`ProductId`, `QuantityMicros`, `UnitCostPaise`, normalized `BatchNumber`, `ExpiryDate`, `Reason`, and `SourceDocumentId`).
+    - Same `RequestId` + matching payload returns `(existingMovement, currentBalance, AlreadyPosted: true)` idempotently without modifying stock.
+    - Same `RequestId` + mismatched payload (including a different or unknown `ProductId`, quantity, cost, batch, expiry, reason, or source document ID) throws `InvalidOperationException("CONFLICT_REQUEST_ID:...")` and leaves `stock_movements` and `stock_balances` untouched.
+  - `SmartWeighing/SmartWeighing.Desktop.Tests/PurchaseStoreTests.cs` & `Program.cs`:
+    - Updated `PostOpeningStock_RetriesWithSameRequestId_ReturnIdempotentlyWithoutDoubleCrediting` to verify whitespace-trimmed same-payload retries on a batch-tracked item return `AlreadyPosted = true` without double-crediting.
+    - Added and registered `PostOpeningStock_RejectsMismatchedRequestIdReuseWithoutAlteringStock` verifying `CONFLICT_REQUEST_ID:` rejection across mismatched `ProductId` (existing and unknown), quantity, unit cost, batch number (changed or blank), expiry date, reason, and `SourceDocumentId`, and asserting zero movement/balance/stock mutations.
+  - `PROJECT_PROGRESS.md`.
+- **Verification Results (post-edit):**
+  - `dotnet build IFC-/SmartWeighing/SmartWeighing.Desktop/SmartWeighing.Desktop.csproj -c Release --no-restore`: **PASSED** (`0 Error(s)`, `1 Warning(s)` pre-existing `NU1903`).
+  - `dotnet build IFC-/SmartWeighing/SmartWeighing.Desktop.Tests/SmartWeighing.Desktop.Tests.csproj -c Release --no-restore`: **PASSED** (`0 Error(s)`, `1 Warning(s)` pre-existing `NU1903`).
+  - `SmartWeighing.Desktop.Tests.exe` inside sandbox: `26 passed, 1 failed` — `HttpListener_RoundTripsAndHandlesPortConflictGracefully` failed solely from sandbox socket/port-binding restrictions (`The handle is invalid`); all 26 non-socket tests (including all 6 `PostOpeningStock_*` tests) passed.
+  - `SmartWeighing.Desktop.Tests.exe` outside sandbox (`BypassSandbox: true`): **27 passed, 0 failed**.
+- **Unchanged / Remaining Work:** Same as Section 19 (recorded and extended by the Section 21 audit below; no UI, WebView/HTTP handlers, POS deduction, or `purchase.confirm` UI wiring modified).
+
+---
+
+## 21. Unit-Cost Basis Investigation (Opening Stock & Purchase Receipts) (`2026-12-09`)
+
+- **Audit Scope & Constraint:** Read-only code trace across Products, Purchases, and `PurchaseStore`. **No application code was changed.**
+- **Trace 1 — `Product.purchaseCost` Lifecycle:**
+  - *Entry & Import:* Entered as numeric `purchaseCost >= 0` (`Purchase cost (₹) *`) in `ProductForm.tsx` alongside `taxCategory` (`'inclusive' | 'exclusive'`, defaulting `'inclusive'`), or imported via CSV in `BulkImportExport.tsx` / `desktopStockMode.ts`. Neither the form nor schema defines whether `purchaseCost` itself includes tax.
+  - *Storage & Display:* Stored verbatim inside `products.data` JSON (`ProductStore.Save`) and formatted as currency (`Cost` / `Purchase cost`) in `ProductTable.tsx` and `ProductDetails.tsx`.
+  - *Not passed into Purchases:* `purchases.tsx` (`mapProducts`) passes only `{ id, nameEn, sku, unit, expiryTracking }` into `PurchaseProductInfo`; `ReceiptForm.tsx` initializes new lines with `unitCost: '0'`, `taxMode: 'exclusive'`, and does not copy `Product.purchaseCost` when selecting a product.
+- **Trace 2 — Purchase Tax Mode, Discounts, Line Totals & Actual `UnitCostPaise` Meaning:**
+  - In `calculations.ts` (`computeReceiptTotalsPaise`) and `PurchaseStore.cs` (`ComputeTotalsPaise`), `gross = ReceivedQtyMicros * UnitCostPaise / QtyMicrosPerUnit`, invoice `DiscountPaise` is allocated across lines to yield `basePaise = gross - lineDiscount`, and then:
+    - Under `taxMode = 'exclusive'`: `taxPaise = base * taxRate`, `lineTotalPaise = base + taxPaise` (`UnitCostPaise` is ex-tax before discount).
+    - Under `taxMode = 'inclusive'`: `taxPaise = base * taxRate / (1 + taxRate)`, `lineTotalPaise = base` (`UnitCostPaise` is tax-inclusive before discount).
+  - In `PurchaseStore.Confirm`, `stock_movements.unit_cost_paise` stores `line.UnitCostPaise` verbatim, `stock_movements.total_value_paise` stores `line.LineTotalPaise` (post-discount, tax-inclusive total), and `stock_balances.avg_unit_cost_paise` blends `line.UnitCostPaise` directly via `UpsertStockBalance`.
+  - **Resulting Ambiguity:** Actual behavior neither normalizes `UnitCostPaise` to ex-tax nor to tax-inclusive across receipts; mixing an `'exclusive'` receipt and an `'inclusive'` receipt for the same `(product_id, batch_number, expiry_date)` averages ex-tax and tax-inclusive rates together while ignoring invoice-level discounts.
+- **Trace 3 — Comparison with `PostOpeningStock`:**
+  - `PostOpeningStock` takes caller-supplied `UnitCostPaise >= 0` with no `taxMode`, `taxRate`, or `discount` parameters, stores `UnitCostPaise` verbatim in `stock_movements.unit_cost_paise`, sets `total_value_paise = Qty * UnitCostPaise`, and blends `UnitCostPaise` into `avg_unit_cost_paise` via `UpsertStockBalance`.
+  - Both `Confirm` and `PostOpeningStock` therefore treat `unit_cost_paise` / `avg_unit_cost_paise` identically as pass-through caller cost (until a single store-wide tax valuation convention is enacted).
+- **Recommended Meaning (`PENDING APPROVAL`):**
+  - Keep `PostOpeningStock` pass-through (no invented tax conversion from `Product.taxCategory`), label the Opening Stock form field clearly (pre-filling from `Product.purchaseCost` with operator override), and confirm **one store-wide valuation basis** (`net ex-tax cost` vs. `tax-inclusive landed cost`) before building stock valuation reports or modifying `PurchaseStore.Confirm` / `ProductForm` labels.

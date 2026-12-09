@@ -111,6 +111,17 @@ public sealed class ProductStore : IDisposable
               key   TEXT PRIMARY KEY,
               value TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS stock_balances (
+              product_id          TEXT NOT NULL REFERENCES products(id),
+              batch_number        TEXT NOT NULL DEFAULT '',
+              expiry_date         TEXT NOT NULL DEFAULT '',
+              quantity_micros     INTEGER NOT NULL DEFAULT 0 CHECK (quantity_micros >= 0),
+              avg_unit_cost_paise INTEGER NOT NULL DEFAULT 0 CHECK (avg_unit_cost_paise >= 0),
+              updated_at          TEXT NOT NULL,
+              PRIMARY KEY (product_id, batch_number, expiry_date)
+            );
+            CREATE INDEX IF NOT EXISTS ix_stock_balances_product ON stock_balances(product_id);
             """;
         cmd.ExecuteNonQuery();
     }
@@ -160,26 +171,70 @@ public sealed class ProductStore : IDisposable
 
     public List<JsonObject> List()
     {
-        var result = new List<JsonObject>();
-        using var cmd = _keepAlive.CreateCommand();
-        cmd.CommandText = "SELECT data FROM products ORDER BY name_en COLLATE NOCASE;";
-        using var reader = cmd.ExecuteReader();
-        while (reader.Read())
+        lock (_gate)
         {
-            var json = reader.GetString(0);
-            var node = JsonNode.Parse(json) as JsonObject;
-            if (node is not null) result.Add(node);
+            var result = new List<JsonObject>();
+            using var cmd = _keepAlive.CreateCommand();
+            cmd.CommandText =
+                """
+                SELECT p.data, COALESCE(SUM(sb.quantity_micros), 0)
+                FROM products p
+                LEFT JOIN stock_balances sb ON sb.product_id = p.id
+                GROUP BY p.id, p.data, p.name_en
+                ORDER BY p.name_en COLLATE NOCASE;
+                """;
+            using var reader = cmd.ExecuteReader();
+            while (reader.Read())
+            {
+                var json = reader.GetString(0);
+                var totalMicros = reader.GetInt64(1);
+                var node = JsonNode.Parse(json) as JsonObject;
+                if (node is not null)
+                {
+                    node["currentStock"] = MicrosToStockDecimal(totalMicros);
+                    result.Add(node);
+                }
+            }
+            return result;
         }
-        return result;
     }
 
     public JsonObject? Get(string id)
     {
-        using var cmd = _keepAlive.CreateCommand();
-        cmd.CommandText = "SELECT data FROM products WHERE id = $id;";
-        cmd.Parameters.AddWithValue("$id", id);
-        var json = cmd.ExecuteScalar() as string;
-        return json is null ? null : JsonNode.Parse(json) as JsonObject;
+        lock (_gate)
+        {
+            using var cmd = _keepAlive.CreateCommand();
+            cmd.CommandText =
+                """
+                SELECT p.data, COALESCE(SUM(sb.quantity_micros), 0)
+                FROM products p
+                LEFT JOIN stock_balances sb ON sb.product_id = p.id
+                WHERE p.id = $id
+                GROUP BY p.id, p.data;
+                """;
+            cmd.Parameters.AddWithValue("$id", id);
+            using var reader = cmd.ExecuteReader();
+            if (!reader.Read()) return null;
+
+            var json = reader.GetString(0);
+            var totalMicros = reader.GetInt64(1);
+            var node = JsonNode.Parse(json) as JsonObject;
+            if (node is not null)
+                node["currentStock"] = MicrosToStockDecimal(totalMicros);
+            return node;
+        }
+    }
+
+    private static decimal MicrosToStockDecimal(long totalMicros) =>
+        (decimal)totalMicros / PurchaseStore.QtyMicrosPerUnit;
+
+    private static long ReadProductStockMicros(SqliteConnection conn, SqliteTransaction? tx, string productId)
+    {
+        using var cmd = conn.CreateCommand();
+        if (tx is not null) cmd.Transaction = tx;
+        cmd.CommandText = "SELECT COALESCE(SUM(quantity_micros), 0) FROM stock_balances WHERE product_id = $id;";
+        cmd.Parameters.AddWithValue("$id", productId);
+        return Convert.ToInt64(cmd.ExecuteScalar());
     }
 
     public sealed record Conflicts(bool Sku, bool Plu, IReadOnlyList<string> Barcodes);
@@ -408,6 +463,7 @@ public sealed class ProductStore : IDisposable
         }
 
         // Allocate codes + insert under one immediate transaction (concurrency-safe).
+        long projectedStockMicros = 0;
         lock (_gate)
         {
             using var tx = _keepAlive.BeginTransaction();
@@ -479,6 +535,7 @@ public sealed class ProductStore : IDisposable
                     product["sellingPrice"] = price;
                     product.Remove("skuAuto");
                     product.Remove("pluAuto");
+                    product.Remove("currentStock");
 
                     var dataJson = product.ToJsonString(JsonOpts);
 
@@ -527,6 +584,7 @@ public sealed class ProductStore : IDisposable
                     product["internalId"] = internalId;
                     product.Remove("skuAuto");
                     product.Remove("pluAuto");
+                    product.Remove("currentStock");
 
                     var dataJson = product.ToJsonString(JsonOpts);
 
@@ -576,6 +634,7 @@ public sealed class ProductStore : IDisposable
                     ins.ExecuteNonQuery();
                 }
 
+                projectedStockMicros = ReadProductStockMicros(_keepAlive, tx, id!);
                 tx.Commit();
             }
             catch
@@ -585,11 +644,12 @@ public sealed class ProductStore : IDisposable
             }
         }
 
-        // Strip helper flags from the returned document.
+        // Strip helper flags from the returned document and attach ledger-derived currentStock.
         product.Remove("skuAuto");
         product.Remove("pluAuto");
         product["sku"] = sku;
         product["plu"] = plu;
+        product["currentStock"] = MicrosToStockDecimal(projectedStockMicros);
         return product;
     }
 

@@ -110,6 +110,21 @@ public sealed record StockBalanceRecord(
     long AvgUnitCostPaise,
     string UpdatedAt);
 
+public sealed record OpeningStockInput(
+    string RequestId,
+    string ProductId,
+    long QuantityMicros,
+    long UnitCostPaise,
+    string Reason,
+    string BatchNumber = "",
+    string ExpiryDate = "",
+    string? SourceDocumentId = null);
+
+public sealed record OpeningStockResult(
+    StockMovementRecord Movement,
+    StockBalanceRecord Balance,
+    bool AlreadyPosted);
+
 public sealed record PurchaseFilter(
     string? Search = null,
     string? Status = null,
@@ -691,10 +706,181 @@ public sealed class PurchaseStore
                     insMov.ExecuteNonQuery();
                 }
 
-                UpsertStockBalance(conn, tx, line, now);
+                UpsertStockBalance(
+                    conn,
+                    tx,
+                    line.ProductId,
+                    line.BatchNumber,
+                    line.ExpiryDate,
+                    line.ReceivedQtyMicros,
+                    line.UnitCostPaise,
+                    now);
             }
 
             return ReadReceipt(conn, tx, receiptId)!;
+        });
+    }
+
+    /// <summary>
+    /// Atomically posts an explicit 'opening' ledger movement and updates
+    /// stock_balances weighted-average cost in one transaction. Retries with
+    /// the same RequestId and matching payload return the original posted
+    /// movement idempotently; reusing a RequestId with different payload throws
+    /// a conflict error.
+    /// </summary>
+    public OpeningStockResult PostOpeningStock(OpeningStockInput input)
+    {
+        ArgumentNullException.ThrowIfNull(input);
+
+        var requestId = input.RequestId?.Trim() ?? string.Empty;
+        if (string.IsNullOrEmpty(requestId))
+            throw new InvalidOperationException("INVALID_REQUEST_ID:Request ID is required");
+
+        var productId = input.ProductId?.Trim() ?? string.Empty;
+        if (string.IsNullOrEmpty(productId))
+            throw new InvalidOperationException("INVALID_PRODUCT:Product ID is required");
+
+        if (input.QuantityMicros <= 0)
+            throw new InvalidOperationException("INVALID_QUANTITY:Opening quantity must be greater than 0");
+
+        if (input.UnitCostPaise < 0)
+            throw new InvalidOperationException("INVALID_COST:Opening unit cost cannot be negative");
+
+        var reason = input.Reason?.Trim() ?? string.Empty;
+        if (string.IsNullOrEmpty(reason))
+            throw new InvalidOperationException("INVALID_REASON:Reason is required");
+
+        var sourceDocumentId = string.IsNullOrWhiteSpace(input.SourceDocumentId)
+            ? requestId
+            : input.SourceDocumentId.Trim();
+
+        return _db.Write((conn, tx) =>
+        {
+            var existingMovement = ReadMovementBySource(conn, tx, "opening", "opening_stock", requestId);
+            if (existingMovement is not null &&
+                !string.Equals(existingMovement.ProductId, productId, StringComparison.Ordinal))
+            {
+                throw new InvalidOperationException(
+                    $"CONFLICT_REQUEST_ID:Request ID '{requestId}' was already posted with different opening stock data");
+            }
+
+            var product = ReadProductOpeningMetadata(conn, tx, productId);
+
+            var rawBatch = input.BatchNumber?.Trim() ?? string.Empty;
+            var batchNumber = product.BatchTracking ? rawBatch : string.Empty;
+            var expiryDate = input.ExpiryDate?.Trim() ?? string.Empty;
+
+            if (existingMovement is not null)
+            {
+                if (!MatchesOpeningPayload(
+                        existingMovement,
+                        product.Id,
+                        input.QuantityMicros,
+                        input.UnitCostPaise,
+                        batchNumber,
+                        expiryDate,
+                        reason,
+                        sourceDocumentId))
+                {
+                    throw new InvalidOperationException(
+                        $"CONFLICT_REQUEST_ID:Request ID '{requestId}' was already posted with different opening stock data");
+                }
+
+                var currentBalance = ReadBalance(
+                    conn,
+                    tx,
+                    existingMovement.ProductId,
+                    existingMovement.BatchNumber,
+                    existingMovement.ExpiryDate)
+                    ?? new StockBalanceRecord(
+                        existingMovement.ProductId,
+                        existingMovement.BatchNumber,
+                        existingMovement.ExpiryDate,
+                        0,
+                        0,
+                        existingMovement.CreatedAt);
+                return new OpeningStockResult(existingMovement, currentBalance, AlreadyPosted: true);
+            }
+
+            if (product.BatchTracking && string.IsNullOrEmpty(batchNumber))
+                throw new InvalidOperationException("INVALID_BATCH_NUMBER:Batch number is required for this product");
+
+            if (product.ExpiryTracking && string.IsNullOrEmpty(expiryDate))
+                throw new InvalidOperationException("INVALID_EXPIRY_DATE:Expiry date is required for this product");
+            if (!string.IsNullOrEmpty(expiryDate) && !IsValidDate(expiryDate))
+                throw new InvalidOperationException("INVALID_EXPIRY_DATE:Expiry date must be valid yyyy-MM-dd");
+
+            var movementId = "mov-" + Guid.NewGuid().ToString("N")[..12];
+            var totalValuePaise = RoundDivHalfAwayFromZero(
+                (BigInteger)input.QuantityMicros * input.UnitCostPaise,
+                QtyMicrosPerUnit);
+            var now = DateTimeOffset.UtcNow.ToString("O");
+
+            using (var insMov = conn.CreateCommand())
+            {
+                insMov.Transaction = tx;
+                insMov.CommandText =
+                    """
+                    INSERT INTO stock_movements (
+                      id, movement_type, product_id, product_name, sku, unit,
+                      signed_qty_micros, batch_number, expiry_date,
+                      unit_cost_paise, total_value_paise,
+                      source_type, source_document_id, source_line_id,
+                      reason, created_at
+                    ) VALUES (
+                      $id, 'opening', $prodId, $prodName, $sku, $unit,
+                      $qty, $batch, $exp,
+                      $unitCost, $val,
+                      'opening_stock', $docId, $lineId,
+                      $reason, $created
+                    );
+                    """;
+                insMov.Parameters.AddWithValue("$id", movementId);
+                insMov.Parameters.AddWithValue("$prodId", product.Id);
+                insMov.Parameters.AddWithValue("$prodName", product.Name);
+                insMov.Parameters.AddWithValue("$sku", product.Sku);
+                insMov.Parameters.AddWithValue("$unit", product.Unit);
+                insMov.Parameters.AddWithValue("$qty", input.QuantityMicros);
+                insMov.Parameters.AddWithValue("$batch", batchNumber);
+                insMov.Parameters.AddWithValue("$exp", expiryDate);
+                insMov.Parameters.AddWithValue("$unitCost", input.UnitCostPaise);
+                insMov.Parameters.AddWithValue("$val", totalValuePaise);
+                insMov.Parameters.AddWithValue("$docId", sourceDocumentId);
+                insMov.Parameters.AddWithValue("$lineId", requestId);
+                insMov.Parameters.AddWithValue("$reason", reason);
+                insMov.Parameters.AddWithValue("$created", now);
+                insMov.ExecuteNonQuery();
+            }
+
+            var balance = UpsertStockBalance(
+                conn,
+                tx,
+                product.Id,
+                batchNumber,
+                expiryDate,
+                input.QuantityMicros,
+                input.UnitCostPaise,
+                now);
+
+            var movement = new StockMovementRecord(
+                movementId,
+                "opening",
+                product.Id,
+                product.Name,
+                product.Sku,
+                product.Unit,
+                input.QuantityMicros,
+                batchNumber,
+                expiryDate,
+                input.UnitCostPaise,
+                totalValuePaise,
+                "opening_stock",
+                sourceDocumentId,
+                requestId,
+                reason,
+                now);
+
+            return new OpeningStockResult(movement, balance, AlreadyPosted: false);
         });
     }
 
@@ -962,10 +1148,157 @@ public sealed class PurchaseStore
         return false;
     }
 
-    private static void UpsertStockBalance(
+    private static bool MatchesOpeningPayload(
+        StockMovementRecord existing,
+        string productId,
+        long quantityMicros,
+        long unitCostPaise,
+        string batchNumber,
+        string expiryDate,
+        string reason,
+        string sourceDocumentId) =>
+        string.Equals(existing.ProductId, productId, StringComparison.Ordinal) &&
+        existing.SignedQtyMicros == quantityMicros &&
+        existing.UnitCostPaise == unitCostPaise &&
+        string.Equals(existing.BatchNumber, batchNumber, StringComparison.Ordinal) &&
+        string.Equals(existing.ExpiryDate, expiryDate, StringComparison.Ordinal) &&
+        string.Equals(existing.Reason, reason, StringComparison.Ordinal) &&
+        string.Equals(existing.SourceDocumentId, sourceDocumentId, StringComparison.Ordinal);
+
+    private sealed record ProductOpeningMetadata(
+        string Id,
+        string Name,
+        string Sku,
+        string Unit,
+        bool BatchTracking,
+        bool ExpiryTracking);
+
+    private static ProductOpeningMetadata ReadProductOpeningMetadata(
         SqliteConnection conn,
         SqliteTransaction tx,
-        PurchaseLineRecord line,
+        string productId)
+    {
+        using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = "SELECT id, name_en, sku, data FROM products WHERE id = $id;";
+        cmd.Parameters.AddWithValue("$id", productId);
+        using var r = cmd.ExecuteReader();
+        if (!r.Read())
+            throw new InvalidOperationException($"PRODUCT_NOT_FOUND:{productId}");
+
+        var id = r.GetString(0);
+        var name = r.GetString(1);
+        var sku = r.GetString(2);
+        var dataJson = r.GetString(3);
+
+        var unit = "kg";
+        var batchTracking = false;
+        var expiryTracking = false;
+        try
+        {
+            if (JsonNode.Parse(dataJson) is JsonObject obj)
+            {
+                if (obj["unit"]?.GetValue<string>() is { Length: > 0 } u)
+                    unit = u;
+                if (obj["batchTracking"] is JsonValue bVal && bVal.TryGetValue<bool>(out var bt))
+                    batchTracking = bt;
+                if (obj["expiryTracking"] is JsonValue eVal && eVal.TryGetValue<bool>(out var et))
+                    expiryTracking = et;
+            }
+        }
+        catch
+        {
+            // Keep defaults when product JSON lacks optional fields.
+        }
+
+        return new ProductOpeningMetadata(id, name, sku, unit, batchTracking, expiryTracking);
+    }
+
+    private static StockMovementRecord? ReadMovementBySource(
+        SqliteConnection conn,
+        SqliteTransaction tx,
+        string movementType,
+        string sourceType,
+        string sourceLineId)
+    {
+        using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText =
+            """
+            SELECT
+              id, movement_type, product_id, product_name, sku, unit,
+              signed_qty_micros, batch_number, expiry_date,
+              unit_cost_paise, total_value_paise,
+              source_type, source_document_id, source_line_id,
+              reason, created_at
+            FROM stock_movements
+            WHERE movement_type = $mtype AND source_type = $stype AND source_line_id = $lineId
+            LIMIT 1;
+            """;
+        cmd.Parameters.AddWithValue("$mtype", movementType);
+        cmd.Parameters.AddWithValue("$stype", sourceType);
+        cmd.Parameters.AddWithValue("$lineId", sourceLineId);
+        using var r = cmd.ExecuteReader();
+        if (!r.Read()) return null;
+
+        return new StockMovementRecord(
+            r.GetString(0),
+            r.GetString(1),
+            r.GetString(2),
+            r.GetString(3),
+            r.GetString(4),
+            r.GetString(5),
+            r.GetInt64(6),
+            r.GetString(7),
+            r.GetString(8),
+            r.GetInt64(9),
+            r.GetInt64(10),
+            r.GetString(11),
+            r.GetString(12),
+            r.GetString(13),
+            r.GetString(14),
+            r.GetString(15));
+    }
+
+    private static StockBalanceRecord? ReadBalance(
+        SqliteConnection conn,
+        SqliteTransaction tx,
+        string productId,
+        string batchNumber,
+        string expiryDate)
+    {
+        using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText =
+            """
+            SELECT product_id, batch_number, expiry_date, quantity_micros, avg_unit_cost_paise, updated_at
+            FROM stock_balances
+            WHERE product_id = $pid AND batch_number = $batch AND expiry_date = $exp
+            LIMIT 1;
+            """;
+        cmd.Parameters.AddWithValue("$pid", productId);
+        cmd.Parameters.AddWithValue("$batch", batchNumber);
+        cmd.Parameters.AddWithValue("$exp", expiryDate);
+        using var r = cmd.ExecuteReader();
+        if (!r.Read()) return null;
+
+        return new StockBalanceRecord(
+            r.GetString(0),
+            r.GetString(1),
+            r.GetString(2),
+            r.GetInt64(3),
+            r.GetInt64(4),
+            r.GetString(5));
+    }
+
+    private static StockBalanceRecord UpsertStockBalance(
+        SqliteConnection conn,
+        SqliteTransaction tx,
+        string productId,
+        string batchNumber,
+        string expiryDate,
+        long addedQtyMicros,
+        long unitCostPaise,
         string now)
     {
         long oldQtyMicros = 0;
@@ -980,9 +1313,9 @@ public sealed class PurchaseStore
                 FROM stock_balances
                 WHERE product_id = $pid AND batch_number = $batch AND expiry_date = $exp;
                 """;
-            get.Parameters.AddWithValue("$pid", line.ProductId);
-            get.Parameters.AddWithValue("$batch", line.BatchNumber);
-            get.Parameters.AddWithValue("$exp", line.ExpiryDate);
+            get.Parameters.AddWithValue("$pid", productId);
+            get.Parameters.AddWithValue("$batch", batchNumber);
+            get.Parameters.AddWithValue("$exp", expiryDate);
             using var r = get.ExecuteReader();
             if (r.Read())
             {
@@ -991,10 +1324,10 @@ public sealed class PurchaseStore
             }
         }
 
-        var newQtyMicros = checked(oldQtyMicros + line.ReceivedQtyMicros);
+        var newQtyMicros = checked(oldQtyMicros + addedQtyMicros);
         var weightedNumerator =
             (BigInteger)oldQtyMicros * oldAvgCostPaise +
-            (BigInteger)line.ReceivedQtyMicros * line.UnitCostPaise;
+            (BigInteger)addedQtyMicros * unitCostPaise;
         var newAvgCostPaise = newQtyMicros > 0
             ? RoundDivHalfAwayFromZero(weightedNumerator, newQtyMicros)
             : 0L;
@@ -1015,13 +1348,21 @@ public sealed class PurchaseStore
               avg_unit_cost_paise = $avg,
               updated_at = $now;
             """;
-        upsert.Parameters.AddWithValue("$pid", line.ProductId);
-        upsert.Parameters.AddWithValue("$batch", line.BatchNumber);
-        upsert.Parameters.AddWithValue("$exp", line.ExpiryDate);
+        upsert.Parameters.AddWithValue("$pid", productId);
+        upsert.Parameters.AddWithValue("$batch", batchNumber);
+        upsert.Parameters.AddWithValue("$exp", expiryDate);
         upsert.Parameters.AddWithValue("$qty", newQtyMicros);
         upsert.Parameters.AddWithValue("$avg", newAvgCostPaise);
         upsert.Parameters.AddWithValue("$now", now);
         upsert.ExecuteNonQuery();
+
+        return new StockBalanceRecord(
+            productId,
+            batchNumber,
+            expiryDate,
+            newQtyMicros,
+            newAvgCostPaise,
+            now);
     }
 
     private static bool IsValidDate(string? value) =>
