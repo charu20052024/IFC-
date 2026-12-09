@@ -201,6 +201,9 @@ public partial class MainWindow : Window
                                 t.StartsWith("supplier.", StringComparison.Ordinal):
                     await HandlePurchaseMessageAsync(t, message.Payload);
                     break;
+                case var t when t.StartsWith("inventory.", StringComparison.Ordinal):
+                    await HandleInventoryMessageAsync(t, message.Payload);
+                    break;
                 default:
                     await ReportBridgeErrorAsync(
                         message.Type,
@@ -370,6 +373,38 @@ public partial class MainWindow : Window
                 }),
                 _ => throw new InvalidOperationException($"Unknown method {type}"),
             };
+
+            await SendToFrontendAsync(new
+            {
+                type = "bridge.result",
+                payload = new { requestId, ok = true, data },
+            });
+        }
+        catch (Exception ex)
+        {
+            Debug.WriteLine($"[POS] {type} failed: {ex.Message}");
+            await SendToFrontendAsync(new
+            {
+                type = "bridge.result",
+                payload = new { requestId, ok = false, error = ex.Message },
+            });
+        }
+    }
+
+    private async Task HandleInventoryMessageAsync(string type, JsonElement payload)
+    {
+        string? requestId = null;
+        try
+        {
+            if (payload.ValueKind != JsonValueKind.Object)
+                throw new InvalidOperationException("Message payload must be a JSON object.");
+
+            requestId = payload.TryGetProperty("requestId", out var rid) && rid.ValueKind == JsonValueKind.String
+                ? rid.GetString()
+                : null;
+
+            var data = await Task.Run(() =>
+                InventoryBridgeDispatcher.Dispatch(type, payload, Products, Purchases));
 
             await SendToFrontendAsync(new
             {

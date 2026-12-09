@@ -477,3 +477,36 @@
   - Both `Confirm` and `PostOpeningStock` therefore treat `unit_cost_paise` / `avg_unit_cost_paise` identically as pass-through caller cost (until a single store-wide tax valuation convention is enacted).
 - **Recommended Meaning (`PENDING APPROVAL`):**
   - Keep `PostOpeningStock` pass-through (no invented tax conversion from `Product.taxCategory`), label the Opening Stock form field clearly (pre-filling from `Product.purchaseCost` with operator override), and confirm **one store-wide valuation basis** (`net ex-tax cost` vs. `tax-inclusive landed cost`) before building stock valuation reports or modifying `PurchaseStore.Confirm` / `ProductForm` labels.
+
+---
+
+## 22. Opening Stock Vertical Slice (`2026-12-09`)
+
+- **Summary of Implementation:** Wired the end-to-end desktop Opening Stock workflow from **Inventory** navigation (`pages.tsx` / `inventory.tsx`) through a dedicated `OpeningStockPage` and trusted WebView2 native bridge (`InventoryBridgeDispatcher` + `MainWindow.xaml.cs` + `PurchaseBridgeMapper`) to `PurchaseStore.PostOpeningStock`. Preserved pass-through unit-cost semantics without GST/tax conversion or tax-inclusive/exclusive labels, added no local HTTP server or browser `localStorage` fallback writes, and left `purchase.confirm`, POS stock deduction, and adjustments untouched.
+- **Exact Files Changed / Created:**
+  - *Desktop C# (`SmartWeighing.Desktop`):*
+    - `Data/PurchaseBridgeMapper.cs`: added `ParseOpeningStockInput`, `ToStockMovementDto`, `ToStockBalanceDto`, and `ToOpeningStockResultDto`.
+    - `Data/InventoryBridgeDispatcher.cs` *(new)*: routes `inventory.postOpeningStock` (nested `openingStock` payload so per-RPC transport `requestId` stays separate from the idempotent `openingStock.requestId`, returning authoritative `productCurrentStock` from `ProductStore.Get`) and `inventory.listOpeningMovements` (filtered to `movement_type = 'opening'`).
+    - `MainWindow.xaml.cs`: dispatches `inventory.*` WebView2 messages through `HandleInventoryMessageAsync` → `InventoryBridgeDispatcher.Dispatch`.
+  - *Desktop C# Tests (`SmartWeighing.Desktop.Tests`):*
+    - `OpeningStockBridgeTests.cs` *(new)* & `Program.cs`: added 2 tests verifying decimal conversion, transport vs. opening `requestId` separation on idempotent retries, `CONFLICT_REQUEST_ID` rejection, non-numeric input rejection, and `'opening'`-only movement filtering.
+  - *Frontend (`SmartWeighing/smartweighing-ui`):*
+    - `src/features/inventory-control/types/openingStock.ts` *(new)*: opening-stock DTO, validation, and product contracts.
+    - `src/features/inventory-control/services/openingStockService.ts` *(new)*: `validateOpeningStockInput`, `normalizeOpeningStockPayload`, `isExpiredDate`, `mapOpeningBridgeError`, `createOpeningRequestId`, and `createDesktopOpeningStockService` (`callDotnet('inventory.postOpeningStock' | 'inventory.listOpeningMovements')`, blocking standalone browser writes).
+    - `src/features/inventory-control/OpeningStockPage.tsx` & `openingStock.css` *(new)*: product picker, physical stock/tracking summary strip, quantity, neutral pass-through `Unit cost` (pre-filled from `purchaseCost`), conditional batch/expiry inputs rendered only when enabled, past-expiry advisory note (without claiming POS sellability), required reason + optional source document/reference, retained `requestId` across uncertain failures, clear `CONFLICT_REQUEST_ID` recovery, in-flight submit lock, post-success balance/total-stock summary (`productCurrentStock`), and recent opening entries ledger view.
+    - `src/shell/pages/inventory.tsx` *(new)* & `src/shell/pages.tsx`: replaced `InventoryPage` placeholder with `InventoryShellPage` wired to `productService.listAll({ status: 'active' })`.
+    - `src/features/inventory-control/services/openingStockService.test.ts` *(new)*: 3 Vitest suites covering validation, bridge invocation/conflict mapping, browser-mode gating, conditional batch/expiry field rendering, neutral cost copy, and disabled controls outside desktop.
+    - `SmartWeighing.Desktop/wwwroot/*` refreshed via `npm run build:desktop`.
+  - `PROJECT_PROGRESS.md`.
+- **Verification Results (post-final-edit):**
+  - `npm test` (`vitest run`): **35 passed, 0 failed** across 5 test files (`calculations.test.ts`: 13, `purchaseService.test.ts`: 11, `mock-data.test.ts`: 4, `desktopStockMode.test.ts`: 4, `openingStockService.test.ts`: 3).
+  - `npm run lint` (`oxlint`): **0 errors** (`12` pre-existing warnings in other shell files; `0` new warnings).
+  - `npm run build:desktop` (`tsc -b && vite build` + sync to `SmartWeighing.Desktop/wwwroot`): **PASSED** (`574 ms`).
+  - `dotnet build IFC-/SmartWeighing/SmartWeighing.Desktop/SmartWeighing.Desktop.csproj -c Release --no-restore`: **PASSED** (`0 Error(s)`, `1 Warning(s)` pre-existing `NU1903`).
+  - `dotnet build IFC-/SmartWeighing/SmartWeighing.Desktop.Tests/SmartWeighing.Desktop.Tests.csproj -c Release --no-restore`: **PASSED** (`0 Error(s)`, `1 Warning(s)` pre-existing `NU1903`).
+  - `SmartWeighing.Desktop.Tests.exe` (sandboxed): `28 passed, 1 failed` — `HttpListener_RoundTripsAndHandlesPortConflictGracefully` failed solely due to sandbox port-binding restriction (`The handle is invalid`); all 28 non-socket tests passed.
+  - `SmartWeighing.Desktop.Tests.exe` (`BypassSandbox: true`, host): **29 passed, 0 failed**.
+- **Remaining Work:**
+  - Resolve store-wide GST/tax valuation basis for `unit_cost_paise` / `avg_unit_cost_paise` (`Section 21`).
+  - Wire `purchase.confirm` (`PurchaseStore.Confirm`) into the desktop Purchases UI (`MainWindow.xaml.cs`, `purchaseService.ts`, `ReceiptForm.tsx`).
+  - Surface distinguishable expired quantity alongside physical `currentStock` on Products, implement POS stock deduction (`pos-billing.tsx` / `sale.finalize`) excluding expired lots from FEFO sellable allocation, and implement adjustments/wastage/stock counts + role/auth enforcement.

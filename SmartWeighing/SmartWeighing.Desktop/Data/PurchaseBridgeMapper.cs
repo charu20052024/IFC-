@@ -125,6 +125,66 @@ public static class PurchaseBridgeMapper
         };
     }
 
+    public static OpeningStockInput ParseOpeningStockInput(JsonElement el)
+    {
+        if (el.ValueKind != JsonValueKind.Object)
+            throw new InvalidOperationException("Opening stock payload must be a JSON object.");
+
+        if (!el.TryGetProperty("quantity", out var qtyProp) || qtyProp.ValueKind != JsonValueKind.Number)
+            throw new InvalidOperationException("INVALID_QUANTITY:Opening quantity must be a valid number");
+
+        if (!el.TryGetProperty("unitCost", out var costProp) || costProp.ValueKind != JsonValueKind.Number)
+            throw new InvalidOperationException("INVALID_COST:Opening unit cost must be a valid number");
+
+        return new OpeningStockInput(
+            RequestId: GetStringOrEmpty(el, "requestId"),
+            ProductId: GetStringOrEmpty(el, "productId"),
+            QuantityMicros: PurchaseStore.QtyToMicros(qtyProp.GetDecimal()),
+            UnitCostPaise: PurchaseStore.RupeesToPaise(costProp.GetDecimal()),
+            Reason: GetStringOrEmpty(el, "reason"),
+            BatchNumber: GetStringOrEmpty(el, "batchNumber"),
+            ExpiryDate: GetStringOrEmpty(el, "expiryDate"),
+            SourceDocumentId: GetOptionalString(el, "sourceDocumentId"));
+    }
+
+    public static object ToStockMovementDto(StockMovementRecord m) => new
+    {
+        id = m.Id,
+        movementType = m.MovementType,
+        productId = m.ProductId,
+        productName = m.ProductName,
+        sku = m.Sku,
+        unit = m.Unit,
+        quantity = (decimal)m.SignedQtyMicros / PurchaseStore.QtyMicrosPerUnit,
+        batchNumber = m.BatchNumber,
+        expiryDate = m.ExpiryDate,
+        unitCost = (decimal)m.UnitCostPaise / 100m,
+        totalValue = (decimal)m.TotalValuePaise / 100m,
+        sourceType = m.SourceType,
+        sourceDocumentId = m.SourceDocumentId,
+        sourceLineId = m.SourceLineId,
+        reason = m.Reason,
+        createdAt = m.CreatedAt,
+    };
+
+    public static object ToStockBalanceDto(StockBalanceRecord b) => new
+    {
+        productId = b.ProductId,
+        batchNumber = b.BatchNumber,
+        expiryDate = b.ExpiryDate,
+        quantity = (decimal)b.QuantityMicros / PurchaseStore.QtyMicrosPerUnit,
+        avgUnitCost = (decimal)b.AvgUnitCostPaise / 100m,
+        updatedAt = b.UpdatedAt,
+    };
+
+    public static object ToOpeningStockResultDto(OpeningStockResult res, decimal productCurrentStock) => new
+    {
+        movement = ToStockMovementDto(res.Movement),
+        balance = ToStockBalanceDto(res.Balance),
+        alreadyPosted = res.AlreadyPosted,
+        productCurrentStock,
+    };
+
     private static string GetStringOrEmpty(JsonElement el, string name) =>
         el.TryGetProperty(name, out var prop) && prop.ValueKind == JsonValueKind.String
             ? prop.GetString() ?? string.Empty
