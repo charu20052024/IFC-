@@ -121,6 +121,7 @@ public static class PurchaseBridgeMapper
             createdAt = r.CreatedAt,
             updatedAt = r.UpdatedAt,
             cancelledAt = r.CancelledAt,
+            confirmedAt = r.ConfirmedAt,
         };
     }
 

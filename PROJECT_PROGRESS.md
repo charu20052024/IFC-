@@ -1,6 +1,6 @@
 # Project Progress
 
-**Last Updated:** 2026-12-08  
+**Last Updated:** 2026-12-09  
 **Repository Root:** `IFC-` (confirmed project root; no nested `weighpos/` directory)  
 **Blueprint Source of Truth:** [Growth_Enzyme_Weighing_Scale_Product_Blueprint.md](./Growth_Enzyme_Weighing_Scale_Product_Blueprint.md)
 
@@ -198,3 +198,89 @@
 - **Smallest Next Step:**
   - **Default V1 path (per Blueprint):** Implement **atomic purchase receipt confirmation (`received` status + `stock_movements` / `stock_balances` updates)** in desktop `PurchaseStore` / WebView2 bridge + `ReceiptForm` (while gating `LocalPurchaseApiServer` to `#if DEBUG` if retained for dev).
   - **If owner explicitly keeps dev-time browser/desktop sharing:** Enable Chrome remote debugging (`chrome://inspect/#remote-debugging`) and run one live side-by-side verification pass between `SmartWeighing.Desktop.exe` (`127.0.0.1:5174`) and `http://localhost:5173` before adding confirmation.
+
+---
+
+## 11. Atomic Receipt Confirmation & Inventory Ledger (`PurchaseStore`, `2026-12-08`)
+
+- **Summary of Implementation:** Implemented atomic draft-to-received receipt confirmation in `PurchaseStore.Confirm(string id)` backed by `stock_movements` and `stock_balances` inside a single `SqliteDatabase.Write` transaction (migration `003_purchases_confirmation_stock`).
+- **Blueprint Alignment (§6.2, §8.4, §9, §11):**
+  - Additive schema migration `003_purchases_confirmation_stock`: adds `confirmed_at TEXT` to `purchases` (checked via `PRAGMA table_info` so existing DBs preserve data), creates `stock_movements` (`signed_qty_micros <> 0`, integer paise cost/value snapshots, and `UNIQUE (movement_type, source_type, source_line_id)` preventing duplicate stock postings), and creates `stock_balances` keyed by `(product_id, batch_number, expiry_date)` with `quantity_micros >= 0` and weighted-average `avg_unit_cost_paise`.
+  - Native confirmation validation in `PurchaseStore.Confirm`: requires `'draft'` status (`INVALID_STATUS` on duplicate/cancelled confirmation), non-empty `supplier_invoice_no` (`INVALID_INVOICE_NO`), valid dates, `received_qty_micros > 0` (`INVALID_QUANTITY`), `discount_paise <= subtotal_paise` (`INVALID_DISCOUNT`), and non-empty valid `expiry_date` (`INVALID_EXPIRY_DATE`) when `products.data.expiryTracking` is `true`.
+  - Executes receipt status update (`status = 'received'`, `confirmed_at`), `'inbound'` `stock_movements` inserts (`source_type = 'purchase_receipt'`), and `stock_balances` upserts (`RoundDivHalfAwayFromZero` weighted-average cost) in one SQLite transaction with automatic rollback on failure.
+  - Added read queries `PurchaseStore.ListMovements(...)` and `PurchaseStore.ListBalances(...)` plus `confirmedAt` mapping in `PurchaseBridgeMapper.ToReceiptDto`.
+- **Files Modified:**
+  - `SmartWeighing/SmartWeighing.Desktop/Data/PurchaseStore.cs`
+  - `SmartWeighing/SmartWeighing.Desktop/Data/PurchaseBridgeMapper.cs`
+  - `SmartWeighing/SmartWeighing.Desktop.Tests/PurchaseStoreTests.cs`
+  - `SmartWeighing/SmartWeighing.Desktop.Tests/Program.cs`
+  - `PROJECT_PROGRESS.md`
+- **Verification Results (post-edit):**
+  - `dotnet build SmartWeighing/SmartWeighing.Desktop.Tests/SmartWeighing.Desktop.Tests.csproj -c Release --no-restore`: **PASSED** (`0 Error(s)`, `1 Warning(s)` pre-existing `NU1903`).
+  - `SmartWeighing.Desktop.Tests.exe` (Release): **18 passed, 0 failed** (including `Confirm_UpdatesStatusRecordsMovementsAndComputesWeightedAverageBalances`, `Confirm_RejectsDuplicateOrCancelledConfirmationWithoutDoublePosting`, `Confirm_RejectsInvalidDraftsWithoutPartialUpdates`, and `Confirm_RollsBackReceiptStatusAndEarlierMovements_WhenLaterSqlWriteFails`).
+  - `dotnet build SmartWeighing/SmartWeighing.Desktop.Tests/SmartWeighing.Desktop.Tests.csproj --no-restore` (Debug): **FAILED (`MSB3027`/`MSB3021`)** because an already-running `bin\Debug\net10.0-windows\SmartWeighing.Desktop.exe` process holds a file lock on the Debug executable.
+  - Frontend (`SmartWeighing/smartweighing-ui`, run before final C# test adjustment; no frontend files edited after): `vitest run` **28 passed, 0 failed**, `oxlint` **0 errors** (12 pre-existing warnings), `tsc -b && vite build` **PASSED**.
+- **Remaining Work & Clarifications Needed:**
+  - Wire `purchase.confirm` through `MainWindow.xaml.cs`, `createDesktopPurchaseService` (`supportsConfirmation: true` + `confirmReceipt`), and `ReceiptForm.tsx` UI.
+  - **Clarification — Weighted-average valuation basis (Blueprint §9 / §14):** Currently `avg_unit_cost_paise` weights `line.UnitCostPaise` by `received_qty_micros` (while `stock_movements.total_value_paise` records `line.LineTotalPaise`); confirm with accountant whether invoice-level discounts and GST (`exclusive` pre-tax vs ITC-ineligible tax-inclusive) should adjust `avg_unit_cost_paise`.
+  - **Clarification — Inventory consumption & UI sync:** Confirm how `Products` (`currentStock`) / `POS / Billing` will aggregate sellable quantity from `stock_balances` (e.g., expired batch exclusion) and whether `inventory.changed` WebView2 events should be emitted on `Confirm`.
+
+---
+
+## 12. Audit: Purchase Stock Integration with `ProductStore` & POS (`2026-12-08`)
+
+- **Current Stock Handling Trace:**
+  - **POS (`pos-billing.tsx`, `productTypes.ts`, `CheckoutDialog.tsx`):** `toPosProduct` strips `currentStock`, `openingStock`, `reorderThreshold`, and `expiryTracking`. Neither `ProductCatalogue`, `WeighInterface`, `BillingPanel`, nor `CheckoutDialog` reads, checks, or deducts stock; `handleCheckoutComplete` only clears `sessionStorage` cart state and increments a `sessionStorage` invoice sequence (`weighpos-invoice-seq`).
+  - **Catalog (`ProductStore.cs`, `ProductTable.tsx`, `ProductDetails.tsx`, `mock-data.ts`):** `ProductStore` stores `currentStock` only as a static JSON field inside `products.data` (initially from `SEED_PRODUCTS`). It never queries `stock_balances` and never writes `stock_movements`. `DashboardPage` shows static `'Low stock': '—'`.
+- **Blueprint Source of Truth & Rules (`Growth_Enzyme_Weighing_Scale_Product_Blueprint.md` §9, §11, §11.1, §12):**
+  - Append-only `stock_movements` ledger + transactionally updated `stock_balances` projection is the authoritative source of stock (`available = on-hand - reservations`; `quarantine`/damaged separate).
+  - Negative stock is blocked by default (`INSUFFICIENT_STOCK`) and enforced atomically in SQLite during `finalize-sale` (§11.1), unless manager-authorized override with reason/audit is configured.
+  - Batch/expiry and FIFO/FEFO picking apply to expiry-tracked products and are separate from weighted-average valuation. Draft carts do not deduct stock.
+- **Consistency Assessment:**
+  - `POS / Billing` itself is unaffected right now only because desktop sales checkout is not yet wired to SQLite.
+  - However, **`products.data.currentStock` and `stock_balances` are currently disconnected**: `PurchaseStore.Confirm` writes `stock_balances`, whereas `Products` displays static `products.data.currentStock` — meaning confirmed receipts do not update displayed product stock, and seeded mock quantities (e.g., `85` for Tomato) have no backing `stock_movements`.
+- **Open Decisions Requiring Store/Accountant Confirmation:**
+  - Whether expired batches (`expiry_date < business_date` for `expiryTracking` products) must be excluded from sellable `stock_balances` and blocked at POS checkout.
+  - Whether initial catalog `openingStock` / `currentStock` requires an explicit `'opening'` `stock_movements` workflow (instead of static JSON `currentStock`), and whether negative-stock override is allowed in V1.
+  - Confirm weighted-average cost basis (`avg_unit_cost_paise`: pre-tax vs GST-inclusive / discount-adjusted).
+- **Smallest Safe Next Step:**
+  1. Wire `purchase.confirm` across `MainWindow.xaml.cs` → `purchaseService.ts` → `ReceiptForm.tsx` so desktop users can confirm receipts into `stock_movements`/`stock_balances`.
+  2. Derive read-only product `currentStock` by querying `stock_balances` (aggregating `SUM(quantity_micros)` per `product_id` instead of dual-writing `products.data` JSON) so `Products` and `PurchaseStore.Confirm` read the same authoritative stock projection before implementing §11.1 `sale.finalize`.
+
+---
+
+## 13. Audit: Opening / Seeded Stock Representation & `currentStock` Projection (`2026-12-08`)
+
+- **Application Code Status:** **No application code modified** (Blueprint is silent on migrating pre-existing `products.data` JSON / `SEED_PRODUCTS` stock into the ledger).
+- **What the Blueprint Explicitly Defines (`Growth_Enzyme_Weighing_Scale_Product_Blueprint.md`):**
+  - **Operational opening stock (§4 L118, §9 L265–L266, §11 L359, §14 L422, §17 IN01):** New store/initial stock enters the append-only ledger via an `'opening'` (`Opening balance`) `stock_movements` entry (with unique source identity to prevent duplicates), updating `stock_balances` transactionally; Setup Wizard handles production opening stock separately from test/demo data (*"test vs production mode"*).
+- **Where the Blueprint Is Silent (Decisions Required Before Migration):**
+  1. **Existing `products.data` JSON / `SEED_PRODUCTS` backfill:** No rule exists for whether pre-existing `products.data.currentStock` or `openingStock` values (e.g., `SEED_PRODUCTS` Tomato `openingStock: 100`, `currentStock: 85` with zero transactions) should be migrated to `'opening'` `stock_movements`, skipped so balances start at `0`, or cleared for demo items.
+  2. **Cost & batch/expiry for any migrated opening balance:** `stock_balances` and `stock_movements` require `unit_cost_paise` / `avg_unit_cost_paise` and `(batch_number, expiry_date)`; the Blueprint does not specify whether legacy `products.data` rows should use `purchaseCost` or `0`, or how `expiryTracking = true` products without batch/expiry metadata should be backfilled.
+  3. **`ProductForm` / `BulkImportExport` write behavior:** Unclear whether creating/importing a product with `openingStock` / `currentStock` in desktop mode should post an audited `'opening'` `stock_movements` row or be removed in favor of a dedicated Setup Wizard / Opening Stock screen.
+- **Identified Smallest Safe Change (Blocked on Decisions Above):**
+  - Keep `stock_balances` updated solely by transactional `stock_movements` (never write back to `products.data.currentStock` JSON).
+  - Have `ProductStore.List()` / `Get()` compute `currentStock` read-only via `LEFT JOIN (SELECT product_id, COALESCE(SUM(quantity_micros), 0) AS total_micros FROM stock_balances GROUP BY product_id)` and drop static `currentStock` persistence from `products.data` once the opening-stock migration rule is confirmed.
+- **Files Modified:** `PROJECT_PROGRESS.md` only (no tests/builds required or re-run).
+
+---
+
+## 14. Opening Stock Decision & Next Implementation Step (`2026-12-09`)
+
+- **Application Code Status:** **No application code modified** (decision recording only; UI purchase confirmation and code changes deferred).
+- **Recorded Decision & Reason:**
+  - **Existing seeded/demo values in `products.data` (`currentStock` / `openingStock`) are NOT automatically migrated into `stock_movements`.**
+  - **Ledger stock starts at zero (`0`)** until posted via real transactional inventory movements (`PurchaseStore.Confirm` or an explicit opening-stock workflow).
+  - **Real opening stock must be entered through an explicit opening-stock workflow** (per Blueprint §4, §9, §11, and §14 *"opening stock, test vs production mode"*).
+  - **Reason:** Seeded/demo `products.data` numbers (e.g., Tomato `openingStock: 100`, `currentStock: 85`) have no backing transactions, cost basis, batch, or expiry metadata; promoting synthetic demo quantities into `stock_movements` would violate ledger integrity and risk polluting production accounting with test data.
+- **Impact on Seeded Products & `currentStock` Display:**
+  - Once `ProductStore` projects `currentStock` from `stock_balances`, previously seeded desktop products with no `stock_movements` will display `0` (`Low` if `reorderThreshold > 0`) instead of stale static `products.data.currentStock` numbers (`85`, `120`, etc.).
+  - Confirmed purchase receipts (`PurchaseStore.Confirm`) and future explicit `'opening'` ledger entries will be the sole drivers increasing displayed `currentStock`.
+  - Browser-only fallback (`mock-data.ts` when SQLite is absent) remains separate demo preview state.
+- **Remaining Decisions Needed Before Writing Opening-Stock Entry (`stock_movements` / `stock_balances`):**
+  1. **Batch number:** Whether opening-stock entry defaults `batch_number` to `''` for non-batched goods or requires/accepts an explicit batch identifier.
+  2. **Expiry date:** For `expiryTracking = true` products, whether opening-stock entry must require a valid `yyyy-MM-dd` `expiry_date` (matching receipt confirmation rules) and whether expired lots are excluded from sellable/displayed stock.
+  3. **Unit cost:** Whether `unit_cost_paise` on an `'opening'` movement defaults from the product's `purchaseCost`, requires explicit operator input, and updates `stock_balances.avg_unit_cost_paise` (and whether GST applies).
+  4. **`ProductForm` / `BulkImportExport` fields:** Whether editable `currentStock` / `openingStock` inputs on the Products form/CSV import are removed/made read-only in desktop mode or routed explicitly into the opening-stock ledger workflow (with role/reason capture).
+- **Next Implementation Step:**
+  - Update `ProductStore` (`List` / `Get` / `Save`) so `Products.currentStock` derives read-only from `stock_balances` (`SUM(quantity_micros)` per `product_id`, eliminating competing `products.data.currentStock` persistence), while preserving an explicit `'opening'` `stock_movements` path so real opening stock can be added cleanly in a subsequent slice once batch/expiry/cost rules are confirmed.

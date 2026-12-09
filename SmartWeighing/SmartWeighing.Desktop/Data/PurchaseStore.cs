@@ -81,7 +81,34 @@ public sealed record PurchaseReceiptRecord(
     long GrandTotalPaise,
     string CreatedAt,
     string UpdatedAt,
-    string? CancelledAt);
+    string? CancelledAt,
+    string? ConfirmedAt = null);
+
+public sealed record StockMovementRecord(
+    string Id,
+    string MovementType,
+    string ProductId,
+    string ProductName,
+    string Sku,
+    string Unit,
+    long SignedQtyMicros,
+    string BatchNumber,
+    string ExpiryDate,
+    long UnitCostPaise,
+    long TotalValuePaise,
+    string SourceType,
+    string SourceDocumentId,
+    string SourceLineId,
+    string Reason,
+    string CreatedAt);
+
+public sealed record StockBalanceRecord(
+    string ProductId,
+    string BatchNumber,
+    string ExpiryDate,
+    long QuantityMicros,
+    long AvgUnitCostPaise,
+    string UpdatedAt);
 
 public sealed record PurchaseFilter(
     string? Search = null,
@@ -91,10 +118,9 @@ public sealed record PurchaseFilter(
     string? DateTo = null);
 
 /// <summary>
-/// SQLite store for suppliers, purchase receipt headers, and purchase receipt lines.
+/// SQLite store for suppliers, purchase receipt headers/lines, and purchase confirmation stock updates.
 /// Uses exact integer paise (1 INR = 100 paise) and integer micro-units
 /// (1,000,000 = 1 base unit; milligrams when unit is kg).
-/// Draft-only slice: does not mark receipts as received or touch inventory.
 /// </summary>
 public sealed class PurchaseStore
 {
@@ -111,6 +137,7 @@ public sealed class PurchaseStore
         {
             EnsureSchema(_db.Connection);
             _db.RecordMigration("002_purchases_draft_schema");
+            _db.RecordMigration("003_purchases_confirmation_stock");
         }
     }
 
@@ -175,7 +202,8 @@ public sealed class PurchaseStore
               grand_total_paise   INTEGER NOT NULL DEFAULT 0 CHECK (grand_total_paise >= 0),
               created_at          TEXT NOT NULL,
               updated_at          TEXT NOT NULL,
-              cancelled_at        TEXT
+              cancelled_at        TEXT,
+              confirmed_at        TEXT
             );
             CREATE INDEX IF NOT EXISTS ix_purchases_supplier ON purchases(supplier_id);
             CREATE INDEX IF NOT EXISTS ix_purchases_status_date ON purchases(status, received_date);
@@ -200,8 +228,64 @@ public sealed class PurchaseStore
             );
             CREATE INDEX IF NOT EXISTS ix_purchase_lines_purchase ON purchase_lines(purchase_id);
             CREATE INDEX IF NOT EXISTS ix_purchase_lines_product ON purchase_lines(product_id);
+
+            CREATE TABLE IF NOT EXISTS stock_movements (
+              id                  TEXT PRIMARY KEY,
+              movement_type       TEXT NOT NULL CHECK (movement_type IN ('inbound', 'purchase-return', 'correction', 'sale', 'sale-return', 'wastage', 'adjustment', 'opening')),
+              product_id          TEXT NOT NULL REFERENCES products(id),
+              product_name        TEXT NOT NULL,
+              sku                 TEXT NOT NULL,
+              unit                TEXT NOT NULL,
+              signed_qty_micros   INTEGER NOT NULL CHECK (signed_qty_micros <> 0),
+              batch_number        TEXT NOT NULL DEFAULT '',
+              expiry_date         TEXT NOT NULL DEFAULT '',
+              unit_cost_paise     INTEGER NOT NULL DEFAULT 0 CHECK (unit_cost_paise >= 0),
+              total_value_paise   INTEGER NOT NULL DEFAULT 0,
+              source_type         TEXT NOT NULL,
+              source_document_id  TEXT NOT NULL,
+              source_line_id      TEXT NOT NULL,
+              reason              TEXT NOT NULL DEFAULT '',
+              created_at          TEXT NOT NULL,
+              UNIQUE (movement_type, source_type, source_line_id)
+            );
+            CREATE INDEX IF NOT EXISTS ix_stock_movements_product_date ON stock_movements(product_id, created_at);
+            CREATE INDEX IF NOT EXISTS ix_stock_movements_source ON stock_movements(source_document_id);
+
+            CREATE TABLE IF NOT EXISTS stock_balances (
+              product_id          TEXT NOT NULL REFERENCES products(id),
+              batch_number        TEXT NOT NULL DEFAULT '',
+              expiry_date         TEXT NOT NULL DEFAULT '',
+              quantity_micros     INTEGER NOT NULL DEFAULT 0 CHECK (quantity_micros >= 0),
+              avg_unit_cost_paise INTEGER NOT NULL DEFAULT 0 CHECK (avg_unit_cost_paise >= 0),
+              updated_at          TEXT NOT NULL,
+              PRIMARY KEY (product_id, batch_number, expiry_date)
+            );
+            CREATE INDEX IF NOT EXISTS ix_stock_balances_product ON stock_balances(product_id);
             """;
         cmd.ExecuteNonQuery();
+
+        EnsureColumnExists(conn, "purchases", "confirmed_at", "TEXT");
+    }
+
+    private static void EnsureColumnExists(
+        SqliteConnection conn,
+        string tableName,
+        string columnName,
+        string columnTypeSql)
+    {
+        using var check = conn.CreateCommand();
+        check.CommandText = $"PRAGMA table_info({tableName});";
+        using var r = check.ExecuteReader();
+        while (r.Read())
+        {
+            if (string.Equals(r.GetString(1), columnName, StringComparison.OrdinalIgnoreCase))
+                return;
+        }
+        r.Close();
+
+        using var alter = conn.CreateCommand();
+        alter.CommandText = $"ALTER TABLE {tableName} ADD COLUMN {columnName} {columnTypeSql};";
+        alter.ExecuteNonQuery();
     }
 
     public SupplierRecord SaveSupplier(SupplierInput input)
@@ -529,6 +613,182 @@ public sealed class PurchaseStore
         });
     }
 
+    /// <summary>
+    /// Atomically validates and confirms a draft purchase receipt: marks status as
+    /// 'received', appends 'inbound' stock_movements per line, and updates
+    /// stock_balances quantity and weighted-average cost in one transaction.
+    /// </summary>
+    public PurchaseReceiptRecord Confirm(string id)
+    {
+        if (string.IsNullOrWhiteSpace(id))
+            throw new InvalidOperationException("RECEIPT_NOT_FOUND");
+
+        var receiptId = id.Trim();
+        return _db.Write((conn, tx) =>
+        {
+            var receipt = ReadReceipt(conn, tx, receiptId)
+                ?? throw new InvalidOperationException("RECEIPT_NOT_FOUND");
+
+            if (!string.Equals(receipt.Status, "draft", StringComparison.Ordinal))
+                throw new InvalidOperationException(
+                    $"INVALID_STATUS:Only draft receipts can be confirmed (current status: {receipt.Status})");
+
+            ValidateConfirmation(conn, tx, receipt);
+
+            var now = DateTimeOffset.UtcNow.ToString("O");
+            using (var upd = conn.CreateCommand())
+            {
+                upd.Transaction = tx;
+                upd.CommandText =
+                    """
+                    UPDATE purchases
+                    SET status = 'received', confirmed_at = $now, updated_at = $now
+                    WHERE id = $id AND status = 'draft';
+                    """;
+                upd.Parameters.AddWithValue("$now", now);
+                upd.Parameters.AddWithValue("$id", receiptId);
+                var updatedRows = upd.ExecuteNonQuery();
+                if (updatedRows != 1)
+                    throw new InvalidOperationException("INVALID_STATUS:Receipt status changed concurrently");
+            }
+
+            foreach (var line in receipt.Items)
+            {
+                var movementId = "mov-" + Guid.NewGuid().ToString("N")[..12];
+                using (var insMov = conn.CreateCommand())
+                {
+                    insMov.Transaction = tx;
+                    insMov.CommandText =
+                        """
+                        INSERT INTO stock_movements (
+                          id, movement_type, product_id, product_name, sku, unit,
+                          signed_qty_micros, batch_number, expiry_date,
+                          unit_cost_paise, total_value_paise,
+                          source_type, source_document_id, source_line_id,
+                          reason, created_at
+                        ) VALUES (
+                          $id, 'inbound', $prodId, $prodName, $sku, $unit,
+                          $qty, $batch, $exp,
+                          $unitCost, $val,
+                          'purchase_receipt', $docId, $lineId,
+                          $reason, $created
+                        );
+                        """;
+                    insMov.Parameters.AddWithValue("$id", movementId);
+                    insMov.Parameters.AddWithValue("$prodId", line.ProductId);
+                    insMov.Parameters.AddWithValue("$prodName", line.ProductName);
+                    insMov.Parameters.AddWithValue("$sku", line.Sku);
+                    insMov.Parameters.AddWithValue("$unit", line.Unit);
+                    insMov.Parameters.AddWithValue("$qty", line.ReceivedQtyMicros);
+                    insMov.Parameters.AddWithValue("$batch", line.BatchNumber);
+                    insMov.Parameters.AddWithValue("$exp", line.ExpiryDate);
+                    insMov.Parameters.AddWithValue("$unitCost", line.UnitCostPaise);
+                    insMov.Parameters.AddWithValue("$val", line.LineTotalPaise);
+                    insMov.Parameters.AddWithValue("$docId", receipt.Id);
+                    insMov.Parameters.AddWithValue("$lineId", line.Id);
+                    insMov.Parameters.AddWithValue("$reason", $"Goods receipt {receipt.ReceiptNumber}");
+                    insMov.Parameters.AddWithValue("$created", now);
+                    insMov.ExecuteNonQuery();
+                }
+
+                UpsertStockBalance(conn, tx, line, now);
+            }
+
+            return ReadReceipt(conn, tx, receiptId)!;
+        });
+    }
+
+    public IReadOnlyList<StockMovementRecord> ListMovements(
+        string? productId = null,
+        string? sourceDocumentId = null) =>
+        _db.Read(conn =>
+        {
+            var conditions = new List<string>();
+            using var cmd = conn.CreateCommand();
+            if (!string.IsNullOrWhiteSpace(productId))
+            {
+                conditions.Add("product_id = $pid");
+                cmd.Parameters.AddWithValue("$pid", productId.Trim());
+            }
+            if (!string.IsNullOrWhiteSpace(sourceDocumentId))
+            {
+                conditions.Add("source_document_id = $docId");
+                cmd.Parameters.AddWithValue("$docId", sourceDocumentId.Trim());
+            }
+
+            var where = conditions.Count > 0 ? "WHERE " + string.Join(" AND ", conditions) : string.Empty;
+            cmd.CommandText =
+                $"""
+                SELECT
+                  id, movement_type, product_id, product_name, sku, unit,
+                  signed_qty_micros, batch_number, expiry_date,
+                  unit_cost_paise, total_value_paise,
+                  source_type, source_document_id, source_line_id,
+                  reason, created_at
+                FROM stock_movements
+                {where}
+                ORDER BY created_at ASC, rowid ASC;
+                """;
+
+            var list = new List<StockMovementRecord>();
+            using var r = cmd.ExecuteReader();
+            while (r.Read())
+            {
+                list.Add(new StockMovementRecord(
+                    r.GetString(0),
+                    r.GetString(1),
+                    r.GetString(2),
+                    r.GetString(3),
+                    r.GetString(4),
+                    r.GetString(5),
+                    r.GetInt64(6),
+                    r.GetString(7),
+                    r.GetString(8),
+                    r.GetInt64(9),
+                    r.GetInt64(10),
+                    r.GetString(11),
+                    r.GetString(12),
+                    r.GetString(13),
+                    r.GetString(14),
+                    r.GetString(15)));
+            }
+            return list;
+        });
+
+    public IReadOnlyList<StockBalanceRecord> ListBalances(string? productId = null) =>
+        _db.Read(conn =>
+        {
+            using var cmd = conn.CreateCommand();
+            var where = string.Empty;
+            if (!string.IsNullOrWhiteSpace(productId))
+            {
+                where = "WHERE product_id = $pid";
+                cmd.Parameters.AddWithValue("$pid", productId.Trim());
+            }
+
+            cmd.CommandText =
+                $"""
+                SELECT product_id, batch_number, expiry_date, quantity_micros, avg_unit_cost_paise, updated_at
+                FROM stock_balances
+                {where}
+                ORDER BY product_id ASC, batch_number ASC, expiry_date ASC;
+                """;
+
+            var list = new List<StockBalanceRecord>();
+            using var r = cmd.ExecuteReader();
+            while (r.Read())
+            {
+                list.Add(new StockBalanceRecord(
+                    r.GetString(0),
+                    r.GetString(1),
+                    r.GetString(2),
+                    r.GetInt64(3),
+                    r.GetInt64(4),
+                    r.GetString(5)));
+            }
+            return list;
+        });
+
     public PurchaseReceiptRecord? Get(string id)
     {
         if (string.IsNullOrWhiteSpace(id)) return null;
@@ -634,6 +894,134 @@ public sealed class PurchaseStore
             if (!string.IsNullOrWhiteSpace(line.ExpiryDate) && !IsValidDate(line.ExpiryDate))
                 throw new InvalidOperationException($"INVALID_EXPIRY_DATE:Line {i + 1} expiry date is invalid");
         }
+    }
+
+    private static void ValidateConfirmation(
+        SqliteConnection conn,
+        SqliteTransaction tx,
+        PurchaseReceiptRecord receipt)
+    {
+        if (string.IsNullOrWhiteSpace(receipt.SupplierInvoiceNo))
+            throw new InvalidOperationException("INVALID_INVOICE_NO:Supplier invoice number is required to confirm");
+
+        if (!IsValidDate(receipt.InvoiceDate) || !IsValidDate(receipt.ReceivedDate))
+            throw new InvalidOperationException("INVALID_DATE:Invoice and received dates are required");
+
+        if (receipt.Items.Count == 0)
+            throw new InvalidOperationException("EMPTY_ITEMS:Add at least one product line");
+
+        if (receipt.DiscountPaise < 0)
+            throw new InvalidOperationException("NEGATIVE_DISCOUNT:Discount cannot be negative");
+
+        if (receipt.DiscountPaise > receipt.SubtotalPaise)
+            throw new InvalidOperationException("INVALID_DISCOUNT:Discount cannot exceed receipt subtotal");
+
+        for (var i = 0; i < receipt.Items.Count; i++)
+        {
+            var line = receipt.Items[i];
+            if (line.ReceivedQtyMicros <= 0)
+                throw new InvalidOperationException(
+                    $"INVALID_QUANTITY:Line {i + 1}: received quantity must be greater than 0");
+
+            var expiryTracking = ReadProductExpiryTracking(conn, tx, line.ProductId);
+            if (expiryTracking && string.IsNullOrWhiteSpace(line.ExpiryDate))
+                throw new InvalidOperationException(
+                    $"INVALID_EXPIRY_DATE:Line {i + 1}: expiry date is required for this product");
+
+            if (!string.IsNullOrWhiteSpace(line.ExpiryDate) && !IsValidDate(line.ExpiryDate))
+                throw new InvalidOperationException(
+                    $"INVALID_EXPIRY_DATE:Line {i + 1}: expiry date is invalid");
+        }
+    }
+
+    private static bool ReadProductExpiryTracking(
+        SqliteConnection conn,
+        SqliteTransaction tx,
+        string productId)
+    {
+        using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = "SELECT data FROM products WHERE id = $id;";
+        cmd.Parameters.AddWithValue("$id", productId);
+        var dataJson = cmd.ExecuteScalar() as string
+            ?? throw new InvalidOperationException($"PRODUCT_NOT_FOUND:{productId}");
+
+        try
+        {
+            if (JsonNode.Parse(dataJson) is JsonObject obj &&
+                obj["expiryTracking"] is JsonValue val &&
+                val.TryGetValue<bool>(out var tracked))
+            {
+                return tracked;
+            }
+        }
+        catch
+        {
+            // Default to false when product JSON lacks expiryTracking.
+        }
+        return false;
+    }
+
+    private static void UpsertStockBalance(
+        SqliteConnection conn,
+        SqliteTransaction tx,
+        PurchaseLineRecord line,
+        string now)
+    {
+        long oldQtyMicros = 0;
+        long oldAvgCostPaise = 0;
+
+        using (var get = conn.CreateCommand())
+        {
+            get.Transaction = tx;
+            get.CommandText =
+                """
+                SELECT quantity_micros, avg_unit_cost_paise
+                FROM stock_balances
+                WHERE product_id = $pid AND batch_number = $batch AND expiry_date = $exp;
+                """;
+            get.Parameters.AddWithValue("$pid", line.ProductId);
+            get.Parameters.AddWithValue("$batch", line.BatchNumber);
+            get.Parameters.AddWithValue("$exp", line.ExpiryDate);
+            using var r = get.ExecuteReader();
+            if (r.Read())
+            {
+                oldQtyMicros = r.GetInt64(0);
+                oldAvgCostPaise = r.GetInt64(1);
+            }
+        }
+
+        var newQtyMicros = checked(oldQtyMicros + line.ReceivedQtyMicros);
+        var weightedNumerator =
+            (BigInteger)oldQtyMicros * oldAvgCostPaise +
+            (BigInteger)line.ReceivedQtyMicros * line.UnitCostPaise;
+        var newAvgCostPaise = newQtyMicros > 0
+            ? RoundDivHalfAwayFromZero(weightedNumerator, newQtyMicros)
+            : 0L;
+
+        using var upsert = conn.CreateCommand();
+        upsert.Transaction = tx;
+        upsert.CommandText =
+            """
+            INSERT INTO stock_balances (
+              product_id, batch_number, expiry_date,
+              quantity_micros, avg_unit_cost_paise, updated_at
+            ) VALUES (
+              $pid, $batch, $exp,
+              $qty, $avg, $now
+            )
+            ON CONFLICT(product_id, batch_number, expiry_date) DO UPDATE SET
+              quantity_micros = $qty,
+              avg_unit_cost_paise = $avg,
+              updated_at = $now;
+            """;
+        upsert.Parameters.AddWithValue("$pid", line.ProductId);
+        upsert.Parameters.AddWithValue("$batch", line.BatchNumber);
+        upsert.Parameters.AddWithValue("$exp", line.ExpiryDate);
+        upsert.Parameters.AddWithValue("$qty", newQtyMicros);
+        upsert.Parameters.AddWithValue("$avg", newAvgCostPaise);
+        upsert.Parameters.AddWithValue("$now", now);
+        upsert.ExecuteNonQuery();
     }
 
     private static bool IsValidDate(string? value) =>
@@ -804,7 +1192,7 @@ public sealed class PurchaseStore
               p.invoice_date, p.received_date, p.purchase_order_ref, p.notes,
               p.tax_mode, p.discount_paise, p.status,
               p.subtotal_paise, p.tax_total_paise, p.grand_total_paise,
-              p.created_at, p.updated_at, p.cancelled_at
+              p.created_at, p.updated_at, p.cancelled_at, p.confirmed_at
             FROM purchases p
             JOIN suppliers s ON s.id = p.supplier_id
             WHERE p.id = $id;
@@ -831,6 +1219,7 @@ public sealed class PurchaseStore
         var created = r.GetString(15);
         var updated = r.GetString(16);
         var cancelled = r.IsDBNull(17) ? null : r.GetString(17);
+        var confirmed = r.IsDBNull(18) ? null : r.GetString(18);
         r.Close();
 
         var lines = new List<PurchaseLineRecord>();
@@ -869,7 +1258,7 @@ public sealed class PurchaseStore
 
         return new PurchaseReceiptRecord(
             recId, number, supId, supName, invNo, invDate, recDate, poRef, notes,
-            taxMode, disc, status, lines, sub, taxTot, grand, created, updated, cancelled);
+            taxMode, disc, status, lines, sub, taxTot, grand, created, updated, cancelled, confirmed);
     }
 
     private static void BindSupplier(
