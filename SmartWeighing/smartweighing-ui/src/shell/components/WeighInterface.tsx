@@ -32,6 +32,8 @@ import type { Product } from './productTypes'
 
 export interface WeighInterfaceProps {
   product: Product
+  alreadyInCartQty?: number
+  enforceStock?: boolean
   onAdd: (product: Product, weightKg: number) => void
   onClose: () => void
 }
@@ -42,7 +44,13 @@ const DEFAULT_INCREMENT: IncrementGrams = 100
 const createInitialReading = (): ScaleReading =>
   normalizeReading(INITIAL_GROSS_KG, INITIAL_TARE_KG)
 
-const WeighInterface = ({ product, onAdd, onClose }: WeighInterfaceProps) => {
+const WeighInterface = ({
+  product,
+  alreadyInCartQty = 0,
+  enforceStock = true,
+  onAdd,
+  onClose,
+}: WeighInterfaceProps) => {
   const [reading, setReading] = useState<ScaleReading>(createInitialReading)
   const [incrementGrams, setIncrementGrams] =
     useState<IncrementGrams>(DEFAULT_INCREMENT)
@@ -53,10 +61,19 @@ const WeighInterface = ({ product, onAdd, onClose }: WeighInterfaceProps) => {
   productRef.current = product
 
   const netWeightKg = reading.netWeightKg
+  const effectiveUnitPrice =
+    product.sellMode !== 'prepack' && product.pricingBaseQty && product.pricingBaseQty > 0
+      ? product.price / product.pricingBaseQty
+      : product.price
   const lineTotal = useMemo(
-    () => computeLineAmount(netWeightKg, product.price),
-    [netWeightKg, product.price]
+    () => computeLineAmount(netWeightKg, effectiveUnitPrice),
+    [netWeightKg, effectiveUnitPrice]
   )
+  const sellableStock = Math.max(0, product.sellableStock ?? product.currentStock ?? 0)
+  const expiredStock = Math.max(0, product.expiredStock ?? 0)
+  const remainingSellable = Math.max(0, Math.round((sellableStock - alreadyInCartQty) * 1000) / 1000)
+  const stockBlocked =
+    enforceStock && (remainingSellable <= 0 || netWeightKg > remainingSellable)
 
   const flashStatus = useCallback((message: string) => {
     setStatusMessage(message)
@@ -157,9 +174,17 @@ const WeighInterface = ({ product, onAdd, onClose }: WeighInterfaceProps) => {
       flashStatus('Set a simulated weight greater than zero')
       return
     }
+    if (enforceStock && net > remainingSellable) {
+      flashStatus(
+        remainingSellable <= 0
+          ? 'No non-expired stock remaining for this product'
+          : `Only ${remainingSellable.toFixed(3)} ${product.unit} non-expired stock remaining`
+      )
+      return
+    }
     onAdd(productRef.current, net)
     onClose()
-  }, [reading.grossWeightKg, reading.tareKg, onAdd, onClose, flashStatus])
+  }, [reading.grossWeightKg, reading.tareKg, enforceStock, remainingSellable, product.unit, onAdd, onClose, flashStatus])
 
   const handleKeyDown = useCallback(
     (e: KeyboardEvent) => {
@@ -252,14 +277,39 @@ const WeighInterface = ({ product, onAdd, onClose }: WeighInterfaceProps) => {
                 {formatCurrency(lineTotal)}
               </span>
             </div>
+            <div className="weigh-total__row">
+              <span className="weigh-total__label">Sellable stock</span>
+              <span className="weigh-total__value">
+                {remainingSellable.toFixed(3)} {product.unit}
+                {alreadyInCartQty > 0 ? ` (${alreadyInCartQty.toFixed(3)} in cart)` : ''}
+              </span>
+            </div>
+            {expiredStock > 0 && (
+              <div className="weigh-total__row">
+                <span className="weigh-total__label">Expired excluded</span>
+                <span className="weigh-total__value weigh-total__value--warn">
+                  {expiredStock.toFixed(3)} {product.unit}
+                </span>
+              </div>
+            )}
             <p className="weigh-total__formula">
               ({Math.round(netWeightKg * 1000)} g ÷ 1000) ×{' '}
-              {formatCurrency(product.price)} = {formatCurrency(lineTotal)}
+              {formatCurrency(effectiveUnitPrice)} = {formatCurrency(lineTotal)}
             </p>
-            {netWeightKg > 0 && (
-              <span className="weigh-total__ready" role="status">
-                Weight ready · simulated
+            {stockBlocked ? (
+              <span className="weigh-error" role="alert">
+                {remainingSellable <= 0
+                  ? expiredStock > 0
+                    ? `No sellable stock (${expiredStock.toFixed(3)} ${product.unit} expired)`
+                    : 'No non-expired sellable stock available'
+                  : `Requested ${netWeightKg.toFixed(3)} ${product.unit} exceeds remaining ${remainingSellable.toFixed(3)} ${product.unit}`}
               </span>
+            ) : (
+              netWeightKg > 0 && (
+                <span className="weigh-total__ready" role="status">
+                  Weight ready · simulated
+                </span>
+              )
             )}
           </div>
 
@@ -280,9 +330,9 @@ const WeighInterface = ({ product, onAdd, onClose }: WeighInterfaceProps) => {
           </Button>
           <Button
             type="button"
-            variant={netWeightKg > 0 ? 'success' : 'primary'}
+            variant={netWeightKg > 0 && !stockBlocked ? 'success' : 'primary'}
             size="md"
-            disabled={netWeightKg <= 0}
+            disabled={netWeightKg <= 0 || stockBlocked}
             onClick={handleAdd}
           >
             Add to bill · {formatCurrency(lineTotal)}

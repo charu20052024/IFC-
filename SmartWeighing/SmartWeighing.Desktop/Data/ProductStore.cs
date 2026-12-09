@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.IO;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -51,19 +52,24 @@ public sealed class ProductStore : IDisposable
     private readonly string _dbPath;
     private readonly SqliteConnection _keepAlive;
     private readonly object _gate;
+    private readonly Func<DateOnly> _todayProvider;
 
     public ProductStore()
         : this(new SqliteDatabase(), ownsDatabase: true)
     {
     }
 
-    public ProductStore(SqliteDatabase db, bool ownsDatabase = false)
+    public ProductStore(
+        SqliteDatabase db,
+        bool ownsDatabase = false,
+        Func<DateOnly>? todayProvider = null)
     {
         _db = db ?? throw new ArgumentNullException(nameof(db));
         _ownsDatabase = ownsDatabase;
         _dbPath = db.DatabasePath;
         _keepAlive = db.Connection;
         _gate = db.Gate;
+        _todayProvider = todayProvider ?? (() => DateOnly.FromDateTime(DateTime.Now));
 
         lock (_gate)
         {
@@ -173,25 +179,39 @@ public sealed class ProductStore : IDisposable
     {
         lock (_gate)
         {
+            var today = _todayProvider().ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
             var result = new List<JsonObject>();
             using var cmd = _keepAlive.CreateCommand();
             cmd.CommandText =
                 """
-                SELECT p.data, COALESCE(SUM(sb.quantity_micros), 0)
+                SELECT
+                  p.data,
+                  COALESCE(SUM(sb.quantity_micros), 0) AS total_micros,
+                  COALESCE(SUM(CASE
+                    WHEN sb.quantity_micros > 0 AND (sb.expiry_date = '' OR (length(sb.expiry_date) = 10 AND sb.expiry_date >= $today))
+                    THEN sb.quantity_micros ELSE 0 END), 0) AS sellable_micros,
+                  COALESCE(SUM(CASE
+                    WHEN sb.quantity_micros > 0 AND sb.expiry_date <> '' AND (length(sb.expiry_date) <> 10 OR sb.expiry_date < $today)
+                    THEN sb.quantity_micros ELSE 0 END), 0) AS expired_micros
                 FROM products p
                 LEFT JOIN stock_balances sb ON sb.product_id = p.id
                 GROUP BY p.id, p.data, p.name_en
                 ORDER BY p.name_en COLLATE NOCASE;
                 """;
+            cmd.Parameters.AddWithValue("$today", today);
             using var reader = cmd.ExecuteReader();
             while (reader.Read())
             {
                 var json = reader.GetString(0);
                 var totalMicros = reader.GetInt64(1);
+                var sellableMicros = reader.GetInt64(2);
+                var expiredMicros = reader.GetInt64(3);
                 var node = JsonNode.Parse(json) as JsonObject;
                 if (node is not null)
                 {
                     node["currentStock"] = MicrosToStockDecimal(totalMicros);
+                    node["sellableStock"] = MicrosToStockDecimal(sellableMicros);
+                    node["expiredStock"] = MicrosToStockDecimal(expiredMicros);
                     result.Add(node);
                 }
             }
@@ -203,24 +223,40 @@ public sealed class ProductStore : IDisposable
     {
         lock (_gate)
         {
+            var today = _todayProvider().ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
             using var cmd = _keepAlive.CreateCommand();
             cmd.CommandText =
                 """
-                SELECT p.data, COALESCE(SUM(sb.quantity_micros), 0)
+                SELECT
+                  p.data,
+                  COALESCE(SUM(sb.quantity_micros), 0) AS total_micros,
+                  COALESCE(SUM(CASE
+                    WHEN sb.quantity_micros > 0 AND (sb.expiry_date = '' OR (length(sb.expiry_date) = 10 AND sb.expiry_date >= $today))
+                    THEN sb.quantity_micros ELSE 0 END), 0) AS sellable_micros,
+                  COALESCE(SUM(CASE
+                    WHEN sb.quantity_micros > 0 AND sb.expiry_date <> '' AND (length(sb.expiry_date) <> 10 OR sb.expiry_date < $today)
+                    THEN sb.quantity_micros ELSE 0 END), 0) AS expired_micros
                 FROM products p
                 LEFT JOIN stock_balances sb ON sb.product_id = p.id
                 WHERE p.id = $id
                 GROUP BY p.id, p.data;
                 """;
             cmd.Parameters.AddWithValue("$id", id);
+            cmd.Parameters.AddWithValue("$today", today);
             using var reader = cmd.ExecuteReader();
             if (!reader.Read()) return null;
 
             var json = reader.GetString(0);
             var totalMicros = reader.GetInt64(1);
+            var sellableMicros = reader.GetInt64(2);
+            var expiredMicros = reader.GetInt64(3);
             var node = JsonNode.Parse(json) as JsonObject;
             if (node is not null)
+            {
                 node["currentStock"] = MicrosToStockDecimal(totalMicros);
+                node["sellableStock"] = MicrosToStockDecimal(sellableMicros);
+                node["expiredStock"] = MicrosToStockDecimal(expiredMicros);
+            }
             return node;
         }
     }
@@ -228,13 +264,32 @@ public sealed class ProductStore : IDisposable
     private static decimal MicrosToStockDecimal(long totalMicros) =>
         (decimal)totalMicros / PurchaseStore.QtyMicrosPerUnit;
 
-    private static long ReadProductStockMicros(SqliteConnection conn, SqliteTransaction? tx, string productId)
+    private (long TotalMicros, long SellableMicros, long ExpiredMicros) ReadProductStockSummary(
+        SqliteConnection conn,
+        SqliteTransaction? tx,
+        string productId)
     {
+        var today = _todayProvider().ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
         using var cmd = conn.CreateCommand();
         if (tx is not null) cmd.Transaction = tx;
-        cmd.CommandText = "SELECT COALESCE(SUM(quantity_micros), 0) FROM stock_balances WHERE product_id = $id;";
+        cmd.CommandText =
+            """
+            SELECT
+              COALESCE(SUM(quantity_micros), 0) AS total_micros,
+              COALESCE(SUM(CASE
+                WHEN quantity_micros > 0 AND (expiry_date = '' OR (length(expiry_date) = 10 AND expiry_date >= $today))
+                THEN quantity_micros ELSE 0 END), 0) AS sellable_micros,
+              COALESCE(SUM(CASE
+                WHEN quantity_micros > 0 AND expiry_date <> '' AND (length(expiry_date) <> 10 OR expiry_date < $today)
+                THEN quantity_micros ELSE 0 END), 0) AS expired_micros
+            FROM stock_balances
+            WHERE product_id = $id;
+            """;
         cmd.Parameters.AddWithValue("$id", productId);
-        return Convert.ToInt64(cmd.ExecuteScalar());
+        cmd.Parameters.AddWithValue("$today", today);
+        using var r = cmd.ExecuteReader();
+        if (!r.Read()) return (0L, 0L, 0L);
+        return (r.GetInt64(0), r.GetInt64(1), r.GetInt64(2));
     }
 
     public sealed record Conflicts(bool Sku, bool Plu, IReadOnlyList<string> Barcodes);
@@ -389,7 +444,7 @@ public sealed class ProductStore : IDisposable
         var category = product["category"]?.GetValue<string>()?.Trim() ?? string.Empty;
         var sellMode = product["sellMode"]?.GetValue<string>() ?? "weight";
         var isActive = product["isActive"]?.GetValue<bool>() ?? true;
-        var price = product["sellingPrice"]?.GetValue<double>() ?? 0;
+        var price = ReadDouble(product["sellingPrice"]);
 
         var sku = product["sku"]?.GetValue<string>()?.Trim() ?? string.Empty;
         var plu = product["plu"]?.GetValue<string>()?.Trim() ?? string.Empty;
@@ -463,7 +518,9 @@ public sealed class ProductStore : IDisposable
         }
 
         // Allocate codes + insert under one immediate transaction (concurrency-safe).
-        long projectedStockMicros = 0;
+        long totalStockMicros = 0;
+        long sellableStockMicros = 0;
+        long expiredStockMicros = 0;
         lock (_gate)
         {
             using var tx = _keepAlive.BeginTransaction();
@@ -536,6 +593,8 @@ public sealed class ProductStore : IDisposable
                     product.Remove("skuAuto");
                     product.Remove("pluAuto");
                     product.Remove("currentStock");
+                    product.Remove("sellableStock");
+                    product.Remove("expiredStock");
 
                     var dataJson = product.ToJsonString(JsonOpts);
 
@@ -585,6 +644,8 @@ public sealed class ProductStore : IDisposable
                     product.Remove("skuAuto");
                     product.Remove("pluAuto");
                     product.Remove("currentStock");
+                    product.Remove("sellableStock");
+                    product.Remove("expiredStock");
 
                     var dataJson = product.ToJsonString(JsonOpts);
 
@@ -634,7 +695,8 @@ public sealed class ProductStore : IDisposable
                     ins.ExecuteNonQuery();
                 }
 
-                projectedStockMicros = ReadProductStockMicros(_keepAlive, tx, id!);
+                (totalStockMicros, sellableStockMicros, expiredStockMicros) =
+                    ReadProductStockSummary(_keepAlive, tx, id!);
                 tx.Commit();
             }
             catch
@@ -644,12 +706,14 @@ public sealed class ProductStore : IDisposable
             }
         }
 
-        // Strip helper flags from the returned document and attach ledger-derived currentStock.
+        // Strip helper flags from the returned document and attach ledger-derived stock counts.
         product.Remove("skuAuto");
         product.Remove("pluAuto");
         product["sku"] = sku;
         product["plu"] = plu;
-        product["currentStock"] = MicrosToStockDecimal(projectedStockMicros);
+        product["currentStock"] = MicrosToStockDecimal(totalStockMicros);
+        product["sellableStock"] = MicrosToStockDecimal(sellableStockMicros);
+        product["expiredStock"] = MicrosToStockDecimal(expiredStockMicros);
         return product;
     }
 
@@ -711,10 +775,21 @@ public sealed class ProductStore : IDisposable
         cmd.Parameters.AddWithValue("$cat", product["category"]?.GetValue<string>() ?? "");
         cmd.Parameters.AddWithValue("$mode", product["sellMode"]?.GetValue<string>() ?? "weight");
         cmd.Parameters.AddWithValue("$active", (product["isActive"]?.GetValue<bool>() ?? true) ? 1 : 0);
-        cmd.Parameters.AddWithValue("$price", product["sellingPrice"]?.GetValue<double>() ?? 0);
+        cmd.Parameters.AddWithValue("$price", ReadDouble(product["sellingPrice"]));
         cmd.Parameters.AddWithValue("$data", dataJson);
         cmd.Parameters.AddWithValue("$created", product["createdAt"]?.GetValue<string>() ?? now);
         cmd.Parameters.AddWithValue("$updated", now);
+    }
+
+    private static double ReadDouble(JsonNode? node, double fallback = 0d)
+    {
+        if (node is JsonValue v)
+        {
+            if (v.TryGetValue<double>(out var d)) return d;
+            if (v.TryGetValue<decimal>(out var dec)) return (double)dec;
+            if (v.TryGetValue<long>(out var l)) return l;
+        }
+        return fallback;
     }
 
     private SqliteCommand GetCommand(string text)

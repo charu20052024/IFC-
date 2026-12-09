@@ -195,4 +195,40 @@ public sealed class ProductStoreTests : IDisposable
 
         AssertEqual(4m, products.Get(legacyId)!["currentStock"]!.GetValue<decimal>(), "Legacy product reflects confirmed receipt stock");
     }
+
+    public void ListAndGet_DistinguishSellableAndExpiredStockWhilePreservingPhysicalTotal()
+    {
+        var fixedToday = new DateOnly(2026, 12, 9);
+        using var db = new SqliteDatabase(_dbPath);
+        var products = new ProductStore(db, todayProvider: () => fixedToday);
+        var purchases = new PurchaseStore(db);
+
+        var created = products.Save(new JsonObject
+        {
+            ["nameEn"] = "Curd",
+            ["shortLabel"] = "CURD",
+            ["category"] = "Dairy",
+            ["sellMode"] = "weight",
+            ["unit"] = "kg",
+            ["sellingPrice"] = 80.0,
+            ["expiryTracking"] = true,
+            ["isActive"] = true,
+            ["skuAuto"] = true,
+            ["pluAuto"] = true,
+        });
+        var id = created["id"]!.GetValue<string>();
+
+        purchases.PostOpeningStock(new OpeningStockInput("exp-lot", id, 2_000_000, 4_000, "Expired count", "B-OLD", "2026-12-01"));
+        purchases.PostOpeningStock(new OpeningStockInput("ok-lot", id, 1_500_000, 4_200, "Fresh count", "B-NEW", "2026-12-15"));
+
+        var fetched = products.Get(id)!;
+        AssertEqual(3.5m, fetched["currentStock"]!.GetValue<decimal>(), "currentStock stays physical on-hand total");
+        AssertEqual(1.5m, fetched["sellableStock"]!.GetValue<decimal>(), "sellableStock excludes expired stock");
+        AssertEqual(2.0m, fetched["expiredStock"]!.GetValue<decimal>(), "expiredStock isolates expired lot");
+
+        var listed = products.List();
+        AssertEqual(3.5m, listed[0]["currentStock"]!.GetValue<decimal>(), "List physical stock matches");
+        AssertEqual(1.5m, listed[0]["sellableStock"]!.GetValue<decimal>(), "List sellable stock matches");
+        AssertEqual(2.0m, listed[0]["expiredStock"]!.GetValue<decimal>(), "List expired stock matches");
+    }
 }

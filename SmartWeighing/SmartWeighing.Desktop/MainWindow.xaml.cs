@@ -22,6 +22,7 @@ public partial class MainWindow : Window
     private SqliteDatabase? _db;
     private ProductStore? _products;
     private PurchaseStore? _purchases;
+    private SaleStore? _sales;
     private LocalPurchaseApiServer? _localApiServer;
 
     public MainWindow()
@@ -36,7 +37,8 @@ public partial class MainWindow : Window
     {
         var server = new LocalPurchaseApiServer(
             listProducts: () => Db.Read(_ => Products.List()),
-            getPurchases: () => Purchases);
+            getPurchases: () => Purchases,
+            getSales: () => Sales);
 
         try
         {
@@ -104,6 +106,18 @@ public partial class MainWindow : Window
             {
                 _ = Products;
                 return _purchases ??= new PurchaseStore(Db);
+            }
+        }
+    }
+
+    private SaleStore Sales
+    {
+        get
+        {
+            lock (_storeLock)
+            {
+                _ = Purchases;
+                return _sales ??= new SaleStore(Db);
             }
         }
     }
@@ -203,6 +217,9 @@ public partial class MainWindow : Window
                     break;
                 case var t when t.StartsWith("inventory.", StringComparison.Ordinal):
                     await HandleInventoryMessageAsync(t, message.Payload);
+                    break;
+                case var t when t.StartsWith("pos.", StringComparison.Ordinal):
+                    await HandlePosMessageAsync(t, message.Payload);
                     break;
                 default:
                     await ReportBridgeErrorAsync(
@@ -371,6 +388,13 @@ public partial class MainWindow : Window
                     var cancelled = Purchases.CancelDraft(id);
                     return new { receipt = PurchaseBridgeMapper.ToReceiptDto(cancelled) };
                 }),
+                "purchase.confirm" => await Task.Run(() =>
+                {
+                    var id = payload.GetProperty("id").GetString()
+                        ?? throw new InvalidOperationException("RECEIPT_NOT_FOUND");
+                    var confirmed = Purchases.Confirm(id);
+                    return new { receipt = PurchaseBridgeMapper.ToReceiptDto(confirmed) };
+                }),
                 _ => throw new InvalidOperationException($"Unknown method {type}"),
             };
 
@@ -405,6 +429,38 @@ public partial class MainWindow : Window
 
             var data = await Task.Run(() =>
                 InventoryBridgeDispatcher.Dispatch(type, payload, Products, Purchases));
+
+            await SendToFrontendAsync(new
+            {
+                type = "bridge.result",
+                payload = new { requestId, ok = true, data },
+            });
+        }
+        catch (Exception ex)
+        {
+            Debug.WriteLine($"[POS] {type} failed: {ex.Message}");
+            await SendToFrontendAsync(new
+            {
+                type = "bridge.result",
+                payload = new { requestId, ok = false, error = ex.Message },
+            });
+        }
+    }
+
+    private async Task HandlePosMessageAsync(string type, JsonElement payload)
+    {
+        string? requestId = null;
+        try
+        {
+            if (payload.ValueKind != JsonValueKind.Object)
+                throw new InvalidOperationException("Message payload must be a JSON object.");
+
+            requestId = payload.TryGetProperty("requestId", out var rid) && rid.ValueKind == JsonValueKind.String
+                ? rid.GetString()
+                : null;
+
+            var data = await Task.Run(() =>
+                PosBridgeDispatcher.Dispatch(type, payload, Products, Sales));
 
             await SendToFrontendAsync(new
             {

@@ -11,6 +11,8 @@ export interface OpeningStockProductInfo {
   unit: string
   purchaseCost: number
   currentStock: number
+  sellableStock?: number
+  expiredStock?: number
   batchTracking: boolean
   expiryTracking: boolean
 }
@@ -59,6 +61,8 @@ export interface OpeningStockPostResult {
   balance: OpeningStockBalanceDto
   alreadyPosted: boolean
   productCurrentStock: number
+  productSellableStock?: number
+  productExpiredStock?: number
 }
 
 export interface OpeningStockValidation {

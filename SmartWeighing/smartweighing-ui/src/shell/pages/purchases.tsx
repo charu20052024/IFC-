@@ -15,7 +15,7 @@ import {
   type PurchaseService,
 } from '../../features/purchases/services/purchaseService'
 import { isDesktop } from '../../webview'
-import { productService } from '../products/mock-data'
+import { invalidateDesktopProductCache, productService } from '../products/mock-data'
 import '../../features/purchases/purchases.css'
 
 const mapProducts = (
@@ -110,6 +110,7 @@ const PurchasesShellPage = () => {
       service={service}
       products={products}
       onReconnectDesktop={isDesktop() ? undefined : handleReconnectDesktop}
+      onReceiptConfirmed={() => invalidateDesktopProductCache()}
     />
   )
 }

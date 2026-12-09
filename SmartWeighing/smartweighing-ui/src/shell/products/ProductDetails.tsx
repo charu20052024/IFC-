@@ -176,7 +176,34 @@ const ProductDetails = ({ product, onEdit, onClose, onDelete }: ProductDetailsPr
             </Card>
 
             <Card title="Inventory">
-              <Row label="Current stock" value={<span className="product-details__mono">{product.currentStock ?? 0}</span>} />
+              <Row
+                label="Sellable stock"
+                value={
+                  <span className="product-details__mono">
+                    {product.sellableStock ?? product.currentStock ?? 0} {product.unit}
+                  </span>
+                }
+              />
+              <Row
+                label="Expired stock"
+                value={
+                  <span
+                    className={`product-details__mono${
+                      (product.expiredStock ?? 0) > 0 ? ' product-table__cell-stock-expired' : ''
+                    }`}
+                  >
+                    {product.expiredStock ?? 0} {product.unit}
+                  </span>
+                }
+              />
+              <Row
+                label="Total on-hand"
+                value={
+                  <span className="product-details__mono">
+                    {product.currentStock ?? 0} {product.unit}
+                  </span>
+                }
+              />
               <Row label="Reorder threshold" value={<span className="product-details__mono">{product.reorderThreshold}</span>} />
               <Row label="Opening stock" value={<span className="product-details__mono">{product.openingStock ?? '—'}</span>} />
               <Row label="Min alert" value={<span className="product-details__mono">{product.minStockAlert ?? '—'}</span>} />

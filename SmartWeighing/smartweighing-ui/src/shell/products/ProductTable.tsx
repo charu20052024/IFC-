@@ -51,7 +51,8 @@ const COLUMNS: { key: ProductSortField | 'select' | 'image' | 'actions' | 'favor
   { key: 'purchaseCost', label: 'Cost', width: 96, numeric: true },
   { key: 'sellingPrice', label: 'Price', width: 96, numeric: true },
   { key: 'mrp', label: 'MRP', width: 88, numeric: true },
-  { key: 'stock', label: 'Stock', width: 88, numeric: true },
+  { key: 'stock', label: 'Sellable', width: 96, numeric: true },
+  { key: 'expiredStock', label: 'Expired', width: 84, numeric: true },
   { key: 'status', label: 'Status', width: 88 },
   { key: 'actions', label: 'Actions', width: 132 },
 ]
@@ -67,6 +68,7 @@ const SORTABLE: ProductSortField[] = [
   'sellingPrice',
   'mrp',
   'stock',
+  'expiredStock',
   'status',
   'createdAt',
 ]
@@ -156,8 +158,11 @@ const ProductTable = ({
         : 'descending'
       : undefined
 
+  const getSellableStock = (p: Product) => p.sellableStock ?? p.currentStock ?? 0
+  const getExpiredStock = (p: Product) => p.expiredStock ?? 0
+
   const lowStock = (p: Product) =>
-    p.minStockAlert != null && (p.currentStock ?? 0) <= p.minStockAlert
+    p.minStockAlert != null && getSellableStock(p) <= p.minStockAlert
 
   const pageStart = total === 0 ? 0 : (pagination.page - 1) * pagination.pageSize + 1
   const pageEnd = Math.min(pagination.page * pagination.pageSize, total)
@@ -417,9 +422,25 @@ const ProductTable = ({
                     {product.mrp != null ? formatCurrency(product.mrp) : '—'}
                   </td>
                   <td className="numeric product-table__cell-stock">
-                    {product.currentStock ?? 0}
-                    {lowStock(product) && (
-                      <span className="product-table__cell-stock-low">Low</span>
+                    <div>
+                      {getSellableStock(product)}
+                      {lowStock(product) && (
+                        <span className="product-table__cell-stock-low">Low</span>
+                      )}
+                    </div>
+                    {getExpiredStock(product) > 0 && (
+                      <div className="product-table__cell-stock-sub">
+                        On-hand: {product.currentStock ?? 0}
+                      </div>
+                    )}
+                  </td>
+                  <td className="numeric product-table__cell-stock">
+                    {getExpiredStock(product) > 0 ? (
+                      <span className="product-table__cell-stock-expired">
+                        {getExpiredStock(product)}
+                      </span>
+                    ) : (
+                      <span className="product-table__cell-stock-sub">0</span>
                     )}
                   </td>
                   <td>

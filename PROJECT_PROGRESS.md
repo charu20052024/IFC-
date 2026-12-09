@@ -507,6 +507,165 @@
   - `SmartWeighing.Desktop.Tests.exe` (sandboxed): `28 passed, 1 failed` — `HttpListener_RoundTripsAndHandlesPortConflictGracefully` failed solely due to sandbox port-binding restriction (`The handle is invalid`); all 28 non-socket tests passed.
   - `SmartWeighing.Desktop.Tests.exe` (`BypassSandbox: true`, host): **29 passed, 0 failed**.
 - **Remaining Work:**
-  - Resolve store-wide GST/tax valuation basis for `unit_cost_paise` / `avg_unit_cost_paise` (`Section 21`).
-  - Wire `purchase.confirm` (`PurchaseStore.Confirm`) into the desktop Purchases UI (`MainWindow.xaml.cs`, `purchaseService.ts`, `ReceiptForm.tsx`).
-  - Surface distinguishable expired quantity alongside physical `currentStock` on Products, implement POS stock deduction (`pos-billing.tsx` / `sale.finalize`) excluding expired lots from FEFO sellable allocation, and implement adjustments/wastage/stock counts + role/auth enforcement.
+  - Superseded/updated by **Section 23** below (`Localhost Opening Stock Loopback Integration`).
+
+---
+
+## 23. Localhost Opening Stock Loopback Integration (`2026-12-09`)
+
+- **Problem Resolved:** Opening Stock was previously disabled in a standalone localhost browser (`http://localhost:5173`) because `isDesktop()` (`window.chrome?.webview != null`) was `false` and the loopback HTTP API (`127.0.0.1:5174`) exposed only Purchases/Suppliers/Products endpoints.
+- **No Unnecessary Core Changes:** `ProductStore.cs`, `MainWindow.xaml.cs`, `SqliteDatabase.cs`, and the WebView2 bridge contract (`InventoryBridgeDispatcher`) required **no** changes because `MainWindow.xaml.cs` already passes `Products.List()` and `Purchases` into `LocalPurchaseApiServer`.
+- **Verified Implementation:**
+  - `SmartWeighing/SmartWeighing.Desktop/Data/LocalPurchaseApiServer.cs`:
+    - Added `GET /api/inventory/opening-movements` (filtered to `movement_type = 'opening'`, newest first) and `POST /api/inventory/opening-stock` (delegating to `PurchaseStore.PostOpeningStock` and `PurchaseBridgeMapper`, computing `productCurrentStock` from `PurchaseStore.ListBalances`, returning `201` on commit and `200` on idempotent retry).
+    - Mapped `CONFLICT_REQUEST_ID:` to HTTP `409` while preserving `PRODUCT_NOT_FOUND:` at `400` and guarding `OverflowException` (`400 INVALID_NUMERIC_RANGE`).
+    - Extended `ReadPurchaseProducts` (`GET /api/products`) additively with `purchaseCost`, `currentStock` (ledger-derived from `ProductStore.List()`), and `batchTracking`.
+  - `SmartWeighing/smartweighing-ui/src/shell/desktopApi.ts` *(new)* & `src/features/purchases/services/purchaseService.ts`:
+    - Extracted shared loopback `fetchDesktopApiJson` / `DesktopHttpDomainError` client helper to avoid duplicating HTTP timeout/error handling across Purchases and Inventory.
+  - `SmartWeighing/smartweighing-ui/src/features/inventory-control/services/openingStockService.ts`:
+    - Added `OpeningStorageMode` (`'desktop-webview' | 'browser-http' | 'desktop-unavailable'`), `fetchDesktopOpeningProducts`, `createHttpOpeningStockService`, `createUnavailableOpeningStockService`, and `resolveBrowserOpeningStockSession`. Added **no** browser `localStorage` or `products.data` fallback for inventory.
+  - `SmartWeighing/smartweighing-ui/src/features/inventory-control/OpeningStockPage.tsx` & `src/shell/pages/inventory.tsx`:
+    - Standalone localhost connects to `127.0.0.1:5174` when `SmartWeighing.Desktop` is running (`Connected to desktop SQLite` badge, enabling SQLite posting and movement history). When Desktop is unreachable, controls stay disabled under `Desktop required` with `apiError` details and a `Reconnect desktop` action.
+  - `SmartWeighing/smartweighing-ui/src/shell/products/mock-data.ts`:
+    - Added `refreshDesktopProductStock(productId, currentStock)` (desktop-only) so navigating from `Inventory` to `Products` inside `SmartWeighing.Desktop` immediately reflects committed ledger `currentStock` without a page reload, while leaving browser `Products` preview separate.
+  - *Tests:*
+    - Added `LocalPurchaseApiTests.HttpApi_PostsOpeningStockListMovementsAndUpdatesProductsStock` (registered in `Program.cs`) verifying `GET /api/products` fields, `201` commit, `ProductStore.Get()` & `GET /api/products` `currentStock` update, `200` idempotent retry, `409` mismatched `requestId` conflict, `400`/`403`/`405` validation/origin/method checks, and `'opening'`-only history filtering.
+    - Added HTTP connected/retry/conflict/offline tests, `OpeningStockPage` HTTP/unavailable UI checks, and `refreshDesktopProductStock` test in `src/features/inventory-control/services/openingStockService.test.ts`.
+  - Refreshed `SmartWeighing.Desktop/wwwroot` via `npm run build:desktop`.
+- **Verification Results (post-final-edit):**
+  - `npm test` (`vitest run`): **37 passed, 0 failed** across 5 test files (`calculations.test.ts`: 13, `purchaseService.test.ts`: 11, `mock-data.test.ts`: 4, `desktopStockMode.test.ts`: 4, `openingStockService.test.ts`: 5).
+  - `npm run lint` (`oxlint`): **0 errors** (`12` pre-existing warnings in other shell files; `0` new warnings).
+  - `npm run build:desktop`: **PASSED** (`612 ms`).
+  - `dotnet build` (`SmartWeighing.Desktop` & `SmartWeighing.Desktop.Tests`, `-c Release --no-restore`): **PASSED** (`0 Error(s)`, `1 Warning(s)` pre-existing `NU1903`).
+  - `SmartWeighing.Desktop.Tests.exe` (sandboxed): `29 passed, 1 failed` (`HttpListener_RoundTripsAndHandlesPortConflictGracefully` failed solely on sandbox port-binding restriction).
+  - `SmartWeighing.Desktop.Tests.exe` (`BypassSandbox: true`, host): **30 passed, 0 failed**.
+- **Remaining Gaps & Next Requirement-Backed Slice:**
+  - **Live end-to-end verification in running Windows desktop + Chrome localhost** remains pending manual check (opening `SmartWeighing.Desktop.exe` + `http://localhost:5173` together).
+  - Standalone localhost **Products** page (`mock-data.ts`) still uses browser `localStorage` preview rather than reading/editing Desktop SQLite over HTTP (Desktop **Products** and loopback `GET /api/products` reflect SQLite ledger stock).
+  - Unresolved store-wide GST/tax valuation basis for `unit_cost_paise` / `avg_unit_cost_paise` (`Section 21`), distinguishable expired quantity display on Products, POS stock deduction + expired-lot FEFO exclusion, `'adjustment'` / `'wastage'` / stock-count workflows, and role/auth checks.
+  - **Next Slice (Blueprint §8.4):** Wire existing `PurchaseStore.Confirm` into the desktop & loopback HTTP **Purchases** UI (`purchase.confirm` bridge handler, `POST /api/purchases/{id}/confirm`, `purchaseService.confirmReceipt`, `ReceiptForm.tsx`, and `refreshDesktopProductStock` refresh) so confirmed purchase receipts update ledger `stock_movements` and `Products.currentStock` end-to-end.
+
+---
+
+## 24. Purchase Confirmation Vertical Slice (`2026-12-09`)
+
+- **Scope & Blueprint Basis (§8.4 & §11):** Connected the existing atomic SQLite confirmation transaction (`PurchaseStore.Confirm`, writing `'inbound'` `stock_movements` and weighted-average `stock_balances` rows) through the Desktop WebView2 bridge, loopback HTTP API, frontend service, and Purchases UI so confirming a saved purchase draft updates inventory ledger stock in both Desktop and connected localhost mode without allowing offline browser confirmation into `localStorage` or `products.data`.
+- **Verified Implementation:**
+  - `SmartWeighing/SmartWeighing.Desktop/MainWindow.xaml.cs`:
+    - Added the `"purchase.confirm"` arm in `HandlePurchaseMessageAsync`, reading `payload.id`, calling `Purchases.Confirm(id)`, and returning `{ receipt = PurchaseBridgeMapper.ToReceiptDto(confirmed) }` (propagating `RECEIPT_NOT_FOUND`, `INVALID_STATUS:`, `INVALID_INVOICE_NO:`, `INVALID_DATE:`, `EMPTY_ITEMS:`, `NEGATIVE_DISCOUNT:`, `INVALID_DISCOUNT:`, `INVALID_QUANTITY:`, and `INVALID_EXPIRY_DATE:` via the existing bridge error response).
+  - `SmartWeighing/SmartWeighing.Desktop/Data/LocalPurchaseApiServer.cs`:
+    - Added `POST /api/purchases/{id}/confirm` in `RouteRequest`, delegating to `_getPurchases().Confirm(confirmId)` and returning HTTP `200 { receipt }`, `404 RECEIPT_NOT_FOUND` for missing/malformed confirm targets, `405` on non-`POST`, `403` on disallowed origins, `400` on domain validation errors, and `409 INVALID_STATUS:` on repeated/non-draft confirmation.
+  - `SmartWeighing/smartweighing-ui/src/features/purchases/services/purchaseService.ts`:
+    - Enabled `supportsConfirmation: true`, shared confirmation validation (`validateTargetForConfirmation`), and `confirmReceipt(id)` in both `createDesktopPurchaseService` (`callDotnet('purchase.confirm', { id })`) and `createHttpPurchaseService` (`POST /api/purchases/${encodeURIComponent(id)}/confirm`), mapping `INVALID_INVOICE_NO` and `INVALID_DISCOUNT` in `mapBridgeError`.
+    - Passed `supportsConfirmation: false` in `resolveBrowserPurchaseSession`'s `'browser-memory'` offline fallback and rejected `validateForConfirmation`/`confirmReceipt` when `!allowConfirmation` so disconnected localhost never confirms receipts into `localStorage` or browser stock.
+  - `SmartWeighing/smartweighing-ui/src/shell/products/mock-data.ts` & `src/shell/pages/purchases.tsx`:
+    - Added `invalidateDesktopProductCache()` (desktop-only) and wired `onReceiptConfirmed` in `PurchasesShellPage` so navigating to **Products** inside `SmartWeighing.Desktop` reloads committed ledger `currentStock` from SQLite without touching standalone browser preview data.
+  - `SmartWeighing/smartweighing-ui/src/features/purchases/PurchasesPage.tsx` & `components/ReceiptForm.tsx`:
+    - Updated `STORAGE_STATUS_COPY`, `ReceiptForm` scope notes, footer hints, confirmation dialog copy, and confirmation success message to reflect live SQLite + inbound ledger commits, guarded `handleRequestConfirm`/`handleConfirmApproved` with `submittingRef` against duplicate submissions, and forwarded `onReceiptConfirmed` when a saved receipt reaches `status === 'received'`.
+  - *Tests & Static Web Assets:*
+    - Added `LocalPurchaseApiTests.HttpApi_ConfirmsPurchaseReceiptUpdatesLedgerStockAndHandlesErrors` (registered in `Program.cs`) verifying `200` confirmation, `'received'` status, `ProductStore.Get()` & `GET /api/products` `currentStock` ledger projection, `409 INVALID_STATUS:` duplicate confirm idempotency/safety, `404 RECEIPT_NOT_FOUND`, `400 INVALID_EXPIRY_DATE:` rollback, `403` origin check, and `405` method check.
+    - Updated `src/features/purchases/services/purchaseService.test.ts` (desktop WebView2 `purchase.confirm` mock + outside-WebView2 rejection, HTTP `POST /api/purchases/:id/confirm` success/`409`/`404`/disconnect checks, offline fallback `supportsConfirmation === false`, and `ReceiptForm`/`PurchasesPage` SSR rendering checks) and added `invalidateDesktopProductCache` test in `src/shell/products/mock-data.test.ts`.
+    - Rebuilt `SmartWeighing.Desktop/wwwroot` via `npm run build:desktop`.
+- **Verification Results (post-final-edit):**
+  - `npm test` (`vitest run`): **39 passed, 0 failed** across 5 test files (`calculations.test.ts`: 13, `purchaseService.test.ts`: 12, `mock-data.test.ts`: 5, `desktopStockMode.test.ts`: 4, `openingStockService.test.ts`: 5).
+  - `npm run lint` (`oxlint`): **0 errors** (`12` pre-existing warnings in other shell files; `0` new warnings).
+  - `npm run build:desktop`: **PASSED** (`439 ms`).
+  - `dotnet build` (`SmartWeighing.Desktop` & `SmartWeighing.Desktop.Tests`, `-c Release --no-restore`): **PASSED** (`0 Error(s)`, `1 Warning(s)` pre-existing `NU1903`).
+  - `SmartWeighing.Desktop.Tests.exe` (sandboxed): `30 passed, 1 failed` (`HttpListener_RoundTripsAndHandlesPortConflictGracefully` failed solely on sandbox socket/port-binding restriction: `The handle is invalid`).
+  - `SmartWeighing.Desktop.Tests.exe` (`BypassSandbox: true`, host): **31 passed, 0 failed**.
+- **Remaining Gaps & Next Requirement-Backed Slice:**
+  - **Live end-to-end verification in running Windows desktop + Chrome localhost** remains pending manual verification (creating and confirming a receipt in Desktop & `http://localhost:5173`, then verifying **Products** stock).
+  - `PurchaseStore.ValidateConfirmation` enforces `expiryTracking` on receipt confirmation per existing C# rules and leaves `batchTracking` optional on purchase receipt lines (unlike `PostOpeningStock`, which requires `batchNumber` when `batchTracking` is enabled); keep or align only after product confirmation if required.
+  - Standalone localhost **Products** page (`mock-data.ts`) still uses browser `localStorage` preview rather than reading/editing Desktop SQLite over HTTP (`GET /api/products` and Desktop **Products** reflect SQLite ledger stock).
+  - Unresolved store-wide GST/tax valuation basis (`Section 21`), distinguishable expired quantity display on Products, POS cart stock deduction + expired-lot FEFO exclusion (`Blueprint §8.5` / `§9`), stock adjustments/wastage/counts, and role/auth enforcement.
+  - **Next Slice:** Implement **POS stock validation and checkout deduction** (or **expired-lot FEFO filtering + distinguishable expired quantity display on Products**, per Blueprint `§8.5` / `§9`) so POS sales consume sellable SQLite `stock_balances` transactionally without modifying unrelated features.
+
+---
+
+## 25. POS Stock Validation & FEFO Checkout Deduction (`2026-12-09`)
+
+- **Scope & Blueprint Basis (§6.2, §8.1, §8.5, §9, §11, §11.1):** Implemented transactional POS checkout stock validation and FEFO lot deduction across the SQLite ledger, Desktop WebView2 bridge, loopback HTTP API, POS service, and POS UI without inventing hard-coded tax rates or falling back to browser `localStorage` stock.
+- **Verified Implementation:**
+  - `SmartWeighing/SmartWeighing.Desktop/Data/PurchaseStore.cs` & `ProductStore.cs`:
+    - Extracted shared `PurchaseStore.EnsureStockLedgerSchema(conn)` so `SaleStore`, `PurchaseStore`, and `ProductStore` share one `stock_movements` / `stock_balances` schema.
+    - Updated `ProductStore.List`, `ProductStore.Get`, and `ProductStore.Save` to project `sellableStock` (non-expired lots) and `expiredStock` (`expiry_date <> ''` invalid or `< today`) alongside physical total `currentStock`, and strip projected fields before persisting `products.data` (`ReadDouble` handles numeric JSON variants safely).
+  - `SmartWeighing/SmartWeighing.Desktop/Data/SaleStore.cs` *(new)*:
+    - Added migration `004_pos_sales_fefo` creating `sales`, `sale_lines`, and `payments` tables (`idempotency_key UNIQUE`, atomic `WP-0001` invoice allocation via `meta.sale_seq`, and integer paise / `QtyMicrosPerUnit` math).
+    - `SaleStore.FinalizeSale` enforces non-empty active products, `QuantityMicros > 0`, valid payment method (`cash | upi | card`), cash tendered coverage (`PAYMENT_MISMATCH`), idempotent replay (`AlreadyCommitted`) and conflicting key rejection (`CONFLICT_REQUEST_ID`), cumulative non-expired sellable availability (`INSUFFICIENT_STOCK`), deterministic FEFO lot ordering (dated non-expired lots `expiry_date ASC`, then undated lots, `updated_at ASC, batch_number ASC, rowid ASC`), and atomic `'sale'` ledger movements (`signed_qty_micros < 0`, historical `avg_unit_cost_paise` snapshots) with full SQLite transaction rollback on failure. `tax_total_paise` stays `0` per existing POS rules and Blueprint §6.2 (*"No hard-coded universal GST rate"*).
+  - `SmartWeighing/SmartWeighing.Desktop/Data/PosBridgeDispatcher.cs` *(new)*, `MainWindow.xaml.cs`, & `LocalPurchaseApiServer.cs`:
+    - Added `pos.checkout` WebView2 bridge dispatch in `MainWindow.xaml.cs` and `POST /api/pos/checkout` in `LocalPurchaseApiServer.cs` (`201` on new commit, `200` on idempotent retry, `409` on `INSUFFICIENT_STOCK:` / `PRODUCT_INACTIVE:` / `CONFLICT_REQUEST_ID:`, `400` on domain/validation errors), returning committed `sale` (with FEFO `allocations`) and `updatedStocks`.
+    - Extended `GET /api/products` in `LocalPurchaseApiServer.cs` additively with `sellingPrice`, `shortLabel`, `category`, `plu`, `barcodes`, `sellMode`, `pricingBaseQty`, `prepackWeight`, `prepackUnit`, `pricePerPack`, `sellableStock`, and `expiredStock`.
+  - `SmartWeighing/smartweighing-ui/src/shell/services/posCheckoutService.ts` *(new)* & POS components (`productTypes.ts`, `ProductCard.tsx`, `WeighInterface.tsx`, `BillingPanel.tsx`, `CheckoutDialog.tsx`, `pos-billing.tsx`, `pos-billing.css`):
+    - Added integer-paise `computePosTotalsPaise`, cumulative `validatePosCartStock`, `createSaleRequestId`, and `resolvePosSession` supporting `'desktop-webview'` and `'browser-http'` while blocking POS checkout under `'desktop-unavailable'` without writing stock to `localStorage`.
+    - Surfaced sellable/expired stock badges and cumulative cart stock errors across `ProductCard`, `WeighInterface`, and `BillingPanel`; updated `CheckoutDialog` & `PosBilling` to commit atomically before rendering the committed SQLite receipt (with server invoice number and FEFO lot breakdown), preserve `idempotencyKey` across retries on failed attempts, and call `refreshDesktopProductStock` / `invalidateDesktopProductCache` so **Products** reflects updated ledger balances.
+    - Rebuilt `SmartWeighing.Desktop/wwwroot` via `npm run build:desktop`.
+- **Verification Results (post-final-code-edit):**
+  - `npm test` (`vitest run`): **44 passed, 0 failed** across 6 test files (`calculations.test.ts`: 13, `desktopStockMode.test.ts`: 4, `mock-data.test.ts`: 5, `purchaseService.test.ts`: 12, `openingStockService.test.ts`: 5, `posCheckoutService.test.ts`: 5).
+  - `npm run lint` (`oxlint`): **0 errors** (`12` pre-existing warnings).
+  - `npm run build:desktop`: **PASSED** (`424 ms`).
+  - `dotnet build` (`SmartWeighing.Desktop.csproj` and `SmartWeighing.Desktop.Tests.csproj`, `-c Release --no-restore`): **PASSED** (`0 Error(s)`, `1 Warning(s)` pre-existing `NU1903`).
+  - `SmartWeighing.Desktop.Tests.exe` (sandboxed): `35 passed, 1 failed` (`HttpListener_RoundTripsAndHandlesPortConflictGracefully` failed solely on sandbox socket/port-binding restriction: `The handle is invalid`).
+  - `SmartWeighing.Desktop.Tests.exe` (`BypassSandbox: true`, host): **36 passed, 0 failed** (including `ProductStoreTests.ListAndGet_DistinguishSellableAndExpiredStockWhilePreservingPhysicalTotal`, 3 `SaleStoreTests`, and `LocalPurchaseApiTests.HttpApi_PosCheckoutValidatesStockAppliesFefoHandlesRetryAndUpdatesProductsStock`).
+- **Remaining Gaps & Next Requirement-Backed Slice:**
+  - **Live interactive verification** inside running `SmartWeighing.Desktop.exe` + Chrome `http://localhost:5173` remains pending manual check.
+  - **Unslop / UI follow-up:** `Products` table (`ProductTable.tsx` / `ProductDetails.tsx`) does not yet render the distinguishable `expiredStock` / `sellableStock` breakdown exposed by `ProductStore` (`Section 18`), and localhost **Products** preview (`mock-data.ts`) still uses browser `localStorage`.
+  - **Remaining domain slices:** Wastage write-off for expired/spoiled lots, physical stock count adjustments (`Blueprint §8.5`), sales history/returns (`sale-return` / refund & restock policy), purchase returns, configurable store GST/tax rates (`Blueprint §6.2`), and user roles/open cash shifts (`§5`, `§9`, `§11.1`).
+  - **Next Slice:** Surface **distinguishable expired vs sellable stock on Products** and implement **Wastage & Stock Adjustment workflows** (`wastage` / `adjustment` ledger movements in `Blueprint §8.5`) so expired lots excluded from POS sellable stock can be inspected and written off cleanly in SQLite.
+
+---
+
+## 26. Products Expired-Stock Visibility, Wastage & Stock Adjustments (`2026-12-09`)
+
+- **Scope & Blueprint Basis (§8.5, §9, §11):** Surfaced ledger-derived sellable vs expired stock in the **Products** UI, added append-only `'wastage'` and `'adjustment'` stock ledger operations (`PurchaseStore.PostStockAdjustment`), lot/movement query endpoints, and the **Wastage & stock adjustments** workflow under **Inventory**, while preserving POS FEFO expired-lot exclusion.
+- **Verified Implementation:**
+  - `SmartWeighing/SmartWeighing.Desktop/Data/PurchaseStore.cs`, `PurchaseBridgeMapper.cs`, `InventoryBridgeDispatcher.cs`, & `LocalPurchaseApiServer.cs`:
+    - Added `PurchaseStore.PostStockAdjustment(StockAdjustmentInput)` using `_db.Write` SQLite transactions: restricts `movementType` strictly to `'wastage'` (negative deduction only) or `'adjustment'` (non-zero positive or negative variance), enforces non-empty reason, `batchTracking`/`expiryTracking`, request-ID idempotency/conflict protection (`CONFLICT_REQUEST_ID`), and blocks deductions that would drive any `stock_balances` lot negative (`INSUFFICIENT_STOCK`). Negative movements preserve historical lot `avg_unit_cost_paise`; positive adjustments update weighted average via `UpsertStockBalance`.
+    - Added `inventory.postAdjustment`, `inventory.listMovements`, and `inventory.listBalances` in `InventoryBridgeDispatcher` (automatically routed by existing `MainWindow.xaml.cs` `inventory.*` handler) and exposed `GET /api/inventory/balances`, `GET /api/inventory/movements`, and `POST /api/inventory/adjustments` on `127.0.0.1:5174`.
+    - Extended `PostOpeningStock` and `PostStockAdjustment` responses with `productSellableStock` and `productExpiredStock` alongside `productCurrentStock`.
+  - `SmartWeighing/smartweighing-ui/src/shell/products/` (`types.ts`, `mock-data.ts`, `ProductTable.tsx`, `ProductDetails.tsx`, `src/design-system/components.css`):
+    - Added `sellableStock` and `expiredStock` to `Product` (omitted from `ProductDraft`), split **Products** table into separate **Sellable** (with `Low` alert evaluated against sellable stock and `On-hand` total note when expired stock exists) and **Expired** columns, and added separate **Sellable stock**, **Expired stock**, and **Total on-hand** rows in `ProductDetails`.
+    - Updated `refreshDesktopProductStock(productId, currentStock, sellableStock?, expiredStock?)` so committed Opening Stock, Wastage, Adjustments, and POS sales refresh desktop **Products** cache cleanly.
+  - `SmartWeighing/smartweighing-ui/src/features/inventory-control/` (`stockAdjustmentService.ts` *(new)*, `WastageAdjustmentPanel.tsx` *(new)*, `OpeningStockPage.tsx`, `openingStock.css`, `types/openingStock.ts`, `services/openingStockService.ts`, `src/shell/pages/inventory.tsx`):
+    - Added `Opening stock | Wastage & adjustments` tabs in `InventoryShellPage`, lot selector showing expired vs sellable lots from SQLite, **Wastage (−)** and **Stock adjustment** (physical count actual vs expected variance, manual increase/decrease), retry-safe `requestId` retention, and recent wastage/adjustment ledger history. Blocked offline localhost submissions cleanly under `Desktop required` without browser `localStorage` fallback.
+    - Rebuilt `SmartWeighing.Desktop/wwwroot` via `npm run build:desktop`.
+- **Verification Results (post-final-code-edit):**
+  - `npm test` (`vitest run`): **47 passed, 0 failed** across 7 test files (`calculations.test.ts`: 13, `desktopStockMode.test.ts`: 4, `mock-data.test.ts`: 5, `openingStockService.test.ts`: 5, `stockAdjustmentService.test.ts`: 3, `purchaseService.test.ts`: 12, `posCheckoutService.test.ts`: 5).
+  - `npm run lint` (`oxlint`): **0 errors** (`12` pre-existing warnings).
+  - `npm run build:desktop`: **PASSED** (`719 ms`).
+  - `dotnet build` (`SmartWeighing.Desktop.csproj` and `SmartWeighing.Desktop.Tests.csproj`, `-c Release --no-restore`): **PASSED** (`0 Error(s)`, `1 Warning(s)` pre-existing `NU1903`).
+  - `SmartWeighing.Desktop.Tests.exe` (sandboxed): `37 passed, 1 failed` (`HttpListener_RoundTripsAndHandlesPortConflictGracefully` failed solely on sandbox port-binding restriction: `The handle is invalid`).
+  - `SmartWeighing.Desktop.Tests.exe` (`BypassSandbox: true`, host): **38 passed, 0 failed** (including `PurchaseStoreTests.PostStockAdjustment_WritesOffExpiredLotViaWastageAndAppliesCountVarianceWithRollbackAndIdempotency` and `LocalPurchaseApiTests.HttpApi_InventoryBalancesWastageAndAdjustmentsUpdateStocksSafely`).
+- **Remaining Gaps & Next Requirement-Backed Slice:**
+  - **Live interactive verification** inside running `SmartWeighing.Desktop.exe` + Chrome `http://localhost:5173` remains pending manual check.
+  - Standalone localhost **Products** page (`mock-data.ts`) still uses browser `localStorage` rather than reading live SQLite over HTTP (`GET /api/products`, Desktop **Products**, POS, and Inventory reflect SQLite ledger balances).
+  - **Next Slice (`Blueprint §8.5` / `§9`):** **Sales History & POS Returns** (viewing committed `sales`/`sale_lines`, partial/full returns with resellable vs spoiled disposition, proportional refund & `'sale-return'` / `'wastage'` ledger entries) or **User Roles, Shift Open/Close & Configurable Tax Rules** (`Blueprint §§5, 6.2, 9`).
+
+---
+
+## 27. Sales Returns Vertical Slice (`2026-12-09`)
+
+- **Scope & Blueprint Basis (§4, §6.2, §8.5, §9, §11, §16, §17):** Implemented end-to-end **Sales Returns** across SQLite (`returns` / `return_lines` migration `005_pos_sales_returns`), `SaleStore`, `PosBridgeDispatcher`, `LocalPurchaseApiServer`, `salesReturnService.ts`, `SalesReturnsPage`, and navigation wiring (`pages.tsx`), replacing the Sales Returns placeholder.
+- **Policy Defaults Applied (explicitly confirmed before implementation):**
+  1. **Proportional net refund:** Allocates invoice `discount_paise` and `tax_total_paise` deterministically across `sale_lines` in integer paise (largest-remainder distribution) so each line has a fixed `NetPaidLinePaise`; partial returns use `RoundDivHalfAwayFromZero` and returning the remaining returnable quantity reconciles the exact remaining net-paid paise (`sum == grand_total_paise`).
+  2. **Resellable vs non-resellable disposition:** Only `'resellable'` lines restock into original sold non-expired lots (LIFO-reverse within original sale allocations via `PurchaseStore.UpsertStockBalance`, preserving original `avg_unit_cost_paise`) and write positive `'sale-return'` (`source_type = 'pos_return'`) rows. Resellable restock is rejected (`INVALID_CONDITION`) if the sold lot has already expired as of the return business date. `'spoiled'`, `'damaged'`, and `'expired'` record refunds and `'waste'` disposition without incrementing `stock_balances` or emitting synthetic inventory movements.
+- **Verified Implementation:**
+  - `SmartWeighing/SmartWeighing.Desktop/Data/PurchaseStore.cs`: Exposed `UpsertStockBalance` as `internal static` for shared lot restocking in `SaleStore`.
+  - `SmartWeighing/SmartWeighing.Desktop/Data/SaleStore.cs`:
+    - Added migration `005_pos_sales_returns` creating `returns` (unique `return_number` `RET-0001+` and `idempotency_key`) and `return_lines` tables + indexes.
+    - Added `ListSales(search?, limit?)`, `GetSaleReturnContext(saleIdOrInvoice)`, and `PostReturn(PostSaleReturnInput)` in `_db.Write` SQLite transactions: validates invoice existence (`SALE_NOT_FOUND`), idempotent retries vs `CONFLICT_REQUEST_ID`, cumulative `OVER_RETURN`, lot restocking + `'sale-return'` ledger writes for `'resellable'` lines, and `'waste'` disposition for non-resellable lines with full rollback on error.
+  - `SmartWeighing/SmartWeighing.Desktop/Data/PosBridgeDispatcher.cs` & `LocalPurchaseApiServer.cs`:
+    - Added `pos.listSales`, `pos.getSale`, and `pos.postReturn` bridge handlers and `GET /api/pos/sales`, `GET /api/pos/sales/{id}`, and `POST /api/pos/returns` (`201`/`200`/`400`/`404`/`409`) returning committed return receipts, restocked allocations, updated return context, and fresh `updatedStocks` from `ProductStore.Get`.
+  - `SmartWeighing/smartweighing-ui/src/features/sales-returns/` (`types/index.ts`, `services/salesReturnService.ts`, `services/salesReturnService.test.ts`, `SalesReturnsPage.tsx`, `salesReturns.css`), `src/shell/pages/sales-returns.tsx`, & `src/shell/pages.tsx`:
+    - Built invoice lookup (`WP-xxxx` or customer name), per-line Sold / Already Returned / Remaining / Net Paid table, integer-paise proportional refund preview, condition selector (`resellable | damaged | spoiled | expired`), required reason & quantity validation, retry-safe `idempotencyKey` retention, double-submit guard, Desktop stock cache invalidation (`refreshDesktopProductStock` + `invalidateDesktopProductCache`), visible/printable return receipt, prior return history, and explicit `Desktop required` / `Reconnect desktop` state when disconnected (zero `localStorage` fallback).
+    - Rebuilt `SmartWeighing.Desktop/wwwroot` via `npm run build:desktop`.
+- **Verification Results (post-final-code-edit):**
+  - `npm test` (`vitest run`): **53 passed, 0 failed** across 8 test files (`calculations.test.ts`: 13, `desktopStockMode.test.ts`: 4, `mock-data.test.ts`: 5, `openingStockService.test.ts`: 5, `stockAdjustmentService.test.ts`: 3, `purchaseService.test.ts`: 12, `posCheckoutService.test.ts`: 5, `salesReturnService.test.ts`: 6).
+  - `npm run lint` (`oxlint`): **0 errors** (`12` pre-existing warnings; `0` new warnings).
+  - `npm run build:desktop`: **PASSED** (`552 ms`).
+  - `dotnet build` (`SmartWeighing.Desktop.csproj` and `SmartWeighing.Desktop.Tests.csproj`, `-c Release --no-restore`): **PASSED** (`0 Error(s)`, `1 Warning(s)` pre-existing `NU1903`).
+  - `SmartWeighing.Desktop.Tests.exe` (sandboxed): `42 passed, 1 failed` (`HttpListener_RoundTripsAndHandlesPortConflictGracefully` failed solely on sandbox socket/port-binding restriction: `The handle is invalid`).
+  - `SmartWeighing.Desktop.Tests.exe` (`BypassSandbox: true`, host): **43 passed, 0 failed** (including 4 new `SaleStoreTests` return/restock/proportional-paise/waste/rollback tests and `LocalPurchaseApiTests.HttpApi_PosSalesReturnsListContextPostRetryConflictAndErrors`).
+- **Remaining Gaps & Next Requirement-Backed Slice:**
+  - **Live interactive verification** inside running `SmartWeighing.Desktop.exe` + Chrome `http://localhost:5173` remains pending manual check.
+  - Standalone localhost **Products** page (`mock-data.ts`) still uses browser `localStorage` rather than reading live SQLite over HTTP (`GET /api/products`, Desktop **Products**, POS, Inventory, and Sales Returns all read/write desktop SQLite).
+  - **Next Slices (`Blueprint §§5, 6.2, 8.4, 8.6, 16, 17`):** **Purchase Returns** (`purchase-return` from received supplier bills), **Stock Counts / Transfers**, **Reports** (`Blueprint §8.6`), and **Settings / Roles / Shifts / Configurable Tax** (`Blueprint §§5, 6.2`).

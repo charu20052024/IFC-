@@ -11,6 +11,11 @@ export interface Product {
   unit: string
   plu?: string
   barcode?: string
+  sellMode?: 'weight' | 'count' | 'prepack'
+  pricingBaseQty?: number
+  currentStock?: number
+  sellableStock?: number
+  expiredStock?: number
 }
 
 /** Map a full catalogue product into the lightweight POS shape. */
@@ -24,14 +29,19 @@ export function toPosProduct(p: {
   plu: string
   barcodes: { type: string; value: string; isPrimary: boolean }[]
   sellMode: 'weight' | 'count' | 'prepack'
+  pricingBaseQty?: number
   prepackWeight?: number
   prepackUnit?: string
   pricePerPack?: number
+  currentStock?: number
+  sellableStock?: number
+  expiredStock?: number
 }): Product {
-  const primaryPlu = p.barcodes.find((b) => b.type === 'plu')?.value || p.plu
+  const safeBarcodes = Array.isArray(p.barcodes) ? p.barcodes : []
+  const primaryPlu = safeBarcodes.find((b) => b.type === 'plu')?.value || p.plu
   const primaryBarcode =
-    p.barcodes.find((b) => b.isPrimary && b.type !== 'plu')?.value ||
-    p.barcodes.find((b) => b.type === 'ean' || b.type === 'upc')?.value
+    safeBarcodes.find((b) => b.isPrimary && b.type !== 'plu')?.value ||
+    safeBarcodes.find((b) => b.type === 'ean' || b.type === 'upc')?.value
 
   // Prepack sells at pack price for one pack unit; weight items use ₹/unit.
   const price =
@@ -44,6 +54,10 @@ export function toPosProduct(p: {
       ? `${p.prepackWeight} ${p.prepackUnit}`
       : p.unit
 
+  const currentStock = p.currentStock ?? 0
+  const sellableStock = p.sellableStock ?? currentStock
+  const expiredStock = p.expiredStock ?? 0
+
   return {
     id: p.id,
     name: p.nameEn,
@@ -52,5 +66,10 @@ export function toPosProduct(p: {
     unit,
     plu: primaryPlu,
     barcode: primaryBarcode,
+    sellMode: p.sellMode,
+    pricingBaseQty: p.pricingBaseQty,
+    currentStock,
+    sellableStock,
+    expiredStock,
   }
 }

@@ -7,6 +7,12 @@
    ========================================================================== */
 
 import { callDotnet } from '../../../webview'
+import {
+  DEFAULT_DESKTOP_API_BASE_URL,
+  DesktopHttpDomainError as HttpDomainError,
+  fetchDesktopApiJson as fetchApiJson,
+  normalizeDesktopBaseUrl as normalizeBaseUrl,
+} from '../../../shell/desktopApi'
 import { MOCK_SUPPLIERS } from '../data/suppliers'
 import type {
   PurchaseReceipt,
@@ -37,6 +43,7 @@ export interface PurchaseServiceOptions {
   now?: () => string
   storageKey?: string | null
   storage?: PurchaseStorageAdapter | null
+  supportsConfirmation?: boolean
 }
 
 export type PurchaseServiceErrorCode =
@@ -86,16 +93,17 @@ export interface PurchaseService {
   cancelDraft: (id: string) => Promise<PurchaseMutationResult>
 }
 
+export { DEFAULT_DESKTOP_API_BASE_URL }
 export const BROWSER_PURCHASE_STORAGE_KEY = 'weighpos-purchases-v1'
-export const DEFAULT_DESKTOP_API_BASE_URL = 'http://127.0.0.1:5174'
 const SUPPLIER_SEED_FLAG_KEY = 'weighpos-suppliers-seeded-v1'
 const HTTP_SUPPLIER_SEED_FLAG_KEY = 'weighpos-http-suppliers-seeded-v1'
 
 const validateDraftWithProducts = (
   input: ReceiptDraftInput,
-  productsById: Map<string, PurchaseProductInfo>
+  productsById: Map<string, PurchaseProductInfo>,
+  mode: 'draft' | 'confirm' = 'draft'
 ): ReceiptValidation => {
-  const base = validateReceipt(input, { mode: 'draft', productsById })
+  const base = validateReceipt(input, { mode, productsById })
   const extra: Record<string, string> = {}
   input.items.forEach((line, index) => {
     const pid = typeof line.productId === 'string' ? line.productId.trim() : ''
@@ -104,6 +112,27 @@ const validateDraftWithProducts = (
     }
   })
   return mergeErrors(base, extra)
+}
+
+async function validateTargetForConfirmation(
+  target: string | ReceiptDraftInput,
+  productsById: Map<string, PurchaseProductInfo>,
+  getReceipt: (id: string) => Promise<PurchaseReceipt | null>
+): Promise<ReceiptValidation> {
+  if (typeof target !== 'string') {
+    return validateDraftWithProducts(target, productsById, 'confirm')
+  }
+  const existing = await getReceipt(target)
+  if (!existing) {
+    return validationFailure('receiptId', 'Purchase receipt not found')
+  }
+  if (existing.status !== 'draft') {
+    return validationFailure(
+      'status',
+      `Only draft receipts can be confirmed (current status: ${existing.status})`
+    )
+  }
+  return validateDraftWithProducts(toDraftInput(existing), productsById, 'confirm')
 }
 
 const cloneReceipt = (receipt: PurchaseReceipt): PurchaseReceipt => ({
@@ -199,9 +228,11 @@ const mapBridgeError = (message: string): Extract<PurchaseMutationResult, { ok: 
   const detail = colonIdx > 0 ? message.slice(colonIdx + 1).trim() : message
   const fieldByPrefix: Record<string, string> = {
     INVALID_SUPPLIER: 'supplierId',
+    INVALID_INVOICE_NO: 'supplierInvoiceNo',
     INVALID_DATE: 'invoiceDate',
     INVALID_TAX_MODE: 'taxMode',
     NEGATIVE_DISCOUNT: 'discount',
+    INVALID_DISCOUNT: 'discount',
     EMPTY_ITEMS: 'items',
     INVALID_PRODUCT: 'items',
     INVALID_QUANTITY: 'items',
@@ -524,9 +555,11 @@ export function createPurchaseService(
     }
   }
 
+  const allowConfirmation = options.supportsConfirmation ?? true
+
   return {
     mode: 'browser-memory',
-    supportsConfirmation: true,
+    supportsConfirmation: allowConfirmation,
 
     getSuppliers: async () => suppliers.map((s) => ({ ...s })),
 
@@ -560,6 +593,12 @@ export function createPurchaseService(
     validateDraft: (input) => validateWithContext(input, 'draft'),
 
     validateForConfirmation: async (target) => {
+      if (!allowConfirmation) {
+        return validationFailure(
+          'status',
+          'SmartWeighing.Desktop must be running to confirm purchase receipts into SQLite inventory'
+        )
+      }
       if (typeof target !== 'string') {
         return validateWithContext(target, 'confirm')
       }
@@ -630,6 +669,16 @@ export function createPurchaseService(
     },
 
     confirmReceipt: async (id) => {
+      if (!allowConfirmation) {
+        return {
+          ok: false,
+          error: 'INVALID_STATUS',
+          validation: validationFailure(
+            'status',
+            'SmartWeighing.Desktop must be running to confirm purchase receipts into SQLite inventory'
+          ),
+        }
+      }
       const existing = receipts.get(id)
       if (!existing) {
         return {
@@ -742,9 +791,16 @@ export function createDesktopPurchaseService(
     }
   }
 
+  const getDesktopReceipt = async (id: string) => {
+    const res = await callDotnet<{ receipt: PurchaseReceipt | null }>('purchase.get', {
+      id,
+    })
+    return res.receipt ?? null
+  }
+
   return {
     mode: 'desktop-webview',
-    supportsConfirmation: false,
+    supportsConfirmation: true,
 
     getSuppliers: async () => {
       const res = await callDotnet<{ suppliers: Supplier[] }>('supplier.list')
@@ -790,33 +846,35 @@ export function createDesktopPurchaseService(
       return Array.isArray(res.receipts) ? res.receipts : []
     },
 
-    getReceipt: async (id) => {
-      const res = await callDotnet<{ receipt: PurchaseReceipt | null }>('purchase.get', {
-        id,
-      })
-      return res.receipt ?? null
-    },
+    getReceipt: getDesktopReceipt,
 
     validateDraft: validateDraftLocal,
 
-    validateForConfirmation: async () =>
-      validationFailure(
-        'status',
-        'Receipt confirmation is not enabled in desktop SQLite yet'
-      ),
+    validateForConfirmation: (target) =>
+      validateTargetForConfirmation(target, productsById, getDesktopReceipt),
 
     createDraft: (input) => saveThroughBridge(undefined, input),
 
     updateDraft: (id, input) => saveThroughBridge(id, input),
 
-    confirmReceipt: async () => ({
-      ok: false,
-      error: 'INVALID_STATUS',
-      validation: validationFailure(
-        'status',
-        'Receipt confirmation is not enabled in desktop SQLite yet'
-      ),
-    }),
+    confirmReceipt: async (id) => {
+      try {
+        const res = await callDotnet<{ receipt: PurchaseReceipt }>(
+          'purchase.confirm',
+          { id }
+        )
+        return {
+          ok: true,
+          receipt: res.receipt,
+          validation: { valid: true, fieldErrors: {}, summary: [] },
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Failed to confirm receipt'
+        const mapped = mapBridgeError(msg)
+        if (mapped) return mapped
+        throw err
+      }
+    },
 
     cancelDraft: async (id) => {
       try {
@@ -837,70 +895,6 @@ export function createDesktopPurchaseService(
       }
     },
   }
-}
-
-class HttpDomainError extends Error {
-  constructor(message: string) {
-    super(message)
-    this.name = 'HttpDomainError'
-  }
-}
-
-function normalizeBaseUrl(baseUrl?: string): string {
-  return (baseUrl ?? DEFAULT_DESKTOP_API_BASE_URL).trim().replace(/\/+$/, '')
-}
-
-async function fetchApiJson<T>(
-  baseUrl: string,
-  path: string,
-  init: RequestInit,
-  options: { fetchFn: typeof fetch; timeoutMs: number }
-): Promise<{ status: number; data: T }> {
-  const controller = new AbortController()
-  const timer = setTimeout(() => controller.abort(), options.timeoutMs)
-  let response: Response
-  try {
-    response = await options.fetchFn(`${baseUrl}${path}`, {
-      ...init,
-      signal: controller.signal,
-    })
-  } catch (err) {
-    const reason =
-      err instanceof Error && err.name === 'AbortError'
-        ? `timed out after ${options.timeoutMs}ms`
-        : err instanceof Error
-          ? err.message
-          : 'network error'
-    throw new Error(
-      `Desktop SQLite API unavailable at ${baseUrl} (${reason}). Ensure SmartWeighing Desktop is running.`
-    )
-  } finally {
-    clearTimeout(timer)
-  }
-
-  let parsed: unknown = null
-  try {
-    parsed = await response.json()
-  } catch {
-    parsed = null
-  }
-
-  if (!response.ok) {
-    const serverError =
-      parsed &&
-      typeof parsed === 'object' &&
-      'error' in parsed &&
-      typeof (parsed as { error?: unknown }).error === 'string'
-        ? (parsed as { error: string }).error
-        : `HTTP ${response.status}`
-
-    if (response.status >= 400 && response.status < 500) {
-      throw new HttpDomainError(serverError)
-    }
-    throw new Error(`Desktop SQLite API error (${response.status}): ${serverError}`)
-  }
-
-  return { status: response.status, data: parsed as T }
 }
 
 /** Reads active SQLite products from the desktop HTTP API. */
@@ -983,9 +977,29 @@ export function createHttpPurchaseService(
     }
   }
 
+  const getHttpReceipt = async (id: string) => {
+    try {
+      const res = await fetchApiJson<{ receipt: PurchaseReceipt | null }>(
+        baseUrl,
+        `/api/purchases/${encodeURIComponent(id)}`,
+        {
+          method: 'GET',
+          headers: { Accept: 'application/json' },
+        },
+        { fetchFn, timeoutMs }
+      )
+      return res.data?.receipt ?? null
+    } catch (err) {
+      if (err instanceof HttpDomainError && err.message === 'RECEIPT_NOT_FOUND') {
+        return null
+      }
+      throw err
+    }
+  }
+
   return {
     mode: 'browser-http',
-    supportsConfirmation: false,
+    supportsConfirmation: true,
 
     getSuppliers: async () => {
       const res = await fetchApiJson<{ suppliers?: Supplier[] }>(
@@ -1078,46 +1092,45 @@ export function createHttpPurchaseService(
       return Array.isArray(res.data?.receipts) ? res.data.receipts : []
     },
 
-    getReceipt: async (id) => {
-      try {
-        const res = await fetchApiJson<{ receipt: PurchaseReceipt | null }>(
-          baseUrl,
-          `/api/purchases/${encodeURIComponent(id)}`,
-          {
-            method: 'GET',
-            headers: { Accept: 'application/json' },
-          },
-          { fetchFn, timeoutMs }
-        )
-        return res.data?.receipt ?? null
-      } catch (err) {
-        if (err instanceof HttpDomainError && err.message === 'RECEIPT_NOT_FOUND') {
-          return null
-        }
-        throw err
-      }
-    },
+    getReceipt: getHttpReceipt,
 
     validateDraft: validateDraftLocal,
 
-    validateForConfirmation: async () =>
-      validationFailure(
-        'status',
-        'Receipt confirmation is not enabled in desktop SQLite yet'
-      ),
+    validateForConfirmation: (target) =>
+      validateTargetForConfirmation(target, productsById, getHttpReceipt),
 
     createDraft: (input) => saveThroughHttp(undefined, input),
 
     updateDraft: (id, input) => saveThroughHttp(id, input),
 
-    confirmReceipt: async () => ({
-      ok: false,
-      error: 'INVALID_STATUS',
-      validation: validationFailure(
-        'status',
-        'Receipt confirmation is not enabled in desktop SQLite yet'
-      ),
-    }),
+    confirmReceipt: async (id) => {
+      try {
+        const res = await fetchApiJson<{ receipt: PurchaseReceipt }>(
+          baseUrl,
+          `/api/purchases/${encodeURIComponent(id)}/confirm`,
+          {
+            method: 'POST',
+            headers: {
+              Accept: 'application/json',
+              'Content-Type': 'application/json',
+            },
+            body: '{}',
+          },
+          { fetchFn, timeoutMs }
+        )
+        return {
+          ok: true,
+          receipt: res.data.receipt,
+          validation: { valid: true, fieldErrors: {}, summary: [] },
+        }
+      } catch (err) {
+        if (err instanceof HttpDomainError) {
+          const mapped = mapBridgeError(err.message)
+          if (mapped) return mapped
+        }
+        throw err
+      }
+    },
 
     cancelDraft: async (id) => {
       try {
@@ -1187,6 +1200,7 @@ export async function resolveBrowserPurchaseSession(
       service: createPurchaseService({
         suppliers: MOCK_SUPPLIERS,
         products: fallbackProducts,
+        supportsConfirmation: false,
       }),
       apiError: err instanceof Error ? err.message : 'Desktop SQLite API unavailable',
     }

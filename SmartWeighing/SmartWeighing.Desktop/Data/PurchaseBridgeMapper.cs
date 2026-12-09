@@ -147,6 +147,36 @@ public static class PurchaseBridgeMapper
             SourceDocumentId: GetOptionalString(el, "sourceDocumentId"));
     }
 
+    public static StockAdjustmentInput ParseStockAdjustmentInput(JsonElement el)
+    {
+        if (el.ValueKind != JsonValueKind.Object)
+            throw new InvalidOperationException("Stock adjustment payload must be a JSON object.");
+
+        if (!el.TryGetProperty("quantity", out var qtyProp) || qtyProp.ValueKind != JsonValueKind.Number)
+            throw new InvalidOperationException("INVALID_QUANTITY:Adjustment quantity must be a valid number");
+
+        long unitCostPaise = 0;
+        if (el.TryGetProperty("unitCost", out var costProp) &&
+            costProp.ValueKind != JsonValueKind.Null &&
+            costProp.ValueKind != JsonValueKind.Undefined)
+        {
+            if (costProp.ValueKind != JsonValueKind.Number)
+                throw new InvalidOperationException("INVALID_COST:Unit cost must be a valid number");
+            unitCostPaise = PurchaseStore.RupeesToPaise(costProp.GetDecimal());
+        }
+
+        return new StockAdjustmentInput(
+            RequestId: GetStringOrEmpty(el, "requestId"),
+            MovementType: GetStringOrEmpty(el, "movementType"),
+            ProductId: GetStringOrEmpty(el, "productId"),
+            SignedQtyMicros: PurchaseStore.QtyToMicros(qtyProp.GetDecimal()),
+            UnitCostPaise: unitCostPaise,
+            Reason: GetStringOrEmpty(el, "reason"),
+            BatchNumber: GetStringOrEmpty(el, "batchNumber"),
+            ExpiryDate: GetStringOrEmpty(el, "expiryDate"),
+            SourceDocumentId: GetOptionalString(el, "sourceDocumentId"));
+    }
+
     public static object ToStockMovementDto(StockMovementRecord m) => new
     {
         id = m.Id,
@@ -177,12 +207,32 @@ public static class PurchaseBridgeMapper
         updatedAt = b.UpdatedAt,
     };
 
-    public static object ToOpeningStockResultDto(OpeningStockResult res, decimal productCurrentStock) => new
+    public static object ToOpeningStockResultDto(
+        OpeningStockResult res,
+        decimal productCurrentStock,
+        decimal? productSellableStock = null,
+        decimal? productExpiredStock = null) => new
     {
         movement = ToStockMovementDto(res.Movement),
         balance = ToStockBalanceDto(res.Balance),
         alreadyPosted = res.AlreadyPosted,
         productCurrentStock,
+        productSellableStock = productSellableStock ?? productCurrentStock,
+        productExpiredStock = productExpiredStock ?? 0m,
+    };
+
+    public static object ToStockAdjustmentResultDto(
+        StockAdjustmentResult res,
+        decimal productCurrentStock,
+        decimal productSellableStock,
+        decimal productExpiredStock) => new
+    {
+        movement = ToStockMovementDto(res.Movement),
+        balance = ToStockBalanceDto(res.Balance),
+        alreadyPosted = res.AlreadyPosted,
+        productCurrentStock,
+        productSellableStock,
+        productExpiredStock,
     };
 
     private static string GetStringOrEmpty(JsonElement el, string name) =>

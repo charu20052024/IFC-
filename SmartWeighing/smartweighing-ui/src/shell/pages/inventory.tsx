@@ -1,46 +1,101 @@
 /* ==========================================================================
    Growth Enzyme WeighPOS — Inventory Shell Page
-   Wires OpeningStockPage to the active product catalogue and the desktop
-   SQLite WebView2 bridge (PurchaseStore.PostOpeningStock).
+   Wires Opening Stock and Wastage & Adjustments to:
+   - Desktop WebView2 SQLite when inside SmartWeighing.Desktop
+   - Desktop loopback HTTP API (127.0.0.1:5174) when localhost browser can reach Desktop
+   - Explicit read-only disabled state when Desktop host is unavailable
    ========================================================================== */
 
 import { useCallback, useEffect, useState } from 'react'
 import OpeningStockPage from '../../features/inventory-control/OpeningStockPage'
+import WastageAdjustmentPanel from '../../features/inventory-control/WastageAdjustmentPanel'
+import {
+  createDesktopOpeningStockService,
+  createUnavailableOpeningStockService,
+  resolveBrowserOpeningStockSession,
+  type OpeningStockService,
+} from '../../features/inventory-control/services/openingStockService'
+import {
+  createDesktopStockAdjustmentService,
+  createHttpStockAdjustmentService,
+  createUnavailableStockAdjustmentService,
+  type StockAdjustmentService,
+} from '../../features/inventory-control/services/stockAdjustmentService'
 import type { OpeningStockProductInfo } from '../../features/inventory-control/types/openingStock'
 import { isDesktop } from '../../webview'
-import { productService } from '../products/mock-data'
+import {
+  invalidateDesktopProductCache,
+  productService,
+  refreshDesktopProductStock,
+} from '../products/mock-data'
+
+type InventoryTab = 'opening' | 'adjustments'
 
 const mapOpeningProducts = (
   all: Awaited<ReturnType<typeof productService.listAll>>
 ): OpeningStockProductInfo[] =>
-  all.map((p) => ({
-    id: p.id,
-    nameEn: p.nameEn,
-    sku: p.sku,
-    unit: p.unit,
-    purchaseCost: p.purchaseCost,
-    currentStock: p.currentStock ?? 0,
-    batchTracking: p.batchTracking,
-    expiryTracking: p.expiryTracking,
-  }))
+  all.map((p) => {
+    const currentStock = p.currentStock ?? 0
+    return {
+      id: p.id,
+      nameEn: p.nameEn,
+      sku: p.sku,
+      unit: p.unit,
+      purchaseCost: p.purchaseCost,
+      currentStock,
+      sellableStock: p.sellableStock ?? currentStock,
+      expiredStock: p.expiredStock ?? 0,
+      batchTracking: p.batchTracking,
+      expiryTracking: p.expiryTracking,
+    }
+  })
 
 const InventoryShellPage = () => {
+  const [activeTab, setActiveTab] = useState<InventoryTab>('opening')
   const [products, setProducts] = useState<OpeningStockProductInfo[]>([])
+  const [openingService, setOpeningService] = useState<OpeningStockService | null>(null)
+  const [adjustmentService, setAdjustmentService] = useState<StockAdjustmentService | null>(null)
   const [loading, setLoading] = useState(true)
   const [loadError, setLoadError] = useState<string | null>(null)
-  const desktopHost = isDesktop()
+  const [apiError, setApiError] = useState<string | null>(null)
+  const [connectionEpoch, setConnectionEpoch] = useState(0)
+
+  const handleReconnectDesktop = useCallback(() => {
+    setLoading(true)
+    setConnectionEpoch((n) => n + 1)
+  }, [])
 
   useEffect(() => {
     let active = true
     void (async () => {
       try {
-        const all = await productService.listAll({ status: 'active' })
+        if (isDesktop()) {
+          const all = await productService.listAll({ status: 'active' })
+          if (!active) return
+          setProducts(mapOpeningProducts(all))
+          setOpeningService(createDesktopOpeningStockService())
+          setAdjustmentService(createDesktopStockAdjustmentService())
+          setApiError(null)
+          setLoadError(null)
+          return
+        }
+
+        const session = await resolveBrowserOpeningStockSession()
         if (!active) return
-        setProducts(mapOpeningProducts(all))
+        setProducts(session.products)
+        setOpeningService(session.service)
+        setAdjustmentService(
+          session.mode === 'browser-http'
+            ? createHttpStockAdjustmentService()
+            : createUnavailableStockAdjustmentService(session.apiError)
+        )
+        setApiError(session.apiError)
         setLoadError(null)
       } catch {
         if (!active) return
         setProducts([])
+        setOpeningService(isDesktop() ? null : createUnavailableOpeningStockService())
+        setAdjustmentService(isDesktop() ? null : createUnavailableStockAdjustmentService())
         setLoadError('Could not load the active product catalogue')
       } finally {
         if (active) setLoading(false)
@@ -49,21 +104,49 @@ const InventoryShellPage = () => {
     return () => {
       active = false
     }
-  }, [])
+  }, [connectionEpoch])
 
-  const handleStockUpdated = useCallback((productId: string, updatedCurrentStock: number) => {
-    setProducts((prev) =>
-      prev.map((p) =>
-        p.id === productId ? { ...p, currentStock: updatedCurrentStock } : p
+  const handleStockUpdated = useCallback(
+    (
+      productId: string,
+      updatedCurrentStock: number,
+      updatedSellableStock?: number,
+      updatedExpiredStock?: number
+    ) => {
+      refreshDesktopProductStock(
+        productId,
+        updatedCurrentStock,
+        updatedSellableStock,
+        updatedExpiredStock
       )
-    )
-  }, [])
+      invalidateDesktopProductCache()
+      setProducts((prev) =>
+        prev.map((p) =>
+          p.id === productId
+            ? {
+                ...p,
+                currentStock: updatedCurrentStock,
+                ...(updatedSellableStock !== undefined
+                  ? { sellableStock: updatedSellableStock }
+                  : {}),
+                ...(updatedExpiredStock !== undefined
+                  ? { expiredStock: updatedExpiredStock }
+                  : {}),
+              }
+            : p
+        )
+      )
+    },
+    []
+  )
 
-  if (loading) {
+  if (loading || !openingService || !adjustmentService) {
     return (
       <div className="opening-page">
         <div className="opening-card" role="status" aria-busy="true">
-          <div className="opening-empty">Loading active products for opening stock…</div>
+          <div className="opening-empty">
+            Checking desktop ledger connection and active products…
+          </div>
         </div>
       </div>
     )
@@ -81,11 +164,50 @@ const InventoryShellPage = () => {
   }
 
   return (
-    <OpeningStockPage
-      products={products}
-      desktopMode={desktopHost}
-      onStockUpdated={handleStockUpdated}
-    />
+    <div className="inventory-workspace">
+      <div className="inventory-tabs" role="tablist" aria-label="Inventory workflows">
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === 'opening'}
+          className={`inventory-tabs__tab${
+            activeTab === 'opening' ? ' inventory-tabs__tab--active' : ''
+          }`}
+          onClick={() => setActiveTab('opening')}
+        >
+          Opening stock
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === 'adjustments'}
+          className={`inventory-tabs__tab${
+            activeTab === 'adjustments' ? ' inventory-tabs__tab--active' : ''
+          }`}
+          onClick={() => setActiveTab('adjustments')}
+        >
+          Wastage &amp; adjustments
+        </button>
+      </div>
+
+      {activeTab === 'opening' ? (
+        <OpeningStockPage
+          products={products}
+          service={openingService}
+          apiError={apiError}
+          onReconnectDesktop={isDesktop() ? undefined : handleReconnectDesktop}
+          onStockUpdated={handleStockUpdated}
+        />
+      ) : (
+        <WastageAdjustmentPanel
+          products={products}
+          service={adjustmentService}
+          apiError={apiError}
+          onReconnectDesktop={isDesktop() ? undefined : handleReconnectDesktop}
+          onStockUpdated={handleStockUpdated}
+        />
+      )}
+    </div>
   )
 }
 

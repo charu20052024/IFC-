@@ -15,6 +15,7 @@ import {
   validateOpeningStockInput,
   type MappedOpeningBridgeError,
   type OpeningStockService,
+  type OpeningStorageMode,
 } from './services/openingStockService'
 import type {
   OpeningStockDraftInput,
@@ -28,7 +29,14 @@ export interface OpeningStockPageProps {
   products: readonly OpeningStockProductInfo[]
   service?: OpeningStockService
   desktopMode?: boolean
-  onStockUpdated?: (productId: string, updatedCurrentStock: number) => void
+  apiError?: string | null
+  onReconnectDesktop?: () => void
+  onStockUpdated?: (
+    productId: string,
+    updatedCurrentStock: number,
+    updatedSellableStock?: number,
+    updatedExpiredStock?: number
+  ) => void
 }
 
 const DEFAULT_REASON = 'Opening stock count'
@@ -54,6 +62,8 @@ const OpeningStockPage = ({
   products,
   service: externalService,
   desktopMode: desktopModeOverride,
+  apiError,
+  onReconnectDesktop,
   onStockUpdated,
 }: OpeningStockPageProps) => {
   const service = useMemo(
@@ -61,6 +71,12 @@ const OpeningStockPage = ({
     [externalService]
   )
   const isDesktopHost = desktopModeOverride ?? service.isDesktopAvailable
+  const effectiveMode: OpeningStorageMode =
+    desktopModeOverride === false
+      ? 'desktop-unavailable'
+      : desktopModeOverride === true && service.mode === 'desktop-unavailable'
+        ? 'desktop-webview'
+        : service.mode
 
   const sortedProducts = useMemo(
     () => [...products].sort((a, b) => a.nameEn.localeCompare(b.nameEn)),
@@ -213,7 +229,9 @@ const OpeningStockPage = ({
       setLastResult(outcome.result)
       onStockUpdated?.(
         outcome.result.movement.productId,
-        outcome.result.productCurrentStock
+        outcome.result.productCurrentStock,
+        outcome.result.productSellableStock,
+        outcome.result.productExpiredStock
       )
       setQuantityRaw('')
       setBatchNumber('')
@@ -238,7 +256,11 @@ const OpeningStockPage = ({
           <div className="opening-page__title-row">
             <h2 className="opening-page__title">Opening stock</h2>
             <Badge variant={isDesktopHost ? 'secondary' : 'neutral'}>
-              {isDesktopHost ? 'Desktop SQLite' : 'Desktop required'}
+              {effectiveMode === 'browser-http'
+                ? 'Connected to desktop SQLite'
+                : isDesktopHost
+                  ? 'Desktop SQLite'
+                  : 'Desktop required'}
             </Badge>
           </div>
           <p className="opening-page__subtitle">
@@ -253,13 +275,30 @@ const OpeningStockPage = ({
           <p className="opening-page__banner-title">Desktop host required for opening stock</p>
           <p className="opening-page__banner-detail">
             Browser preview cannot write directly to the desktop SQLite stock ledger and does not
-            fall back to product JSON or local storage. Open Inventory inside SmartWeighing.Desktop
-            to post opening balances.
+            fall back to product JSON or local storage. Open SmartWeighing.Desktop on this machine
+            to post opening balances from localhost or directly in the desktop window.
           </p>
+          {apiError && (
+            <p className="opening-page__banner-detail" style={{ marginTop: 4 }}>
+              {apiError}
+            </p>
+          )}
+          {onReconnectDesktop && (
+            <div className="opening-page__banner-actions">
+              <Button
+                type="button"
+                variant="secondary"
+                size="sm"
+                onClick={onReconnectDesktop}
+              >
+                Reconnect desktop
+              </Button>
+            </div>
+          )}
         </div>
       )}
 
-      {sortedProducts.length === 0 && (
+      {isDesktopHost && sortedProducts.length === 0 && (
         <div className="opening-page__banner" role="status">
           <p className="opening-page__banner-title">No active products available</p>
           <p className="opening-page__banner-detail">

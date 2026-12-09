@@ -4,6 +4,12 @@
    PurchaseStore.PostOpeningStock.
    ========================================================================== */
 
+import {
+  DesktopHttpDomainError,
+  type DesktopHttpOptions,
+  fetchDesktopApiJson,
+  normalizeDesktopBaseUrl,
+} from '../../../shell/desktopApi'
 import { callDotnet, isDesktop } from '../../../webview'
 import type {
   OpeningStockDraftInput,
@@ -165,7 +171,13 @@ export type OpeningPostOutcome =
   | { ok: true; result: OpeningStockPostResult }
   | { ok: false; error: MappedOpeningBridgeError }
 
+export type OpeningStorageMode =
+  | 'desktop-webview'
+  | 'browser-http'
+  | 'desktop-unavailable'
+
 export interface OpeningStockService {
+  readonly mode: OpeningStorageMode
   readonly isDesktopAvailable: boolean
   listOpeningMovements: (productId?: string) => Promise<OpeningStockMovementDto[]>
   postOpeningStock: (
@@ -186,6 +198,10 @@ export function createDesktopOpeningStockService(
   const checkDesktop = options.desktopCheck ?? isDesktop
 
   return {
+    get mode(): OpeningStorageMode {
+      return checkDesktop() ? 'desktop-webview' : 'desktop-unavailable'
+    },
+
     get isDesktopAvailable() {
       return checkDesktop()
     },
@@ -226,5 +242,191 @@ export function createDesktopOpeningStockService(
         return { ok: false, error: mapOpeningBridgeError(raw) }
       }
     },
+  }
+}
+
+/** Reads active SQLite products (including tracking & ledger stock) from the desktop HTTP API. */
+export async function fetchDesktopOpeningProducts(
+  options: DesktopHttpOptions = {}
+): Promise<OpeningStockProductInfo[]> {
+  const baseUrl = normalizeDesktopBaseUrl(options.baseUrl)
+  const fetchFn = options.fetchFn ?? fetch
+  const timeoutMs = options.timeoutMs ?? 2000
+
+  const { data } = await fetchDesktopApiJson<{
+    products?: {
+      id: string
+      nameEn: string
+      sku: string
+      unit?: string
+      purchaseCost?: number
+      currentStock?: number
+      sellableStock?: number
+      expiredStock?: number
+      batchTracking?: boolean
+      expiryTracking?: boolean
+    }[]
+  }>(
+    baseUrl,
+    '/api/products?status=active',
+    {
+      method: 'GET',
+      headers: { Accept: 'application/json' },
+    },
+    { fetchFn, timeoutMs }
+  )
+
+  return Array.isArray(data?.products)
+    ? data.products.map((p) => {
+        const currentStock =
+          typeof p.currentStock === 'number' && Number.isFinite(p.currentStock)
+            ? p.currentStock
+            : 0
+        const sellableStock =
+          typeof p.sellableStock === 'number' && Number.isFinite(p.sellableStock)
+            ? p.sellableStock
+            : currentStock
+        const expiredStock =
+          typeof p.expiredStock === 'number' && Number.isFinite(p.expiredStock)
+            ? p.expiredStock
+            : 0
+        return {
+          id: p.id,
+          nameEn: p.nameEn,
+          sku: p.sku,
+          unit: p.unit || 'kg',
+          purchaseCost:
+            typeof p.purchaseCost === 'number' && Number.isFinite(p.purchaseCost)
+              ? p.purchaseCost
+              : 0,
+          currentStock,
+          sellableStock,
+          expiredStock,
+          batchTracking: Boolean(p.batchTracking),
+          expiryTracking: Boolean(p.expiryTracking),
+        }
+      })
+    : []
+}
+
+/** Standalone browser OpeningStockService backed by the running desktop loopback HTTP API. */
+export function createHttpOpeningStockService(
+  options: DesktopHttpOptions = {}
+): OpeningStockService {
+  const baseUrl = normalizeDesktopBaseUrl(options.baseUrl)
+  const fetchFn = options.fetchFn ?? fetch
+  const timeoutMs = options.timeoutMs ?? 8000
+
+  return {
+    mode: 'browser-http',
+    isDesktopAvailable: true,
+
+    listOpeningMovements: async (productId?: string) => {
+      const params = new URLSearchParams({ limit: '25' })
+      if (productId) params.set('productId', productId)
+      const { data } = await fetchDesktopApiJson<{ movements?: OpeningStockMovementDto[] }>(
+        baseUrl,
+        `/api/inventory/opening-movements?${params.toString()}`,
+        {
+          method: 'GET',
+          headers: { Accept: 'application/json' },
+        },
+        { fetchFn, timeoutMs }
+      )
+      return Array.isArray(data?.movements) ? data.movements : []
+    },
+
+    postOpeningStock: async (input, product) => {
+      const normalized = normalizeOpeningStockPayload(input, product)
+      try {
+        const { data } = await fetchDesktopApiJson<OpeningStockPostResult>(
+          baseUrl,
+          '/api/inventory/opening-stock',
+          {
+            method: 'POST',
+            headers: {
+              Accept: 'application/json',
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({ openingStock: normalized }),
+          },
+          { fetchFn, timeoutMs }
+        )
+        return { ok: true, result: data }
+      } catch (err) {
+        if (err instanceof DesktopHttpDomainError) {
+          return { ok: false, error: mapOpeningBridgeError(err.message) }
+        }
+        const raw = err instanceof Error ? err.message : 'Desktop SQLite API call failed'
+        return { ok: false, error: mapOpeningBridgeError(raw) }
+      }
+    },
+  }
+}
+
+export function createUnavailableOpeningStockService(
+  apiError?: string | null
+): OpeningStockService {
+  const reason =
+    apiError?.trim() ||
+    'SmartWeighing.Desktop must be running on this machine to post opening stock to SQLite.'
+
+  return {
+    mode: 'desktop-unavailable',
+    isDesktopAvailable: false,
+
+    listOpeningMovements: async () => {
+      throw new Error(reason)
+    },
+
+    postOpeningStock: async () => ({
+      ok: false,
+      error: {
+        kind: 'bridge',
+        message: reason,
+        fieldErrors: {},
+      },
+    }),
+  }
+}
+
+export interface BrowserOpeningStockSession {
+  mode: Extract<OpeningStorageMode, 'browser-http' | 'desktop-unavailable'>
+  products: OpeningStockProductInfo[]
+  service: OpeningStockService
+  apiError: string | null
+}
+
+/**
+ * Connects localhost browser Inventory/Opening Stock to the running desktop SQLite
+ * loopback API, or explicitly returns a read-only disabled state when unavailable.
+ * Never falls back to browser localStorage or product JSON.
+ */
+export async function resolveBrowserOpeningStockSession(
+  options: DesktopHttpOptions = {}
+): Promise<BrowserOpeningStockSession> {
+  try {
+    const products = await fetchDesktopOpeningProducts({
+      ...options,
+      timeoutMs: options.timeoutMs ?? 2000,
+    })
+    return {
+      mode: 'browser-http',
+      products,
+      service: createHttpOpeningStockService({
+        baseUrl: options.baseUrl,
+        fetchFn: options.fetchFn,
+      }),
+      apiError: null,
+    }
+  } catch (err) {
+    const message =
+      err instanceof Error ? err.message : 'Desktop SQLite API unavailable'
+    return {
+      mode: 'desktop-unavailable',
+      products: [],
+      service: createUnavailableOpeningStockService(message),
+      apiError: message,
+    }
   }
 }

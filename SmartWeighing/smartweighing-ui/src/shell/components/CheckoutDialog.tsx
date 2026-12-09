@@ -3,9 +3,10 @@
    Received amount, balance, printable receipt.
    ========================================================================== */
 
-import { useMemo, useState } from 'react'
+import { useMemo, useRef, useState } from 'react'
 import { Button, Input } from '../../design-system/components'
 import { formatCurrency } from '../formatCurrency'
+import type { PosSaleDto } from '../services/posCheckoutService'
 import type { CartItem } from './BillingPanel'
 import type { Product } from './productTypes'
 
@@ -24,9 +25,12 @@ export interface CheckoutDialogProps {
   grandTotal: number
   paymentMethod: 'cash' | 'upi' | 'card'
   customerName: string
-  invoiceNumber: string
+  saleResult: PosSaleDto | null
+  submitting?: boolean
+  error?: string | null
+  offlineDisabled?: boolean
   onClose: () => void
-  onComplete: () => void
+  onFinalizeSale: (receivedAmount: number) => Promise<void>
 }
 
 const PAYMENT_LABELS: Record<'cash' | 'upi' | 'card', string> = {
@@ -37,19 +41,21 @@ const PAYMENT_LABELS: Record<'cash' | 'upi' | 'card', string> = {
 
 const CheckoutDialog = ({
   open,
-  lines,
   subtotal,
   tax,
   discount,
   grandTotal,
   paymentMethod,
   customerName,
-  invoiceNumber,
+  saleResult,
+  submitting = false,
+  error = null,
+  offlineDisabled = false,
   onClose,
-  onComplete,
+  onFinalizeSale,
 }: CheckoutDialogProps) => {
   const [receivedRaw, setReceivedRaw] = useState('')
-  const [showReceipt, setShowReceipt] = useState(false)
+  const submitGuardRef = useRef(false)
 
   const received = Number(receivedRaw)
   const receivedValid =
@@ -58,17 +64,28 @@ const CheckoutDialog = ({
   const change =
     paymentMethod === 'cash' && receivedValid ? received - grandTotal : 0
 
-  const now = useMemo(
-    () =>
-      new Date().toLocaleString('en-IN', {
+  const showReceipt = saleResult !== null
+
+  const formattedCommittedTime = useMemo(() => {
+    if (!saleResult?.createdAt) {
+      return new Date().toLocaleString('en-IN', {
         day: '2-digit',
         month: 'short',
         year: 'numeric',
         hour: '2-digit',
         minute: '2-digit',
-      }),
-    [open]
-  )
+      })
+    }
+    const parsed = new Date(saleResult.createdAt)
+    if (Number.isNaN(parsed.getTime())) return saleResult.businessDate
+    return parsed.toLocaleString('en-IN', {
+      day: '2-digit',
+      month: 'short',
+      year: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+    })
+  }, [saleResult])
 
   if (!open) return null
 
@@ -76,19 +93,23 @@ const CheckoutDialog = ({
     window.print()
   }
 
-  const handleComplete = () => {
-    if (!showReceipt) {
-      if (!receivedValid) return
-      setShowReceipt(true)
+  const handleComplete = async () => {
+    if (showReceipt) {
+      setReceivedRaw('')
+      onClose()
       return
     }
-    onComplete()
-    setShowReceipt(false)
-    setReceivedRaw('')
+    if (offlineDisabled || !receivedValid || submitting || submitGuardRef.current) return
+    submitGuardRef.current = true
+    try {
+      await onFinalizeSale(paymentMethod === 'cash' ? received : grandTotal)
+    } finally {
+      submitGuardRef.current = false
+    }
   }
 
   const handleCancel = () => {
-    setShowReceipt(false)
+    if (submitting) return
     setReceivedRaw('')
     onClose()
   }
@@ -108,13 +129,16 @@ const CheckoutDialog = ({
               {showReceipt ? 'Receipt' : 'Checkout'}
             </h2>
             <p className="dialog-description">
-              {invoiceNumber} · {PAYMENT_LABELS[paymentMethod]} · {customerName}
+              {showReceipt
+                ? `${saleResult.invoiceNumber} · ${PAYMENT_LABELS[saleResult.paymentMethod]} · ${saleResult.customerName}`
+                : `Pending sale · ${PAYMENT_LABELS[paymentMethod]} · ${customerName}`}
             </p>
           </div>
           <button
             type="button"
             className="dialog-close"
             aria-label="Close checkout"
+            disabled={submitting}
             onClick={handleCancel}
           >
             <svg
@@ -135,6 +159,12 @@ const CheckoutDialog = ({
         <div className="dialog-content">
           {!showReceipt ? (
             <div className="checkout-pay">
+              {error && (
+                <div className="checkout-pay__error" role="alert">
+                  {error}
+                </div>
+              )}
+
               <div className="checkout-pay__summary">
                 <div className="totals-row">
                   <span className="totals-row__label">Subtotal</span>
@@ -176,6 +206,7 @@ const CheckoutDialog = ({
                       step="0.01"
                       placeholder={grandTotal.toFixed(2)}
                       value={receivedRaw}
+                      disabled={submitting || offlineDisabled}
                       onChange={(e: React.ChangeEvent<HTMLInputElement>) =>
                         setReceivedRaw(e.target.value)
                       }
@@ -204,79 +235,111 @@ const CheckoutDialog = ({
           ) : (
             <div className="receipt" id="printable-receipt">
               <div className="receipt__ready" role="status">
-                Receipt ready · simulated weights
+                Receipt saved · SQLite stock deducted via FEFO
               </div>
               <header className="receipt__header">
                 <p className="receipt__store">WeighPOS</p>
-                <p className="receipt__meta">Growth Enzyme · Demo counter</p>
+                <p className="receipt__meta">Growth Enzyme · Retail Counter</p>
               </header>
               <div className="receipt__info">
-                <span>Invoice {invoiceNumber}</span>
-                <span>{now}</span>
+                <span>Invoice {saleResult.invoiceNumber}</span>
+                <span>{formattedCommittedTime}</span>
               </div>
               <div className="receipt__info">
-                <span>{customerName}</span>
-                <span>{PAYMENT_LABELS[paymentMethod]}</span>
+                <span>{saleResult.customerName}</span>
+                <span>{PAYMENT_LABELS[saleResult.paymentMethod]}</span>
               </div>
               <table className="receipt__table">
                 <thead>
                   <tr>
                     <th>Item</th>
-                    <th>Weight</th>
+                    <th>Qty</th>
                     <th>Rate</th>
                     <th>Amount</th>
                   </tr>
                 </thead>
                 <tbody>
-                  {lines.map(({ item, product, amount }) => (
-                    <tr key={item.lineId}>
-                      <td>{product.name}</td>
-                      <td>{item.weightKg.toFixed(3)} kg</td>
-                      <td>{formatCurrency(product.price)}</td>
-                      <td>{formatCurrency(amount)}</td>
-                    </tr>
-                  ))}
+                  {saleResult.lines.map((line) => {
+                    const lineLots = saleResult.allocations.filter(
+                      (a) => a.saleLineId === line.id
+                    )
+                    return (
+                      <tr key={line.id}>
+                        <td>
+                          <div>{line.productName}</div>
+                          {lineLots.some((a) => a.batchNumber || a.expiryDate) && (
+                            <div className="receipt__lot-meta">
+                              {lineLots
+                                .map((a) => {
+                                  const lotParts = [
+                                    a.batchNumber ? `Batch ${a.batchNumber}` : 'No batch',
+                                    a.expiryDate ? `exp ${a.expiryDate}` : 'no exp',
+                                  ]
+                                  return `${lotParts.join(' · ')} (${a.deductedQty.toFixed(3)} ${line.unit})`
+                                })
+                                .join(', ')}
+                            </div>
+                          )}
+                        </td>
+                        <td>
+                          {line.quantity.toFixed(3)} {line.unit}
+                        </td>
+                        <td>{formatCurrency(line.unitPrice)}</td>
+                        <td>{formatCurrency(line.lineTotal)}</td>
+                      </tr>
+                    )
+                  })}
                 </tbody>
               </table>
               <div className="receipt__totals">
                 <div className="receipt__row">
                   <span>Subtotal</span>
-                  <span>{formatCurrency(subtotal)}</span>
+                  <span>{formatCurrency(saleResult.subtotal)}</span>
                 </div>
                 <div className="receipt__row">
                   <span>Discount</span>
-                  <span>−{formatCurrency(discount)}</span>
+                  <span>−{formatCurrency(saleResult.discount)}</span>
                 </div>
                 <div className="receipt__row">
                   <span>Tax</span>
-                  <span>{formatCurrency(tax)}</span>
+                  <span>{formatCurrency(saleResult.taxTotal)}</span>
                 </div>
                 <div className="receipt__row receipt__row--total">
                   <span>Total</span>
-                  <span>{formatCurrency(grandTotal)}</span>
+                  <span>{formatCurrency(saleResult.grandTotal)}</span>
                 </div>
-                {paymentMethod === 'cash' && receivedValid && (
+                {saleResult.paymentMethod === 'cash' && (
                   <>
                     <div className="receipt__row">
                       <span>Received</span>
-                      <span>{formatCurrency(received)}</span>
+                      <span>{formatCurrency(saleResult.receivedAmount)}</span>
                     </div>
                     <div className="receipt__row">
                       <span>Change</span>
-                      <span>{formatCurrency(change)}</span>
+                      <span>{formatCurrency(saleResult.changeAmount)}</span>
                     </div>
                   </>
                 )}
               </div>
-              <p className="receipt__footer">Simulated weights · Demo checkout · No payment processed</p>
+              <p className="receipt__footer">
+                Simulated weights · Committed to SQLite ledger ({saleResult.businessDate})
+              </p>
             </div>
           )}
         </div>
 
         <div className="dialog-footer">
-          <Button type="button" variant="ghost" size="md" onClick={handleCancel}>
-            {showReceipt ? 'Close' : 'Cancel'}
-          </Button>
+          {!showReceipt && (
+            <Button
+              type="button"
+              variant="ghost"
+              size="md"
+              disabled={submitting}
+              onClick={handleCancel}
+            >
+              Cancel
+            </Button>
+          )}
           {showReceipt && (
             <Button type="button" variant="success" size="md" onClick={handlePrint}>
               Bill &amp; Print
@@ -286,8 +349,9 @@ const CheckoutDialog = ({
             type="button"
             variant="primary"
             size="md"
-            disabled={!showReceipt && paymentMethod === 'cash' && !receivedValid}
-            onClick={handleComplete}
+            isLoading={submitting}
+            disabled={!showReceipt && (offlineDisabled || !receivedValid || submitting)}
+            onClick={() => void handleComplete()}
           >
             {showReceipt ? 'New bill' : 'Complete sale'}
           </Button>

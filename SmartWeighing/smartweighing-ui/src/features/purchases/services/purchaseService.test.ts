@@ -1,4 +1,8 @@
+import { createElement } from 'react'
+import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import PurchasesPage from '../PurchasesPage'
+import ReceiptForm from '../components/ReceiptForm'
 import type { PurchaseReceipt, ReceiptDraftInput, Supplier } from '../types'
 import { computeReceiptTotals } from './calculations'
 import {
@@ -348,23 +352,103 @@ describe('purchaseService', () => {
     if (!missingConfirm.ok) expect(missingConfirm.error).toBe('NOT_FOUND')
   })
 
-  it('desktop service disables confirmation and rejects gracefully outside WebView2', async () => {
+  it('desktop service enables confirmation via WebView2 bridge and rejects outside WebView2', async () => {
     vi.stubGlobal('window', {})
     try {
       const desktop = createDesktopPurchaseService(PRODUCTS)
-      expect(desktop.supportsConfirmation).toBe(false)
+      expect(desktop.supportsConfirmation).toBe(true)
 
-      const check = await desktop.validateForConfirmation('grn-1')
-      expect(check.valid).toBe(false)
-      expect(check.fieldErrors.status).toMatch(/not enabled in desktop SQLite/i)
-
-      const confirm = await desktop.confirmReceipt('grn-1')
-      expect(confirm.ok).toBe(false)
-      if (!confirm.ok) expect(confirm.error).toBe('INVALID_STATUS')
-
+      await expect(desktop.validateForConfirmation('grn-1')).rejects.toThrow('NOT_DESKTOP')
+      await expect(desktop.confirmReceipt('grn-1')).rejects.toThrow('NOT_DESKTOP')
       await expect(desktop.listReceipts()).rejects.toThrow('NOT_DESKTOP')
     } finally {
       vi.unstubAllGlobals()
+    }
+
+    vi.resetModules()
+    const draftReceipt: PurchaseReceipt = {
+      id: 'grn-desk-1',
+      receiptNumber: 'GRN-0001',
+      supplierId: 'sup-1',
+      supplierName: 'Green Valley Farms',
+      supplierInvoiceNo: 'INV-DESK-1',
+      invoiceDate: '2026-12-09',
+      receivedDate: '2026-12-09',
+      purchaseOrderRef: '',
+      notes: '',
+      status: 'draft',
+      taxMode: 'exclusive',
+      discount: 0,
+      items: [
+        {
+          id: 'line-1',
+          productId: 'p001',
+          productName: 'Tomato',
+          sku: 'VEG001',
+          unit: 'kg',
+          orderedQty: 5,
+          receivedQty: 5,
+          unitCost: 40,
+          taxRate: 5,
+          taxAmount: 10,
+          lineTotal: 210,
+          batchNumber: '',
+          expiryDate: '',
+        },
+      ],
+      totalItems: 1,
+      totalOrderedQty: 5,
+      totalReceivedQty: 5,
+      subtotal: 200,
+      taxTotal: 10,
+      grandTotal: 210,
+      createdAt: '2026-12-09T10:00:00Z',
+      updatedAt: '2026-12-09T10:00:00Z',
+    }
+    let current = draftReceipt
+    const callDotnetMock = vi.fn(async (type: string, payload?: { id?: string }) => {
+      if (type === 'purchase.get') {
+        return { receipt: payload?.id === current.id ? current : null }
+      }
+      if (type === 'purchase.confirm') {
+        if (payload?.id !== current.id) throw new Error('RECEIPT_NOT_FOUND')
+        if (current.status !== 'draft') {
+          throw new Error('INVALID_STATUS:Receipt is already received and cannot be confirmed.')
+        }
+        current = { ...current, status: 'received', confirmedAt: '2026-12-09T10:05:00Z' }
+        return { receipt: current }
+      }
+      throw new Error(`Unexpected bridge call ${type}`)
+    })
+
+    vi.doMock('../../../webview', () => ({
+      isDesktop: () => true,
+      callDotnet: callDotnetMock,
+    }))
+    try {
+      const { createDesktopPurchaseService: createMockedDesktop } = await import('./purchaseService')
+      const desktop = createMockedDesktop(PRODUCTS)
+      expect(desktop.supportsConfirmation).toBe(true)
+
+      const validCheck = await desktop.validateForConfirmation('grn-desk-1')
+      expect(validCheck.valid).toBe(true)
+
+      const confirmed = await desktop.confirmReceipt('grn-desk-1')
+      expect(confirmed.ok).toBe(true)
+      if (confirmed.ok) expect(confirmed.receipt.status).toBe('received')
+      expect(callDotnetMock).toHaveBeenCalledWith('purchase.confirm', { id: 'grn-desk-1' })
+
+      // Duplicate/retried confirm after status switched -> safe INVALID_STATUS
+      const duplicate = await desktop.confirmReceipt('grn-desk-1')
+      expect(duplicate.ok).toBe(false)
+      if (!duplicate.ok) expect(duplicate.error).toBe('INVALID_STATUS')
+
+      const missing = await desktop.confirmReceipt('missing-id')
+      expect(missing.ok).toBe(false)
+      if (!missing.ok) expect(missing.error).toBe('NOT_FOUND')
+    } finally {
+      vi.doUnmock('../../../webview')
+      vi.resetModules()
     }
   })
 
@@ -484,6 +568,37 @@ describe('purchaseService', () => {
         receipts.set(id, updated)
         return jsonRes(200, { receipt: updated })
       }
+      if (url.pathname.startsWith('/api/purchases/') && url.pathname.endsWith('/confirm') && method === 'POST') {
+        const id = decodeURIComponent(
+          url.pathname.slice('/api/purchases/'.length, -'/confirm'.length)
+        )
+        const existing = receipts.get(id)
+        if (!existing) return jsonRes(404, { ok: false, error: 'RECEIPT_NOT_FOUND' })
+        if (existing.status !== 'draft') {
+          return jsonRes(409, { ok: false, error: `INVALID_STATUS:Cannot confirm ${existing.status}` })
+        }
+        if (!existing.supplierInvoiceNo.trim()) {
+          return jsonRes(400, { ok: false, error: 'INVALID_INVOICE_NO:Supplier invoice number is required.' })
+        }
+        const confirmed: PurchaseReceipt = {
+          ...existing,
+          status: 'received',
+          confirmedAt: '2026-12-09T10:10:00Z',
+          updatedAt: '2026-12-09T10:10:00Z',
+        }
+        receipts.set(id, confirmed)
+        // Simulate SQLite ledger update visible on /api/products
+        const firstLine = confirmed.items[0]
+        if (firstLine) {
+          const prod = dbProducts.find((p) => p.id === firstLine.productId)
+          if (prod) {
+            const current = (prod as PurchaseProductInfo & { currentStock?: number }).currentStock ?? 0
+            ;(prod as PurchaseProductInfo & { currentStock?: number }).currentStock =
+              current + firstLine.receivedQty
+          }
+        }
+        return jsonRes(200, { receipt: confirmed })
+      }
       if (url.pathname.startsWith('/api/purchases/') && method === 'GET') {
         const id = decodeURIComponent(url.pathname.slice('/api/purchases/'.length))
         const found = receipts.get(id)
@@ -499,6 +614,7 @@ describe('purchaseService', () => {
       { baseUrl: 'http://127.0.0.1:5174', fetchFn: mockApiFetch }
     )
     expect(session.mode).toBe('browser-http')
+    expect(session.service.supportsConfirmation).toBe(true)
     expect(session.products[0]?.id).toBe('prod-db-1')
 
     const created = await session.service.createDraft(
@@ -541,14 +657,52 @@ describe('purchaseService', () => {
     )
     expect(updated.ok).toBe(true)
 
-    // 2. Simulating localhost page refresh: new service instance still loads the saved & updated draft.
+    // Confirm another draft via HTTP API -> status switches to received and /api/products stock increases
+    const confirmable = await session.service.createDraft(
+      makeDraftInput({
+        supplierId: 'sup-db-1',
+        supplierInvoiceNo: 'INV-HTTP-CFM',
+        items: [
+          {
+            productId: 'prod-db-1',
+            orderedQty: 3,
+            receivedQty: 3,
+            unitCost: 45,
+            taxRate: 5,
+            batchNumber: 'B2',
+            expiryDate: '',
+          },
+        ],
+      })
+    )
+    expect(confirmable.ok).toBe(true)
+    if (!confirmable.ok) return
+    const confirmedHttp = await session.service.confirmReceipt(confirmable.receipt.id)
+    expect(confirmedHttp.ok).toBe(true)
+    if (confirmedHttp.ok) {
+      expect(confirmedHttp.receipt.status).toBe('received')
+      expect((dbProducts[0] as PurchaseProductInfo & { currentStock?: number }).currentStock).toBe(3)
+    }
+
+    // Repeated HTTP confirmation -> 409 INVALID_STATUS without altering stock
+    const reconfirmHttp = await session.service.confirmReceipt(confirmable.receipt.id)
+    expect(reconfirmHttp.ok).toBe(false)
+    if (!reconfirmHttp.ok) expect(reconfirmHttp.error).toBe('INVALID_STATUS')
+    expect((dbProducts[0] as PurchaseProductInfo & { currentStock?: number }).currentStock).toBe(3)
+
+    // Missing HTTP receipt -> 404 NOT_FOUND
+    const missingHttp = await session.service.confirmReceipt('does-not-exist')
+    expect(missingHttp.ok).toBe(false)
+    if (!missingHttp.ok) expect(missingHttp.error).toBe('NOT_FOUND')
+
+    // 2. Simulating localhost page refresh: new service instance still loads the saved & confirmed receipts.
     const reloadedSession = await resolveBrowserPurchaseSession(
       async () => PRODUCTS,
       { baseUrl: 'http://127.0.0.1:5174', fetchFn: mockApiFetch }
     )
     expect(reloadedSession.mode).toBe('browser-http')
     const listedAfterRefresh = await reloadedSession.service.listReceipts()
-    expect(listedAfterRefresh).toHaveLength(1)
+    expect(listedAfterRefresh).toHaveLength(2)
     expect(listedAfterRefresh[0].supplierInvoiceNo).toBe('INV-HTTP-2')
     expect((await reloadedSession.service.getReceipt(created.receipt.id))?.supplierInvoiceNo).toBe(
       'INV-HTTP-2'
@@ -563,17 +717,30 @@ describe('purchaseService', () => {
     if (!recancel.ok) expect(recancel.error).toBe('INVALID_STATUS')
   })
 
-  it('falls back to in-memory only at session startup and never silently falls back after a save failure', async () => {
+  it('falls back to in-memory only at session startup and disables confirmation in offline browser mode', async () => {
     const offlineFetch: typeof fetch = vi.fn().mockRejectedValue(new TypeError('Failed to fetch'))
     const fallbackSession = await resolveBrowserPurchaseSession(
       async () => PRODUCTS,
       { baseUrl: 'http://127.0.0.1:5174', fetchFn: offlineFetch }
     )
     expect(fallbackSession.mode).toBe('browser-memory')
-    expect(fallbackSession.service.supportsConfirmation).toBe(true)
+    expect(fallbackSession.service.supportsConfirmation).toBe(false)
     expect(fallbackSession.apiError).toMatch(/Desktop SQLite API unavailable/i)
 
-    // Mid-session disconnect during createDraft must throw instead of silently saving in memory.
+    const offlineDraft = await fallbackSession.service.createDraft(makeDraftInput())
+    expect(offlineDraft.ok).toBe(true)
+    if (offlineDraft.ok) {
+      const checkOffline = await fallbackSession.service.validateForConfirmation(offlineDraft.receipt.id)
+      expect(checkOffline.valid).toBe(false)
+      expect(checkOffline.fieldErrors.status).toMatch(/SmartWeighing\.Desktop must be running/i)
+
+      const confirmOffline = await fallbackSession.service.confirmReceipt(offlineDraft.receipt.id)
+      expect(confirmOffline.ok).toBe(false)
+      if (!confirmOffline.ok) expect(confirmOffline.error).toBe('INVALID_STATUS')
+      expect((await fallbackSession.service.getReceipt(offlineDraft.receipt.id))?.status).toBe('draft')
+    }
+
+    // Mid-session disconnect during createDraft/cancelDraft/confirmReceipt must throw instead of silently saving in memory.
     const disconnectingHttp = createHttpPurchaseService(PRODUCTS, {
       baseUrl: 'http://127.0.0.1:5174',
       fetchFn: offlineFetch,
@@ -583,6 +750,9 @@ describe('purchaseService', () => {
       /Desktop SQLite API unavailable/i
     )
     await expect(disconnectingHttp.cancelDraft('grn-1')).rejects.toThrow(
+      /Desktop SQLite API unavailable/i
+    )
+    await expect(disconnectingHttp.confirmReceipt('grn-1')).rejects.toThrow(
       /Desktop SQLite API unavailable/i
     )
   })
@@ -696,5 +866,50 @@ describe('purchaseService', () => {
     const createdInQuota = await quotaService.createDraft(makeDraftInput())
     expect(createdInQuota.ok).toBe(true)
     expect(await quotaService.listReceipts()).toHaveLength(1)
+  })
+
+  it('renders confirmation action for desktop/HTTP services and disables it for offline browser fallback', async () => {
+    const baseService = createPurchaseService({ products: PRODUCTS, now: createClock() })
+    const created = await baseService.createDraft(makeDraftInput())
+    expect(created.ok).toBe(true)
+    if (!created.ok) return
+
+    const httpLikeService = { ...baseService, mode: 'browser-http' as const, supportsConfirmation: true }
+    const offlineService = { ...baseService, mode: 'browser-memory' as const, supportsConfirmation: false }
+
+    const httpHtml = renderToStaticMarkup(
+      createElement(ReceiptForm, {
+        receipt: created.receipt,
+        suppliers: [],
+        products: PRODUCTS,
+        service: httpLikeService,
+        onBack: () => {},
+        onSaved: () => {},
+      })
+    )
+    expect(httpHtml).toContain('Validate &amp; confirm receipt')
+    expect(httpHtml).not.toContain('Desktop SQLite required to confirm receipts into stock')
+
+    const offlineHtml = renderToStaticMarkup(
+      createElement(ReceiptForm, {
+        receipt: created.receipt,
+        suppliers: [],
+        products: PRODUCTS,
+        service: offlineService,
+        onBack: () => {},
+        onSaved: () => {},
+      })
+    )
+    expect(offlineHtml).toContain('Desktop SQLite required to confirm receipts into stock')
+    expect(offlineHtml).not.toContain('Validate &amp; confirm receipt')
+
+    const offlinePageHtml = renderToStaticMarkup(
+      createElement(PurchasesPage, {
+        service: offlineService,
+        products: PRODUCTS,
+      })
+    )
+    expect(offlinePageHtml).toContain('Browser local storage')
+    expect(offlinePageHtml).toContain('desktop required to confirm stock')
   })
 })

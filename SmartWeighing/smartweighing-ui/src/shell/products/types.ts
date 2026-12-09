@@ -73,6 +73,8 @@ export interface Product {
   maxStockAlert?: number
   supplierMapping?: SupplierMapping
   currentStock?: number
+  sellableStock?: number
+  expiredStock?: number
   createdAt: string
   updatedAt: string
 }
@@ -88,6 +90,7 @@ export type ProductSortField =
   | 'sellingPrice'
   | 'mrp'
   | 'stock'
+  | 'expiredStock'
   | 'status'
   | 'createdAt'
 
@@ -128,9 +131,17 @@ export interface ProductConflicts {
 export interface ProductDraft
   extends Omit<
     Product,
-    'id' | 'internalId' | 'createdAt' | 'updatedAt' | 'currentStock'
+    | 'id'
+    | 'internalId'
+    | 'createdAt'
+    | 'updatedAt'
+    | 'currentStock'
+    | 'sellableStock'
+    | 'expiredStock'
   > {
   currentStock?: number
+  sellableStock?: number
+  expiredStock?: number
   /** Create-only: allocate SKU/PLU from backend sequences. */
   skuAuto?: boolean
   pluAuto?: boolean

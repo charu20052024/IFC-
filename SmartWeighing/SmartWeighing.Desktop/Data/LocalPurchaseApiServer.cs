@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Globalization;
 using System.IO;
 using System.Net;
 using System.Net.Sockets;
@@ -45,6 +46,7 @@ public sealed class LocalPurchaseApiServer : IDisposable
 
     private readonly Func<IReadOnlyList<JsonObject>> _listProducts;
     private readonly Func<PurchaseStore> _getPurchases;
+    private readonly Func<SaleStore>? _getSales;
     private readonly HashSet<string> _allowedOrigins;
     private readonly object _lifecycleLock = new();
 
@@ -57,10 +59,12 @@ public sealed class LocalPurchaseApiServer : IDisposable
         Func<IReadOnlyList<JsonObject>> listProducts,
         Func<PurchaseStore> getPurchases,
         int port = DefaultPort,
-        IEnumerable<string>? allowedOrigins = null)
+        IEnumerable<string>? allowedOrigins = null,
+        Func<SaleStore>? getSales = null)
     {
         _listProducts = listProducts ?? throw new ArgumentNullException(nameof(listProducts));
         _getPurchases = getPurchases ?? throw new ArgumentNullException(nameof(getPurchases));
+        _getSales = getSales;
 
         if (port is <= 0 or > 65535)
             throw new ArgumentOutOfRangeException(nameof(port), "Port must be between 1 and 65535.");
@@ -211,6 +215,10 @@ public sealed class LocalPurchaseApiServer : IDisposable
         {
             return RouteRequest(req.Method.ToUpperInvariant(), path, req.Query, req.Body, headers);
         }
+        catch (OverflowException)
+        {
+            return JsonError(400, "INVALID_NUMERIC_RANGE:Quantity or unit cost exceeds allowed numeric range.", headers);
+        }
         catch (InvalidOperationException ex)
         {
             var status = MapDomainErrorStatus(ex.Message);
@@ -323,7 +331,19 @@ public sealed class LocalPurchaseApiServer : IDisposable
         const string purchasePrefix = "/api/purchases/";
         if (path.StartsWith(purchasePrefix, StringComparison.Ordinal))
         {
-            var id = Uri.UnescapeDataString(path[purchasePrefix.Length..]);
+            var rest = path[purchasePrefix.Length..];
+            if (rest.EndsWith("/confirm", StringComparison.Ordinal))
+            {
+                var confirmId = Uri.UnescapeDataString(rest[..^"/confirm".Length]);
+                if (string.IsNullOrWhiteSpace(confirmId) || confirmId.Contains('/'))
+                    return JsonError(404, "RECEIPT_NOT_FOUND", headers);
+                if (method != "POST") return MethodNotAllowed(headers);
+
+                var confirmed = _getPurchases().Confirm(confirmId);
+                return JsonOk(200, new { receipt = PurchaseBridgeMapper.ToReceiptDto(confirmed) }, headers);
+            }
+
+            var id = Uri.UnescapeDataString(rest);
             if (string.IsNullOrWhiteSpace(id) || id.Contains('/'))
                 return JsonError(404, "NOT_FOUND", headers);
             if (method != "GET") return MethodNotAllowed(headers);
@@ -335,7 +355,356 @@ public sealed class LocalPurchaseApiServer : IDisposable
             return JsonOk(200, new { receipt = PurchaseBridgeMapper.ToReceiptDto(rec) }, headers);
         }
 
+        if (path == "/api/inventory/opening-movements")
+        {
+            if (method != "GET") return MethodNotAllowed(headers);
+            return ListOpeningMovements(query, headers);
+        }
+
+        if (path == "/api/inventory/opening-stock")
+        {
+            if (method != "POST") return MethodNotAllowed(headers);
+            return PostOpeningStock(body, headers);
+        }
+
+        if (path == "/api/inventory/balances")
+        {
+            if (method != "GET") return MethodNotAllowed(headers);
+            return ListInventoryBalances(query, headers);
+        }
+
+        if (path == "/api/inventory/movements")
+        {
+            if (method != "GET") return MethodNotAllowed(headers);
+            return ListInventoryMovements(query, headers);
+        }
+
+        if (path == "/api/inventory/adjustments")
+        {
+            if (method != "POST") return MethodNotAllowed(headers);
+            return PostInventoryAdjustment(body, headers);
+        }
+
+        if (path == "/api/pos/checkout")
+        {
+            if (method != "POST") return MethodNotAllowed(headers);
+            return PostPosCheckout(body, headers);
+        }
+
+        if (path == "/api/pos/sales")
+        {
+            if (method != "GET") return MethodNotAllowed(headers);
+            return ListPosSales(query, headers);
+        }
+
+        const string posSalePrefix = "/api/pos/sales/";
+        if (path.StartsWith(posSalePrefix, StringComparison.Ordinal))
+        {
+            var saleKey = Uri.UnescapeDataString(path[posSalePrefix.Length..]);
+            if (string.IsNullOrWhiteSpace(saleKey) || saleKey.Contains('/'))
+                return JsonError(404, "SALE_NOT_FOUND", headers);
+            if (method != "GET") return MethodNotAllowed(headers);
+            return GetPosSale(saleKey, headers);
+        }
+
+        if (path == "/api/pos/returns")
+        {
+            if (method != "POST") return MethodNotAllowed(headers);
+            return PostPosReturn(body, headers);
+        }
+
         return JsonError(404, "NOT_FOUND", headers);
+    }
+
+    private LocalApiResponse ListPosSales(
+        IReadOnlyDictionary<string, string> query,
+        Dictionary<string, string> headers)
+    {
+        if (_getSales is null)
+            return JsonError(503, "POS_UNAVAILABLE:POS sales service is not configured.", headers);
+
+        query.TryGetValue("search", out var search);
+        var limit = 50;
+        if (query.TryGetValue("limit", out var rawLim) &&
+            int.TryParse(rawLim, out var parsedLim) &&
+            parsedLim is > 0 and <= 200)
+        {
+            limit = parsedLim;
+        }
+
+        var sales = _getSales().ListSales(search, limit)
+            .Select(PosBridgeDispatcher.ToSaleSummaryDto)
+            .ToList();
+        return JsonOk(200, new { sales }, headers);
+    }
+
+    private LocalApiResponse GetPosSale(string saleIdOrInvoice, Dictionary<string, string> headers)
+    {
+        if (_getSales is null)
+            return JsonError(503, "POS_UNAVAILABLE:POS sales service is not configured.", headers);
+
+        var context = _getSales().GetSaleReturnContext(saleIdOrInvoice);
+        if (context is null)
+            return JsonError(404, "SALE_NOT_FOUND", headers);
+
+        return JsonOk(200, new { context = PosBridgeDispatcher.ToReturnContextDto(context) }, headers);
+    }
+
+    private LocalApiResponse PostPosReturn(string body, Dictionary<string, string> headers)
+    {
+        if (_getSales is null)
+            return JsonError(503, "POS_UNAVAILABLE:POS returns service is not configured.", headers);
+
+        var root = ParseJsonObject(body);
+        var inputEl = root.TryGetProperty("saleReturn", out var nested) &&
+                      nested.ValueKind == JsonValueKind.Object
+            ? nested
+            : root;
+
+        var parsed = PosBridgeDispatcher.ParsePostSaleReturnInput(inputEl);
+        var sales = _getSales();
+        var result = sales.PostReturn(parsed);
+        var freshContext = sales.GetSaleReturnContext(result.ReturnRecord.SaleId)!;
+
+        var affectedIds = result.ReturnRecord.Lines
+            .Where(l => l.Condition == "resellable")
+            .Select(l => l.ProductId)
+            .Distinct(StringComparer.Ordinal)
+            .ToHashSet(StringComparer.Ordinal);
+
+        var productsById = _listProducts()
+            .Where(p => p["id"]?.GetValue<string>() is { Length: > 0 } pid && affectedIds.Contains(pid))
+            .ToDictionary(p => p["id"]!.GetValue<string>(), StringComparer.Ordinal);
+
+        var updatedStocks = affectedIds.Select(pid =>
+        {
+            productsById.TryGetValue(pid, out var prod);
+            return (object)new
+            {
+                productId = pid,
+                currentStock = ReadDecimal(prod?["currentStock"]),
+                sellableStock = ReadDecimal(prod?["sellableStock"]),
+                expiredStock = ReadDecimal(prod?["expiredStock"]),
+            };
+        }).ToList();
+
+        return JsonOk(
+            result.AlreadyCommitted ? 200 : 201,
+            PosBridgeDispatcher.ToPostReturnDto(result, freshContext, updatedStocks),
+            headers);
+    }
+
+    private LocalApiResponse PostPosCheckout(string body, Dictionary<string, string> headers)
+    {
+        if (_getSales is null)
+            return JsonError(503, "POS_UNAVAILABLE:POS checkout service is not configured.", headers);
+
+        var root = ParseJsonObject(body);
+        var inputEl = root.TryGetProperty("checkout", out var nested) &&
+                      nested.ValueKind == JsonValueKind.Object
+            ? nested
+            : root;
+
+        var parsed = PosBridgeDispatcher.ParseFinalizeSaleInput(inputEl);
+        var result = _getSales().FinalizeSale(parsed);
+
+        var affectedIds = result.Sale.Lines
+            .Select(l => l.ProductId)
+            .Distinct(StringComparer.Ordinal)
+            .ToHashSet(StringComparer.Ordinal);
+
+        var productsById = _listProducts()
+            .Where(p => p["id"]?.GetValue<string>() is { Length: > 0 } pid && affectedIds.Contains(pid))
+            .ToDictionary(p => p["id"]!.GetValue<string>(), StringComparer.Ordinal);
+
+        var updatedStocks = affectedIds.Select(pid =>
+        {
+            productsById.TryGetValue(pid, out var prod);
+            return (object)new
+            {
+                productId = pid,
+                currentStock = ReadDecimal(prod?["currentStock"]),
+                sellableStock = ReadDecimal(prod?["sellableStock"]),
+                expiredStock = ReadDecimal(prod?["expiredStock"]),
+            };
+        }).ToList();
+
+        return JsonOk(
+            result.AlreadyCommitted ? 200 : 201,
+            PosBridgeDispatcher.ToCheckoutDto(result, updatedStocks),
+            headers);
+    }
+
+    private LocalApiResponse ListOpeningMovements(
+        IReadOnlyDictionary<string, string> query,
+        Dictionary<string, string> headers)
+    {
+        var productId = query.TryGetValue("productId", out var pid) && !string.IsNullOrWhiteSpace(pid)
+            ? pid.Trim()
+            : null;
+
+        var limit = 50;
+        if (query.TryGetValue("limit", out var rawLim) &&
+            int.TryParse(rawLim, out var parsedLimit) &&
+            parsedLimit is > 0 and <= 200)
+        {
+            limit = parsedLimit;
+        }
+
+        var movements = _getPurchases().ListMovements(productId: productId)
+            .Where(m => string.Equals(m.MovementType, "opening", StringComparison.Ordinal))
+            .Reverse()
+            .Take(limit)
+            .Select(PurchaseBridgeMapper.ToStockMovementDto)
+            .ToList();
+
+        return JsonOk(200, new { movements }, headers);
+    }
+
+    private LocalApiResponse PostOpeningStock(string body, Dictionary<string, string> headers)
+    {
+        var root = ParseJsonObject(body);
+        var inputEl = root.TryGetProperty("openingStock", out var nested) &&
+                      nested.ValueKind == JsonValueKind.Object
+            ? nested
+            : root;
+
+        var input = PurchaseBridgeMapper.ParseOpeningStockInput(inputEl);
+        var purchases = _getPurchases();
+        var result = purchases.PostOpeningStock(input);
+        var (currentStock, sellableStock, expiredStock) = ReadProductStocksForApi(
+            result.Movement.ProductId,
+            purchases,
+            (decimal)result.Balance.QuantityMicros / PurchaseStore.QtyMicrosPerUnit);
+
+        return JsonOk(
+            result.AlreadyPosted ? 200 : 201,
+            PurchaseBridgeMapper.ToOpeningStockResultDto(
+                result,
+                currentStock,
+                sellableStock,
+                expiredStock),
+            headers);
+    }
+
+    private LocalApiResponse ListInventoryBalances(
+        IReadOnlyDictionary<string, string> query,
+        Dictionary<string, string> headers)
+    {
+        var productId = query.TryGetValue("productId", out var pid) && !string.IsNullOrWhiteSpace(pid)
+            ? pid.Trim()
+            : null;
+        var includeZero = query.TryGetValue("includeZero", out var iz) &&
+                          string.Equals(iz, "true", StringComparison.OrdinalIgnoreCase);
+
+        var today = DateOnly.FromDateTime(DateTime.Now);
+        var balances = _getPurchases().ListBalances(productId: productId)
+            .Where(b => includeZero || b.QuantityMicros > 0)
+            .Select(b => new
+            {
+                productId = b.ProductId,
+                batchNumber = b.BatchNumber,
+                expiryDate = b.ExpiryDate,
+                quantity = (decimal)b.QuantityMicros / PurchaseStore.QtyMicrosPerUnit,
+                avgUnitCost = (decimal)b.AvgUnitCostPaise / 100m,
+                isExpired = !string.IsNullOrWhiteSpace(b.ExpiryDate) &&
+                            (!DateOnly.TryParseExact(
+                                 b.ExpiryDate.Trim(),
+                                 "yyyy-MM-dd",
+                                 CultureInfo.InvariantCulture,
+                                 DateTimeStyles.None,
+                                 out var exp) ||
+                             exp < today),
+                updatedAt = b.UpdatedAt,
+            })
+            .ToList();
+
+        return JsonOk(200, new { balances }, headers);
+    }
+
+    private LocalApiResponse ListInventoryMovements(
+        IReadOnlyDictionary<string, string> query,
+        Dictionary<string, string> headers)
+    {
+        var productId = query.TryGetValue("productId", out var pid) && !string.IsNullOrWhiteSpace(pid)
+            ? pid.Trim()
+            : null;
+
+        var types = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (query.TryGetValue("type", out var rawType) && !string.IsNullOrWhiteSpace(rawType))
+        {
+            foreach (var part in rawType.Split(',', StringSplitOptions.RemoveEmptyEntries))
+            {
+                var trimmed = part.Trim();
+                if (!string.IsNullOrEmpty(trimmed)) types.Add(trimmed);
+            }
+        }
+
+        var limit = 50;
+        if (query.TryGetValue("limit", out var rawLim) &&
+            int.TryParse(rawLim, out var parsedLimit) &&
+            parsedLimit is > 0 and <= 200)
+        {
+            limit = parsedLimit;
+        }
+
+        var movQuery = _getPurchases().ListMovements(productId: productId).AsEnumerable();
+        if (types.Count > 0)
+            movQuery = movQuery.Where(m => types.Contains(m.MovementType));
+
+        var movements = movQuery
+            .Reverse()
+            .Take(limit)
+            .Select(PurchaseBridgeMapper.ToStockMovementDto)
+            .ToList();
+
+        return JsonOk(200, new { movements }, headers);
+    }
+
+    private LocalApiResponse PostInventoryAdjustment(string body, Dictionary<string, string> headers)
+    {
+        var root = ParseJsonObject(body);
+        var inputEl = root.TryGetProperty("adjustment", out var nested) &&
+                      nested.ValueKind == JsonValueKind.Object
+            ? nested
+            : root;
+
+        var input = PurchaseBridgeMapper.ParseStockAdjustmentInput(inputEl);
+        var purchases = _getPurchases();
+        var result = purchases.PostStockAdjustment(input);
+        var (currentStock, sellableStock, expiredStock) = ReadProductStocksForApi(
+            result.Movement.ProductId,
+            purchases,
+            0m);
+
+        return JsonOk(
+            result.AlreadyPosted ? 200 : 201,
+            PurchaseBridgeMapper.ToStockAdjustmentResultDto(
+                result,
+                currentStock,
+                sellableStock,
+                expiredStock),
+            headers);
+    }
+
+    private (decimal CurrentStock, decimal SellableStock, decimal ExpiredStock) ReadProductStocksForApi(
+        string productId,
+        PurchaseStore purchases,
+        decimal fallbackCurrent)
+    {
+        var prod = _listProducts()
+            .FirstOrDefault(p => string.Equals(p["id"]?.GetValue<string>(), productId, StringComparison.Ordinal));
+        if (prod is not null)
+        {
+            var curr = ReadDecimal(prod["currentStock"], fallbackCurrent);
+            var sell = ReadDecimal(prod["sellableStock"], curr);
+            var exp = ReadDecimal(prod["expiredStock"], 0m);
+            return (curr, sell, exp);
+        }
+
+        var totalMicros = purchases.ListBalances(productId).Sum(b => b.QuantityMicros);
+        var computed = (decimal)totalMicros / PurchaseStore.QtyMicrosPerUnit;
+        return (computed, computed, 0m);
     }
 
     private LocalApiResponse SaveSupplier(string body, Dictionary<string, string> headers)
@@ -353,7 +722,7 @@ public sealed class LocalPurchaseApiServer : IDisposable
         foreach (var obj in rawProducts)
         {
 
-            var isActive = obj["isActive"]?.GetValue<bool>() ?? true;
+            var isActive = ReadBool(obj["isActive"], fallback: true);
             if (string.Equals(statusFilter, "active", StringComparison.OrdinalIgnoreCase) && !isActive)
                 continue;
             if (string.Equals(statusFilter, "inactive", StringComparison.OrdinalIgnoreCase) && isActive)
@@ -361,9 +730,24 @@ public sealed class LocalPurchaseApiServer : IDisposable
 
             var id = obj["id"]?.GetValue<string>() ?? string.Empty;
             var nameEn = obj["nameEn"]?.GetValue<string>() ?? string.Empty;
+            var shortLabel = obj["shortLabel"]?.GetValue<string>() ?? string.Empty;
+            var category = obj["category"]?.GetValue<string>() ?? string.Empty;
             var sku = obj["sku"]?.GetValue<string>() ?? string.Empty;
+            var plu = obj["plu"]?.GetValue<string>() ?? string.Empty;
+            var sellMode = obj["sellMode"]?.GetValue<string>() ?? "weight";
             var unit = obj["unit"]?.GetValue<string>() ?? "kg";
-            var expiryTracking = obj["expiryTracking"]?.GetValue<bool>() ?? false;
+            var pricingBaseQty = ReadDecimal(obj["pricingBaseQty"], fallback: 1m);
+            var prepackWeight = ReadNullableDecimal(obj["prepackWeight"]);
+            var prepackUnit = obj["prepackUnit"]?.GetValue<string>();
+            var pricePerPack = ReadNullableDecimal(obj["pricePerPack"]);
+            var barcodes = obj["barcodes"]?.DeepClone() as JsonArray ?? new JsonArray();
+            var sellingPrice = ReadDecimal(obj["sellingPrice"]);
+            var purchaseCost = ReadDecimal(obj["purchaseCost"]);
+            var currentStock = ReadDecimal(obj["currentStock"]);
+            var sellableStock = ReadDecimal(obj["sellableStock"], fallback: currentStock);
+            var expiredStock = ReadDecimal(obj["expiredStock"]);
+            var batchTracking = ReadBool(obj["batchTracking"]);
+            var expiryTracking = ReadBool(obj["expiryTracking"]);
 
             if (string.IsNullOrWhiteSpace(id)) continue;
 
@@ -371,13 +755,54 @@ public sealed class LocalPurchaseApiServer : IDisposable
             {
                 id,
                 nameEn,
+                shortLabel,
+                category,
                 sku,
+                plu,
+                sellMode,
                 unit,
+                pricingBaseQty,
+                prepackWeight,
+                prepackUnit,
+                pricePerPack,
+                barcodes,
+                sellingPrice,
+                purchaseCost,
+                currentStock,
+                sellableStock,
+                expiredStock,
+                batchTracking,
                 expiryTracking,
                 isActive,
             });
         }
         return list;
+    }
+
+    private static decimal? ReadNullableDecimal(JsonNode? node)
+    {
+        if (node is null) return null;
+        return node is JsonValue v &&
+               (v.TryGetValue<decimal>(out _) || v.TryGetValue<double>(out _) || v.TryGetValue<long>(out _))
+            ? ReadDecimal(node)
+            : null;
+    }
+
+    private static decimal ReadDecimal(JsonNode? node, decimal fallback = 0m)
+    {
+        if (node is JsonValue v)
+        {
+            if (v.TryGetValue<decimal>(out var d)) return d;
+            if (v.TryGetValue<double>(out var dbl)) return Convert.ToDecimal(dbl);
+            if (v.TryGetValue<long>(out var l)) return l;
+        }
+        return fallback;
+    }
+
+    private static bool ReadBool(JsonNode? node, bool fallback = false)
+    {
+        if (node is JsonValue v && v.TryGetValue<bool>(out var b)) return b;
+        return fallback;
     }
 
     private async Task AcceptLoopAsync(HttpListener listener, CancellationToken token)
@@ -558,10 +983,17 @@ public sealed class LocalPurchaseApiServer : IDisposable
 
     private static int MapDomainErrorStatus(string message)
     {
-        if (message == "RECEIPT_NOT_FOUND") return 404;
+        if (message == "RECEIPT_NOT_FOUND" || message == "SALE_NOT_FOUND")
+            return 404;
         if (message.StartsWith("INVALID_STATUS:", StringComparison.Ordinal) ||
+            message.StartsWith("CONFLICT_REQUEST_ID:", StringComparison.Ordinal) ||
+            message.StartsWith("INSUFFICIENT_STOCK:", StringComparison.Ordinal) ||
+            message.StartsWith("PRODUCT_INACTIVE:", StringComparison.Ordinal) ||
+            message.StartsWith("OVER_RETURN:", StringComparison.Ordinal) ||
             message == "DUPLICATE_SUPPLIER_CODE")
+        {
             return 409;
+        }
         return 400;
     }
 

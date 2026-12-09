@@ -140,4 +140,53 @@ describe('productService seeding flags', () => {
     expect(callDotnetMock).toHaveBeenCalledTimes(1)
     expect(callDotnetMock).toHaveBeenCalledWith('product.list')
   })
+
+  it('invalidateDesktopProductCache clears cached promise so subsequent listAll fetches fresh ledger stock', async () => {
+    let stockValue = 0
+    const callDotnetMock = vi.fn(async (type: string) => {
+      if (type === 'product.list') {
+        return {
+          products: [
+            {
+              id: 'db-1',
+              internalId: 'INT-0001',
+              nameEn: 'Tomato',
+              shortLabel: 'TOMATO',
+              category: 'Vegetables',
+              sellMode: 'weight',
+              unit: 'kg',
+              sellingPrice: 60,
+              isActive: true,
+              currentStock: stockValue,
+            },
+          ],
+        }
+      }
+      throw new Error(`Unexpected method ${type}`)
+    })
+
+    vi.doMock('../../webview', () => ({
+      isDesktop: () => true,
+      callDotnet: callDotnetMock,
+    }))
+
+    const { DESKTOP_SEED_FLAG_KEY, invalidateDesktopProductCache, productService } =
+      await import('./mock-data')
+    storage.setItem(DESKTOP_SEED_FLAG_KEY, '1')
+
+    const initial = await productService.listAll()
+    expect(initial[0]?.currentStock).toBe(0)
+
+    // Subsequent call without invalidation uses cached list.
+    stockValue = 5
+    const cached = await productService.listAll()
+    expect(cached[0]?.currentStock).toBe(0)
+    expect(callDotnetMock).toHaveBeenCalledTimes(1)
+
+    // After purchase confirmation invalidates cache, listAll fetches updated ledger balance.
+    invalidateDesktopProductCache()
+    const refreshed = await productService.listAll()
+    expect(refreshed[0]?.currentStock).toBe(5)
+    expect(callDotnetMock).toHaveBeenCalledTimes(2)
+  })
 })

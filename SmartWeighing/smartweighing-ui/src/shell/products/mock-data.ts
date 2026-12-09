@@ -663,6 +663,36 @@ function ensureLoaded(): Promise<void> {
   return loadPromise
 }
 
+/**
+ * Keeps desktop in-memory product cache aligned after an explicit ledger write
+ * (e.g. Opening Stock, Wastage, Adjustment, POS Sale) so navigating back to
+ * Products shows committed stock without stale cached balances.
+ */
+export function refreshDesktopProductStock(
+  productId: string,
+  currentStock: number,
+  sellableStock?: number,
+  expiredStock?: number
+): void {
+  if (!isDesktop()) return
+  products = products.map((p) =>
+    p.id === productId
+      ? {
+          ...p,
+          currentStock,
+          ...(sellableStock !== undefined ? { sellableStock } : {}),
+          ...(expiredStock !== undefined ? { expiredStock } : {}),
+        }
+      : p
+  )
+  loadPromise = null
+}
+
+export function invalidateDesktopProductCache(): void {
+  if (!isDesktop()) return
+  loadPromise = null
+}
+
 function stripAutoFlags(draft: ProductDraft | Product): Record<string, unknown> {
   const body = { ...(draft as unknown as Record<string, unknown>) }
   delete body.skuAuto
@@ -704,7 +734,9 @@ const sortValue = (p: Product, field: ProductSort['field']): string | number => 
     case 'name':
       return p.nameEn.toLowerCase()
     case 'stock':
-      return p.currentStock ?? 0
+      return p.sellableStock ?? p.currentStock ?? 0
+    case 'expiredStock':
+      return p.expiredStock ?? 0
     case 'status':
       return p.isActive ? 1 : 0
     case 'sellingPrice':

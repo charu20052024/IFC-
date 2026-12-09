@@ -21,6 +21,7 @@ export interface PurchasesPageProps {
   service?: PurchaseService
   products?: readonly PurchaseProductInfo[]
   onReconnectDesktop?: () => void
+  onReceiptConfirmed?: (receipt: PurchaseReceipt) => void
 }
 
 const DEFAULT_PURCHASE_PRODUCTS: readonly PurchaseProductInfo[] = [
@@ -46,17 +47,17 @@ const STORAGE_STATUS_COPY: Record<
   'desktop-webview': {
     badge: 'Desktop SQLite',
     variant: 'secondary',
-    detail: 'Desktop SQLite · draft-only persistence (no inventory updates)',
+    detail: 'Desktop SQLite · confirming a receipt commits inbound stock',
   },
   'browser-http': {
     badge: 'Connected to desktop SQLite',
     variant: 'secondary',
-    detail: 'Shared with desktop SQLite via 127.0.0.1:5174 · draft-only persistence',
+    detail: 'Shared with desktop SQLite via 127.0.0.1:5174 · confirming commits inbound stock',
   },
   'browser-memory': {
     badge: 'Browser local storage',
     variant: 'neutral',
-    detail: 'Desktop API unavailable · saved in this browser only (not synced to desktop SQLite)',
+    detail: 'Desktop API unavailable · drafts save locally (desktop required to confirm stock)',
   },
 }
 
@@ -64,6 +65,7 @@ const PurchasesPage = ({
   service: externalService,
   products = DEFAULT_PURCHASE_PRODUCTS,
   onReconnectDesktop,
+  onReceiptConfirmed,
 }: PurchasesPageProps) => {
   const service = useMemo(
     () => externalService ?? createPurchaseService({ products }),
@@ -152,7 +154,10 @@ const PurchasesPage = ({
     }
   }
 
-  const handleSaved = (_receipt: PurchaseReceipt, message: string) => {
+  const handleSaved = (savedReceipt: PurchaseReceipt, message: string) => {
+    if (savedReceipt.status === 'received') {
+      onReceiptConfirmed?.(savedReceipt)
+    }
     setRevision((n) => n + 1)
     setNotice(message)
     setActiveReceipt(null)

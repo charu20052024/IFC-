@@ -38,10 +38,17 @@ export interface BillingPanelProps {
   tax: number
   discount: number
   grandTotal: number
+  hostUnavailable?: boolean
+  stockErrorsByProduct?: Record<string, string>
 }
 
-const lineAmount = (product: Product, weightKg: number): number =>
-  product.price * weightKg
+const lineAmount = (product: Product, weightKg: number): number => {
+  const unitPrice =
+    product.sellMode !== 'prepack' && product.pricingBaseQty && product.pricingBaseQty > 0
+      ? product.price / product.pricingBaseQty
+      : product.price
+  return Math.round((unitPrice * weightKg + Number.EPSILON) * 100) / 100
+}
 
 const BillingPanel = ({
   cart,
@@ -61,7 +68,10 @@ const BillingPanel = ({
   tax,
   discount,
   grandTotal,
+  hostUnavailable = false,
+  stockErrorsByProduct = {},
 }: BillingPanelProps) => {
+  const hasStockError = Object.keys(stockErrorsByProduct).length > 0
   return (
     <section className="billing-panel" aria-label="Current bill">
       <div className="billing-panel__header">
@@ -117,10 +127,33 @@ const BillingPanel = ({
           <ul className="bill-rows" aria-label="Items on current bill">
             {cart.map((item) => {
               const product = products.find((p) => p.id === item.productId)
-              if (!product) return null
+              if (!product) {
+                return (
+                  <li key={item.lineId} className="bill-row bill-row--error">
+                    <div className="bill-row__main">
+                      <span className="bill-row__name">Unavailable item ({item.productId})</span>
+                      <span className="bill-row__rate">{item.weightKg.toFixed(3)}</span>
+                      <span className="bill-row__amount">—</span>
+                      <button
+                        type="button"
+                        className="bill-row__delete"
+                        aria-label={`Remove missing product ${item.productId}`}
+                        onClick={() => onRemove(item.lineId)}
+                      >
+                        ×
+                      </button>
+                    </div>
+                    <p className="bill-row__stock-error" role="alert">
+                      Not in active desktop catalogue
+                    </p>
+                  </li>
+                )
+              }
               const amount = lineAmount(product, item.weightKg)
+              const lineStockError = stockErrorsByProduct[product.id]
+              const sellable = product.sellableStock ?? product.currentStock ?? 0
               return (
-                <li key={item.lineId} className="bill-row">
+                <li key={item.lineId} className={`bill-row ${lineStockError ? 'bill-row--error' : ''}`}>
                   <div className="bill-row__main">
                     <span className="bill-row__name">{product.name}</span>
                     <span className="bill-row__rate">
@@ -169,12 +202,17 @@ const BillingPanel = ({
                           }
                         }}
                       />
-                      <span className="bill-row__unit">kg</span>
+                      <span className="bill-row__unit">{product.unit}</span>
                     </label>
                     <span className="bill-row__grams">
-                      {Math.round(item.weightKg * 1000)} g
+                      Sellable: {sellable.toFixed(3)} {product.unit}
                     </span>
                   </div>
+                  {lineStockError && (
+                    <p className="bill-row__stock-error" role="alert">
+                      {lineStockError}
+                    </p>
+                  )}
                 </li>
               )
             })}
@@ -272,11 +310,17 @@ const BillingPanel = ({
             </div>
           </fieldset>
 
+          {hostUnavailable && (
+            <p className="billing-panel__host-warning" role="alert">
+              Desktop SQLite connection is required to validate stock and complete sales.
+            </p>
+          )}
+
           <Button
             variant="primary"
             size="lg"
             className="billing-panel__checkout"
-            disabled={cart.length === 0}
+            disabled={cart.length === 0 || hostUnavailable || hasStockError}
             onClick={onCheckout}
           >
             Checkout · {formatCurrency(grandTotal)}

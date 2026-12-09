@@ -812,4 +812,147 @@ public sealed class PurchaseStoreTests : IDisposable
             AssertEqual(0m, products.Get(tomatoId)!["currentStock"]!.GetValue<decimal>(), "Product currentStock remains 0");
         }
     }
+
+    public void PostStockAdjustment_WritesOffExpiredLotViaWastageAndAppliesCountVarianceWithRollbackAndIdempotency()
+    {
+        var fixedToday = new DateOnly(2026, 12, 9);
+        using var db = new SqliteDatabase(_dbPath);
+        var products = new ProductStore(db, todayProvider: () => fixedToday);
+        var purchases = new PurchaseStore(db);
+
+        var curd = products.Save(new JsonObject
+        {
+            ["nameEn"] = "Curd",
+            ["shortLabel"] = "CURD",
+            ["category"] = "Dairy",
+            ["sellMode"] = "weight",
+            ["unit"] = "kg",
+            ["sellingPrice"] = 80.0,
+            ["batchTracking"] = true,
+            ["expiryTracking"] = true,
+            ["isActive"] = true,
+            ["skuAuto"] = true,
+            ["pluAuto"] = true,
+        });
+        var curdId = curd["id"]!.GetValue<string>();
+
+        // Seed 3.000 kg expired lot + 2.000 kg fresh lot
+        purchases.PostOpeningStock(new OpeningStockInput("open-exp", curdId, 3_000_000, 4_000, "Expired", "LOT-EXP", "2026-12-01"));
+        purchases.PostOpeningStock(new OpeningStockInput("open-ok", curdId, 2_000_000, 4_500, "Fresh", "LOT-OK", "2026-12-20"));
+
+        AssertEqual(5.0m, products.Get(curdId)!["currentStock"]!.GetValue<decimal>(), "Initial physical 5.0");
+        AssertEqual(2.0m, products.Get(curdId)!["sellableStock"]!.GetValue<decimal>(), "Initial sellable 2.0");
+        AssertEqual(3.0m, products.Get(curdId)!["expiredStock"]!.GetValue<decimal>(), "Initial expired 3.0");
+
+        // 1. Write off 1.500 kg of expired lot via 'wastage' -> preserves LOT-OK sellable 2.0, drops expired to 1.5
+        var wast1 = purchases.PostStockAdjustment(new StockAdjustmentInput(
+            RequestId: "wast-1",
+            MovementType: "wastage",
+            ProductId: curdId,
+            SignedQtyMicros: -1_500_000,
+            UnitCostPaise: 0,
+            Reason: "Spoiled expired tubs",
+            BatchNumber: "LOT-EXP",
+            ExpiryDate: "2026-12-01",
+            SourceDocumentId: "WST-001"));
+        AssertTrue(!wast1.AlreadyPosted, "First wastage commits");
+        AssertEqual("wastage", wast1.Movement.MovementType, "Movement type is wastage");
+        AssertEqual(-1_500_000L, wast1.Movement.SignedQtyMicros, "Signed qty negative");
+        AssertEqual(4_000L, wast1.Movement.UnitCostPaise, "Deduction uses lot avg unit cost");
+        AssertEqual(-6_000L, wast1.Movement.TotalValuePaise, "Deduction value is -60.00");
+        AssertEqual(1_500_000L, wast1.Balance.QuantityMicros, "LOT-EXP reduced to 1.5");
+        AssertEqual(3.5m, products.Get(curdId)!["currentStock"]!.GetValue<decimal>(), "Physical drops to 3.5");
+        AssertEqual(2.0m, products.Get(curdId)!["sellableStock"]!.GetValue<decimal>(), "Sellable remains 2.0");
+        AssertEqual(1.5m, products.Get(curdId)!["expiredStock"]!.GetValue<decimal>(), "Expired drops to 1.5");
+
+        // 2. Idempotent retry returns same movement without double-deducting
+        var wastRetry = purchases.PostStockAdjustment(new StockAdjustmentInput(
+            RequestId: "wast-1",
+            MovementType: "wastage",
+            ProductId: curdId,
+            SignedQtyMicros: -1_500_000,
+            UnitCostPaise: 0,
+            Reason: "Spoiled expired tubs",
+            BatchNumber: "LOT-EXP",
+            ExpiryDate: "2026-12-01",
+            SourceDocumentId: "WST-001"));
+        AssertTrue(wastRetry.AlreadyPosted, "Retry marks AlreadyPosted");
+        AssertEqual(1.5m, products.Get(curdId)!["expiredStock"]!.GetValue<decimal>(), "Retry does not double-deduct");
+
+        // 3. Positive 'adjustment' increases LOT-OK weighted-average cost & quantity
+        var adjPos = purchases.PostStockAdjustment(new StockAdjustmentInput(
+            RequestId: "adj-pos-1",
+            MovementType: "adjustment",
+            ProductId: curdId,
+            SignedQtyMicros: 1_000_000,
+            UnitCostPaise: 4_800,
+            Reason: "Found extra crate during count",
+            BatchNumber: "LOT-OK",
+            ExpiryDate: "2026-12-20"));
+        AssertTrue(!adjPos.AlreadyPosted, "Positive adjustment commits");
+        AssertEqual(3_000_000L, adjPos.Balance.QuantityMicros, "LOT-OK rises to 3.0");
+        AssertEqual(4_600L, adjPos.Balance.AvgUnitCostPaise, "Weighted avg updates to (2*4500+1*4800)/3 = 4600");
+        AssertEqual(3.0m, products.Get(curdId)!["sellableStock"]!.GetValue<decimal>(), "Sellable rises to 3.0");
+
+        // 4. Rejections: positive wastage, zero quantity, invalid movementType, deduction below zero, missing batch/reason, conflict key
+        AssertThrowsPrefix(() => purchases.PostStockAdjustment(new StockAdjustmentInput(
+            "bad-pos-wast", "wastage", curdId, 500_000, 0, "Invalid positive wastage", "LOT-OK", "2026-12-20")),
+            "INVALID_QUANTITY:");
+        AssertThrowsPrefix(() => purchases.PostStockAdjustment(new StockAdjustmentInput(
+            "bad-zero", "adjustment", curdId, 0, 0, "Zero qty", "LOT-OK", "2026-12-20")),
+            "INVALID_QUANTITY:");
+        AssertThrowsPrefix(() => purchases.PostStockAdjustment(new StockAdjustmentInput(
+            "bad-type", "inbound", curdId, 500_000, 0, "Disallowed movement type", "LOT-OK", "2026-12-20")),
+            "INVALID_MOVEMENT_TYPE:");
+        AssertThrowsPrefix(() => purchases.PostStockAdjustment(new StockAdjustmentInput(
+            "bad-neg-stock", "wastage", curdId, -2_000_000, 0, "Exceeds 1.5 remaining", "LOT-EXP", "2026-12-01")),
+            "INSUFFICIENT_STOCK:");
+        AssertThrowsPrefix(() => purchases.PostStockAdjustment(new StockAdjustmentInput(
+            "wast-1", "wastage", curdId, -500_000, 0, "Spoiled expired tubs", "LOT-EXP", "2026-12-01", "WST-001")),
+            "CONFLICT_REQUEST_ID:");
+        AssertThrowsPrefix(() => purchases.PostStockAdjustment(new StockAdjustmentInput(
+            "bad-reason", "adjustment", curdId, -100_000, 0, "   ", "LOT-OK", "2026-12-20")),
+            "INVALID_REASON:");
+
+        // 5. SQLite trigger rollback on negative update leaves stock_movements and balance untouched
+        db.Write((conn, tx) =>
+        {
+            using var trig = conn.CreateCommand();
+            trig.Transaction = tx;
+            trig.CommandText =
+                """
+                CREATE TRIGGER trg_fail_mov_insert
+                BEFORE INSERT ON stock_movements
+                BEGIN
+                  SELECT RAISE(ABORT, 'simulated movement insert failure');
+                END;
+                """;
+            trig.ExecuteNonQuery();
+        });
+        var rolledBack = false;
+        try
+        {
+            purchases.PostStockAdjustment(new StockAdjustmentInput(
+                "adj-trig-fail", "adjustment", curdId, -500_000, 0, "Rollback test", "LOT-OK", "2026-12-20"));
+        }
+        catch (Microsoft.Data.Sqlite.SqliteException)
+        {
+            rolledBack = true;
+        }
+        AssertTrue(rolledBack, "Trigger failure raised SqliteException");
+        AssertEqual(3.0m, products.Get(curdId)!["sellableStock"]!.GetValue<decimal>(), "Stock balance rolled back to 3.0 on SQL failure");
+    }
+
+    private static void AssertThrowsPrefix(Action act, string expectedPrefix)
+    {
+        try
+        {
+            act();
+        }
+        catch (InvalidOperationException ex) when (ex.Message.StartsWith(expectedPrefix, StringComparison.Ordinal))
+        {
+            return;
+        }
+        throw new InvalidOperationException($"Expected InvalidOperationException starting with '{expectedPrefix}'.");
+    }
 }

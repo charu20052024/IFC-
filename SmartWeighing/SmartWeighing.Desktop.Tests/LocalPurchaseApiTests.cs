@@ -40,11 +40,27 @@ public sealed class LocalPurchaseApiTests : IDisposable
         var db = new SqliteDatabase(_dbPath);
         var products = new ProductStore(db);
         var purchases = new PurchaseStore(db);
+        var sales = new SaleStore(db);
         var server = new LocalPurchaseApiServer(
             listProducts: () => db.Read(_ => products.List()),
             getPurchases: () => purchases,
-            port: port);
+            port: port,
+            getSales: () => sales);
         return (db, products, purchases, server);
+    }
+
+    private (SqliteDatabase Db, ProductStore Products, PurchaseStore Purchases, SaleStore Sales, LocalPurchaseApiServer Server)
+        CreatePosFixture(DateOnly fixedToday)
+    {
+        var db = new SqliteDatabase(_dbPath);
+        var products = new ProductStore(db, todayProvider: () => fixedToday);
+        var purchases = new PurchaseStore(db);
+        var sales = new SaleStore(db, todayProvider: () => fixedToday);
+        var server = new LocalPurchaseApiServer(
+            listProducts: () => db.Read(_ => products.List()),
+            getPurchases: () => purchases,
+            getSales: () => sales);
+        return (db, products, purchases, sales, server);
     }
 
     private static string SaveSampleProductId(ProductStore products, string name, bool active = true)
@@ -357,6 +373,676 @@ public sealed class LocalPurchaseApiTests : IDisposable
 
             server.Stop();
             AssertTrue(!server.IsRunning, "Server stops cleanly");
+        }
+    }
+
+    public void HttpApi_PostsOpeningStockListMovementsAndUpdatesProductsStock()
+    {
+        var (db, products, purchases, server) = CreateFixture();
+        using (db)
+        using (server)
+        {
+            var yogurt = products.Save(new JsonObject
+            {
+                ["nameEn"] = "Yogurt",
+                ["shortLabel"] = "YOGURT",
+                ["category"] = "Dairy",
+                ["sellMode"] = "weight",
+                ["unit"] = "litre",
+                ["purchaseCost"] = 45.0,
+                ["sellingPrice"] = 70.0,
+                ["isActive"] = true,
+                ["batchTracking"] = true,
+                ["expiryTracking"] = true,
+                ["skuAuto"] = true,
+                ["pluAuto"] = true,
+            });
+            var yogurtId = yogurt["id"]!.GetValue<string>();
+            var tomatoId = SaveSampleProductId(products, "Tomato", active: true);
+
+            // Check /api/products exposes purchaseCost, currentStock, batchTracking, expiryTracking
+            var initialProds = server.HandleRequest(MakeReq(
+                "GET",
+                "/api/products",
+                query: new Dictionary<string, string> { ["status"] = "active" }));
+            AssertEqual(200, initialProds.StatusCode, "Active products query succeeds");
+            using (var doc = JsonDocument.Parse(initialProds.Body))
+            {
+                var arr = doc.RootElement.GetProperty("products");
+                var yItem = arr.EnumerateArray().First(p => p.GetProperty("id").GetString() == yogurtId);
+                AssertEqual(45m, yItem.GetProperty("purchaseCost").GetDecimal(), "purchaseCost exposed");
+                AssertEqual(0m, yItem.GetProperty("currentStock").GetDecimal(), "Initial stock is 0");
+                AssertTrue(yItem.GetProperty("batchTracking").GetBoolean(), "batchTracking exposed");
+                AssertTrue(yItem.GetProperty("expiryTracking").GetBoolean(), "expiryTracking exposed");
+            }
+
+            // Confirm an inbound purchase on Tomato to prove opening-movements endpoint excludes 'inbound'.
+            var sup = purchases.SaveSupplier(new SupplierInput(null, "GVF", "Green Valley Farms"));
+            var draft = purchases.SaveDraft(new PurchaseDraftInput(
+                null, sup.Id, "INV-INB", "2026-12-09", "2026-12-09", "", "", "exclusive", 0,
+                [new PurchaseLineInput(tomatoId, 1_000_000, 1_000_000, 3_000, 0)]));
+            purchases.Confirm(draft.Id);
+
+            // Successful opening stock post via localhost HTTP endpoint
+            var postBody = JsonSerializer.Serialize(new
+            {
+                openingStock = new
+                {
+                    requestId = "http-open-1",
+                    productId = yogurtId,
+                    quantity = 2.5m,
+                    unitCost = 45.5m,
+                    reason = "Opening cold room count",
+                    batchNumber = "LOT-Y1",
+                    expiryDate = "2020-01-15",
+                    sourceDocumentId = "COUNT-HTTP-1",
+                },
+            });
+            var postRes = server.HandleRequest(MakeReq("POST", "/api/inventory/opening-stock", body: postBody));
+            AssertEqual(201, postRes.StatusCode, "First HTTP opening stock post returns 201");
+            using (var postDoc = JsonDocument.Parse(postRes.Body))
+            {
+                AssertTrue(!postDoc.RootElement.GetProperty("alreadyPosted").GetBoolean(), "alreadyPosted false on first post");
+                AssertEqual(2.5m, postDoc.RootElement.GetProperty("productCurrentStock").GetDecimal(), "Result reflects 2.5 physical stock");
+                AssertEqual(2.5m, postDoc.RootElement.GetProperty("balance").GetProperty("quantity").GetDecimal(), "Lot balance quantity matches");
+            }
+
+            // Verify Products stock display (both ProductStore.Get and HTTP GET /api/products) reflects ledger balance
+            AssertEqual(2.5m, products.Get(yogurtId)!["currentStock"]!.GetValue<decimal>(), "ProductStore currentStock reflects HTTP opening post");
+            var afterProds = server.HandleRequest(MakeReq(
+                "GET",
+                "/api/products",
+                query: new Dictionary<string, string> { ["status"] = "active" }));
+            using (var afterDoc = JsonDocument.Parse(afterProds.Body))
+            {
+                var yItem = afterDoc.RootElement.GetProperty("products").EnumerateArray()
+                    .First(p => p.GetProperty("id").GetString() == yogurtId);
+                AssertEqual(2.5m, yItem.GetProperty("currentStock").GetDecimal(), "HTTP /api/products reflects committed ledger balance");
+            }
+
+            // Duplicate / repeated identical requestId -> idempotent 200 without double-crediting
+            var retryRes = server.HandleRequest(MakeReq("POST", "/api/inventory/opening-stock", body: postBody));
+            AssertEqual(200, retryRes.StatusCode, "Repeated identical requestId returns 200");
+            using (var retryDoc = JsonDocument.Parse(retryRes.Body))
+            {
+                AssertTrue(retryDoc.RootElement.GetProperty("alreadyPosted").GetBoolean(), "Retry marks alreadyPosted=true");
+                AssertEqual(2.5m, retryDoc.RootElement.GetProperty("productCurrentStock").GetDecimal(), "Retry does not double-credit");
+            }
+
+            // Same requestId with mismatched payload -> 409 CONFLICT_REQUEST_ID
+            var conflictBody = JsonSerializer.Serialize(new
+            {
+                openingStock = new
+                {
+                    requestId = "http-open-1",
+                    productId = yogurtId,
+                    quantity = 9.0m,
+                    unitCost = 45.5m,
+                    reason = "Opening cold room count",
+                    batchNumber = "LOT-Y1",
+                    expiryDate = "2020-01-15",
+                    sourceDocumentId = "COUNT-HTTP-1",
+                },
+            });
+            var conflictRes = server.HandleRequest(MakeReq("POST", "/api/inventory/opening-stock", body: conflictBody));
+            AssertEqual(409, conflictRes.StatusCode, "Mismatched requestId reuse returns 409");
+            AssertTrue(conflictRes.Body.Contains("CONFLICT_REQUEST_ID:", StringComparison.Ordinal), "Conflict error code surfaced");
+
+            // Invalid inputs -> 400 / 404 / 403 / 405 without mutating SQLite
+            var badBatchBody = JsonSerializer.Serialize(new
+            {
+                openingStock = new
+                {
+                    requestId = "http-open-bad-batch",
+                    productId = yogurtId,
+                    quantity = 1m,
+                    unitCost = 45m,
+                    reason = "Test",
+                    batchNumber = "",
+                    expiryDate = "2027-01-01",
+                },
+            });
+            AssertEqual(400, server.HandleRequest(MakeReq("POST", "/api/inventory/opening-stock", body: badBatchBody)).StatusCode, "Missing batch returns 400");
+
+            var missingProdBody = JsonSerializer.Serialize(new
+            {
+                openingStock = new
+                {
+                    requestId = "http-open-missing-prod",
+                    productId = "missing-id",
+                    quantity = 1m,
+                    unitCost = 45m,
+                    reason = "Test",
+                },
+            });
+            AssertEqual(400, server.HandleRequest(MakeReq("POST", "/api/inventory/opening-stock", body: missingProdBody)).StatusCode, "Missing product returns 400");
+
+            var badOriginRes = server.HandleRequest(MakeReq("POST", "/api/inventory/opening-stock", body: postBody, origin: "https://evil.example"));
+            AssertEqual(403, badOriginRes.StatusCode, "Disallowed origin blocked on opening-stock");
+
+            AssertEqual(405, server.HandleRequest(MakeReq("GET", "/api/inventory/opening-stock")).StatusCode, "GET /api/inventory/opening-stock returns 405");
+            AssertEqual(405, server.HandleRequest(MakeReq("POST", "/api/inventory/opening-movements", body: "{}")).StatusCode, "POST /api/inventory/opening-movements returns 405");
+
+            // List opening movements -> returns only 'opening' (excludes Tomato 'inbound')
+            var movsRes = server.HandleRequest(MakeReq("GET", "/api/inventory/opening-movements"));
+            AssertEqual(200, movsRes.StatusCode, "GET /api/inventory/opening-movements returns 200");
+            using (var movsDoc = JsonDocument.Parse(movsRes.Body))
+            {
+                var movs = movsDoc.RootElement.GetProperty("movements");
+                AssertEqual(1, movs.GetArrayLength(), "Only opening movement returned");
+                AssertEqual("opening", movs[0].GetProperty("movementType").GetString(), "Movement type is opening");
+                AssertEqual("COUNT-HTTP-1", movs[0].GetProperty("sourceDocumentId").GetString(), "Source doc preserved");
+            }
+            AssertEqual(2.5m, products.Get(yogurtId)!["currentStock"]!.GetValue<decimal>(), "Yogurt stock unaffected by conflicts/errors");
+        }
+    }
+
+    public void HttpApi_ConfirmsPurchaseReceiptUpdatesLedgerStockAndHandlesErrors()
+    {
+        var (db, products, purchases, server) = CreateFixture();
+        using (db)
+        using (server)
+        {
+            var tomatoId = SaveSampleProductId(products, "Tomato");
+            var trackedSaved = products.Save(new JsonObject
+            {
+                ["nameEn"] = "Fresh Paneer",
+                ["shortLabel"] = "PANEER",
+                ["category"] = "Dairy",
+                ["sellMode"] = "weight",
+                ["unit"] = "kg",
+                ["sellingPrice"] = 320.0,
+                ["isActive"] = true,
+                ["skuAuto"] = true,
+                ["pluAuto"] = true,
+                ["expiryTracking"] = true,
+            });
+            var trackedId = trackedSaved["id"]!.GetValue<string>();
+            var sup = purchases.SaveSupplier(new SupplierInput(null, "SUP-CFM", "Farm Fresh Supply"));
+
+            var draftBody = JsonSerializer.Serialize(new
+            {
+                supplierId = sup.Id,
+                supplierInvoiceNo = "INV-HTTP-CFM-1",
+                invoiceDate = "2026-12-09",
+                receivedDate = "2026-12-09",
+                purchaseOrderRef = "PO-CFM-1",
+                notes = "Confirm via HTTP",
+                taxMode = "exclusive",
+                discount = 0,
+                items = new[]
+                {
+                    new
+                    {
+                        productId = tomatoId,
+                        orderedQty = 4.0,
+                        receivedQty = 3.5,
+                        unitCost = 40.0,
+                        taxRate = 5.0,
+                        batchNumber = "B-TOM-1",
+                        expiryDate = "",
+                    },
+                },
+            });
+            var createRes = server.HandleRequest(MakeReq("POST", "/api/purchases/drafts", body: draftBody));
+            AssertEqual(201, createRes.StatusCode, "Draft created via HTTP API");
+            string receiptId;
+            using (var createDoc = JsonDocument.Parse(createRes.Body))
+            {
+                receiptId = createDoc.RootElement.GetProperty("receipt").GetProperty("id").GetString()!;
+                AssertEqual("draft", createDoc.RootElement.GetProperty("receipt").GetProperty("status").GetString(), "Initial status is draft");
+            }
+            AssertEqual(0m, products.Get(tomatoId)!["currentStock"]!.GetValue<decimal>(), "Draft receipt does not alter ledger stock");
+
+            // Disallowed Origin & wrong HTTP method are rejected safely
+            var badOriginRes = server.HandleRequest(MakeReq(
+                "POST",
+                $"/api/purchases/{receiptId}/confirm",
+                origin: "http://evil.example:5173"));
+            AssertEqual(403, badOriginRes.StatusCode, "Disallowed origin cannot confirm purchase");
+
+            var badMethodRes = server.HandleRequest(MakeReq("GET", $"/api/purchases/{receiptId}/confirm"));
+            AssertEqual(405, badMethodRes.StatusCode, "GET on confirm endpoint returns 405");
+
+            // Confirm via HTTP API -> 200 received + inbound ledger movement + ProductStore/HTTP products stock updated
+            var confirmRes = server.HandleRequest(MakeReq("POST", $"/api/purchases/{receiptId}/confirm"));
+            AssertEqual(200, confirmRes.StatusCode, "POST /api/purchases/{id}/confirm returns 200");
+            using (var confirmDoc = JsonDocument.Parse(confirmRes.Body))
+            {
+                var r = confirmDoc.RootElement.GetProperty("receipt");
+                AssertEqual("received", r.GetProperty("status").GetString(), "Confirmed status is received");
+                AssertEqual("INV-HTTP-CFM-1", r.GetProperty("supplierInvoiceNo").GetString(), "Invoice preserved");
+            }
+
+            AssertEqual(3.5m, products.Get(tomatoId)!["currentStock"]!.GetValue<decimal>(), "ProductStore currentStock updated to 3.5");
+            var prodsRes = server.HandleRequest(MakeReq(
+                "GET",
+                "/api/products",
+                query: new Dictionary<string, string> { ["status"] = "active" }));
+            AssertEqual(200, prodsRes.StatusCode, "GET /api/products returns 200");
+            using (var prodsDoc = JsonDocument.Parse(prodsRes.Body))
+            {
+                var tomatoJson = prodsDoc.RootElement.GetProperty("products").EnumerateArray()
+                    .First(p => p.GetProperty("id").GetString() == tomatoId);
+                AssertEqual(3.5m, tomatoJson.GetProperty("currentStock").GetDecimal(), "HTTP /api/products reflects confirmed stock");
+            }
+
+            // Repeated confirmation -> 409 INVALID_STATUS without duplicate stock or movement
+            var repeatRes = server.HandleRequest(MakeReq("POST", $"/api/purchases/{receiptId}/confirm"));
+            AssertEqual(409, repeatRes.StatusCode, "Duplicate confirm returns 409");
+            AssertTrue(repeatRes.Body.Contains("INVALID_STATUS:", StringComparison.Ordinal), "Duplicate confirm returns INVALID_STATUS");
+            AssertEqual(3.5m, products.Get(tomatoId)!["currentStock"]!.GetValue<decimal>(), "Duplicate confirm does not double-credit stock");
+
+            // Missing receipt -> 404 RECEIPT_NOT_FOUND
+            var missingRes = server.HandleRequest(MakeReq("POST", "/api/purchases/missing-receipt/confirm"));
+            AssertEqual(404, missingRes.StatusCode, "Missing confirm target returns 404");
+            AssertTrue(missingRes.Body.Contains("RECEIPT_NOT_FOUND", StringComparison.Ordinal), "Missing confirm error surfaced");
+
+            // Invalid draft (missing expiry for expiryTracking product) -> 400 without partial mutation
+            var invalidDraft = purchases.SaveDraft(new PurchaseDraftInput(
+                null, sup.Id, "INV-NO-EXP", "2026-12-09", "2026-12-09", "", "", "exclusive", 0,
+                [new PurchaseLineInput(trackedId, 2_000_000, 2_000_000, 32_000, 500, "LOT-1", "")]));
+            var invalidRes = server.HandleRequest(MakeReq("POST", $"/api/purchases/{invalidDraft.Id}/confirm"));
+            AssertEqual(400, invalidRes.StatusCode, "Invalid confirmation draft returns 400");
+            AssertTrue(invalidRes.Body.Contains("INVALID_EXPIRY_DATE:", StringComparison.Ordinal), "Expiry validation surfaced");
+            AssertEqual("draft", purchases.Get(invalidDraft.Id)!.Status, "Failed confirm leaves status as draft");
+            AssertEqual(0m, products.Get(trackedId)!["currentStock"]!.GetValue<decimal>(), "Failed confirm leaves stock unchanged at 0");
+        }
+    }
+
+    public void HttpApi_PosCheckoutValidatesStockAppliesFefoHandlesRetryAndUpdatesProductsStock()
+    {
+        var today = new DateOnly(2026, 12, 9);
+        var (db, products, purchases, _, server) = CreatePosFixture(today);
+        using (db)
+        using (server)
+        {
+            var milk = products.Save(new JsonObject
+            {
+                ["nameEn"] = "Fresh Milk",
+                ["shortLabel"] = "MILK",
+                ["category"] = "Dairy",
+                ["sellMode"] = "weight",
+                ["unit"] = "kg",
+                ["pricingBaseQty"] = 1.0,
+                ["sellingPrice"] = 60.0,
+                ["batchTracking"] = true,
+                ["expiryTracking"] = true,
+                ["isActive"] = true,
+                ["skuAuto"] = true,
+                ["pluAuto"] = true,
+            });
+            var milkId = milk["id"]!.GetValue<string>();
+
+            purchases.PostOpeningStock(new OpeningStockInput("exp-1", milkId, 4_000_000, 4_000, "Expired", "LOT-EXP", "2026-12-01"));
+            purchases.PostOpeningStock(new OpeningStockInput("ok-1", milkId, 1_000_000, 4_200, "Lot 1", "LOT-1", "2026-12-10"));
+            purchases.PostOpeningStock(new OpeningStockInput("ok-2", milkId, 2_000_000, 4_500, "Lot 2", "LOT-2", "2026-12-20"));
+
+            // GET /api/products?status=active exposes POS pricing + sellableStock/expiredStock
+            var prodsRes = server.HandleRequest(MakeReq("GET", "/api/products", query: new Dictionary<string, string> { ["status"] = "active" }));
+            AssertEqual(200, prodsRes.StatusCode, "GET /api/products returns 200");
+            using (var pDoc = JsonDocument.Parse(prodsRes.Body))
+            {
+                var item = pDoc.RootElement.GetProperty("products").EnumerateArray().First(p => p.GetProperty("id").GetString() == milkId);
+                AssertEqual(60m, item.GetProperty("sellingPrice").GetDecimal(), "sellingPrice exposed");
+                AssertEqual(7m, item.GetProperty("currentStock").GetDecimal(), "physical currentStock is 7");
+                AssertEqual(3m, item.GetProperty("sellableStock").GetDecimal(), "sellableStock excludes expired");
+                AssertEqual(4m, item.GetProperty("expiredStock").GetDecimal(), "expiredStock isolated");
+            }
+
+            // Disallowed Origin / GET method checks
+            AssertEqual(403, server.HandleRequest(MakeReq("POST", "/api/pos/checkout", body: "{}", origin: "http://evil.example:5173")).StatusCode, "Disallowed origin blocked");
+            AssertEqual(405, server.HandleRequest(MakeReq("GET", "/api/pos/checkout")).StatusCode, "GET /api/pos/checkout returns 405");
+
+            // Request exceeding sellable (3.5 > 3.0 even though physical is 7.0) -> 409 INSUFFICIENT_STOCK
+            var tooMuchBody = JsonSerializer.Serialize(new
+            {
+                checkout = new
+                {
+                    idempotencyKey = "http-sale-too-much",
+                    customerId = "walk-in",
+                    customerName = "Walk-in customer",
+                    discountPercent = 0,
+                    paymentMethod = "upi",
+                    receivedAmount = 0,
+                    items = new[] { new { productId = milkId, quantity = 3.5m } },
+                },
+            });
+            var tooMuchRes = server.HandleRequest(MakeReq("POST", "/api/pos/checkout", body: tooMuchBody));
+            AssertEqual(409, tooMuchRes.StatusCode, "Insufficient sellable stock returns 409");
+            AssertTrue(tooMuchRes.Body.Contains("INSUFFICIENT_STOCK:", StringComparison.Ordinal), "INSUFFICIENT_STOCK code surfaced");
+            AssertEqual(3m, products.Get(milkId)!["sellableStock"]!.GetValue<decimal>(), "Rejected checkout leaves stock intact");
+
+            // Valid FEFO checkout (1.5 kg -> exhausts LOT-1 1.0 + takes 0.5 from LOT-2)
+            var validBody = JsonSerializer.Serialize(new
+            {
+                checkout = new
+                {
+                    idempotencyKey = "http-sale-1",
+                    customerId = "walk-in",
+                    customerName = "Walk-in customer",
+                    discountPercent = 10m, // 10% of 90 = 9 -> 81
+                    paymentMethod = "cash",
+                    receivedAmount = 100m,
+                    items = new[] { new { productId = milkId, quantity = 1.5m } },
+                },
+            });
+            var okRes = server.HandleRequest(MakeReq("POST", "/api/pos/checkout", body: validBody));
+            AssertEqual(201, okRes.StatusCode, "First HTTP checkout returns 201");
+            using (var okDoc = JsonDocument.Parse(okRes.Body))
+            {
+                AssertTrue(!okDoc.RootElement.GetProperty("alreadyCommitted").GetBoolean(), "alreadyCommitted false on first post");
+                var saleEl = okDoc.RootElement.GetProperty("sale");
+                AssertEqual("WP-0001", saleEl.GetProperty("invoiceNumber").GetString(), "Invoice WP-0001 assigned");
+                AssertEqual(81m, saleEl.GetProperty("grandTotal").GetDecimal(), "Grand total reconciled");
+                AssertEqual(19m, saleEl.GetProperty("changeAmount").GetDecimal(), "Change computed");
+                var allocs = saleEl.GetProperty("allocations");
+                AssertEqual(2, allocs.GetArrayLength(), "2 FEFO lot allocations");
+                AssertEqual("LOT-1", allocs[0].GetProperty("batchNumber").GetString(), "LOT-1 selected first");
+                AssertEqual("LOT-2", allocs[1].GetProperty("batchNumber").GetString(), "LOT-2 selected second");
+                AssertEqual(1.5m, okDoc.RootElement.GetProperty("updatedStocks")[0].GetProperty("sellableStock").GetDecimal(), "Updated sellable stock returned");
+            }
+            AssertEqual(1.5m, products.Get(milkId)!["sellableStock"]!.GetValue<decimal>(), "ProductStore reflects 1.5 sellable after sale");
+
+            // Idempotent retry -> 200 without double deduction
+            var retryRes = server.HandleRequest(MakeReq("POST", "/api/pos/checkout", body: validBody));
+            AssertEqual(200, retryRes.StatusCode, "Retry returns 200");
+            using (var retryDoc = JsonDocument.Parse(retryRes.Body))
+            {
+                AssertTrue(retryDoc.RootElement.GetProperty("alreadyCommitted").GetBoolean(), "alreadyCommitted true on retry");
+                AssertEqual("WP-0001", retryDoc.RootElement.GetProperty("sale").GetProperty("invoiceNumber").GetString(), "Retry returns original invoice");
+            }
+            AssertEqual(1.5m, products.Get(milkId)!["sellableStock"]!.GetValue<decimal>(), "Retry does not double-deduct stock");
+
+            // Conflicting key reuse -> 409 CONFLICT_REQUEST_ID
+            var conflictBody = JsonSerializer.Serialize(new
+            {
+                checkout = new
+                {
+                    idempotencyKey = "http-sale-1",
+                    customerId = "walk-in",
+                    customerName = "Walk-in customer",
+                    discountPercent = 0,
+                    paymentMethod = "upi",
+                    receivedAmount = 0,
+                    items = new[] { new { productId = milkId, quantity = 0.5m } },
+                },
+            });
+            var conflictRes = server.HandleRequest(MakeReq("POST", "/api/pos/checkout", body: conflictBody));
+            AssertEqual(409, conflictRes.StatusCode, "Mismatched idempotency key returns 409");
+            AssertTrue(conflictRes.Body.Contains("CONFLICT_REQUEST_ID:", StringComparison.Ordinal), "Conflict error surfaced");
+            AssertEqual(1.5m, products.Get(milkId)!["sellableStock"]!.GetValue<decimal>(), "Conflict leaves stock untouched");
+        }
+    }
+
+    public void HttpApi_InventoryBalancesWastageAndAdjustmentsUpdateStocksSafely()
+    {
+        var today = new DateOnly(2026, 12, 9);
+        var (db, products, purchases, _, server) = CreatePosFixture(today);
+        using (db)
+        using (server)
+        {
+            var milk = products.Save(new JsonObject
+            {
+                ["nameEn"] = "Curd",
+                ["shortLabel"] = "CURD",
+                ["category"] = "Dairy",
+                ["sellMode"] = "weight",
+                ["unit"] = "kg",
+                ["sellingPrice"] = 80.0,
+                ["batchTracking"] = true,
+                ["expiryTracking"] = true,
+                ["isActive"] = true,
+                ["skuAuto"] = true,
+                ["pluAuto"] = true,
+            });
+            var curdId = milk["id"]!.GetValue<string>();
+
+            purchases.PostOpeningStock(new OpeningStockInput("exp-lot", curdId, 3_000_000, 4_000, "Expired", "LOT-EXP", "2020-01-01"));
+            purchases.PostOpeningStock(new OpeningStockInput("fresh-lot", curdId, 2_000_000, 4_500, "Fresh", "LOT-OK", "2099-12-31"));
+
+            // GET /api/inventory/balances returns lot expiry metadata
+            var balRes = server.HandleRequest(MakeReq(
+                "GET",
+                "/api/inventory/balances",
+                query: new Dictionary<string, string> { ["productId"] = curdId }));
+            AssertEqual(200, balRes.StatusCode, "GET /api/inventory/balances returns 200");
+            using (var balDoc = JsonDocument.Parse(balRes.Body))
+            {
+                var arr = balDoc.RootElement.GetProperty("balances");
+                AssertEqual(2, arr.GetArrayLength(), "2 positive lots returned");
+                AssertTrue(arr.EnumerateArray().Any(l => l.GetProperty("batchNumber").GetString() == "LOT-EXP" && l.GetProperty("isExpired").GetBoolean()), "Expired lot flagged");
+            }
+
+            // POST wastage -> 201, drops expiredStock without touching sellableStock
+            var wastBody = JsonSerializer.Serialize(new
+            {
+                adjustment = new
+                {
+                    requestId = "http-wast-1",
+                    movementType = "wastage",
+                    productId = curdId,
+                    quantity = -2.0m,
+                    unitCost = 0m,
+                    reason = "Discarded expired curd",
+                    batchNumber = "LOT-EXP",
+                    expiryDate = "2020-01-01",
+                },
+            });
+            var wastRes = server.HandleRequest(MakeReq("POST", "/api/inventory/adjustments", body: wastBody));
+            AssertEqual(201, wastRes.StatusCode, "First wastage post returns 201");
+            using (var wDoc = JsonDocument.Parse(wastRes.Body))
+            {
+                AssertEqual(3.0m, wDoc.RootElement.GetProperty("productCurrentStock").GetDecimal(), "Total drops to 3");
+                AssertEqual(2.0m, wDoc.RootElement.GetProperty("productSellableStock").GetDecimal(), "Sellable stays 2");
+                AssertEqual(1.0m, wDoc.RootElement.GetProperty("productExpiredStock").GetDecimal(), "Expired drops to 1");
+            }
+
+            // Over-deduction -> 409 INSUFFICIENT_STOCK
+            var overBody = JsonSerializer.Serialize(new
+            {
+                adjustment = new
+                {
+                    requestId = "http-wast-over",
+                    movementType = "wastage",
+                    productId = curdId,
+                    quantity = -5.0m,
+                    unitCost = 0m,
+                    reason = "Too much",
+                    batchNumber = "LOT-EXP",
+                    expiryDate = "2020-01-01",
+                },
+            });
+            var overRes = server.HandleRequest(MakeReq("POST", "/api/inventory/adjustments", body: overBody));
+            AssertEqual(409, overRes.StatusCode, "Negative balance adjustment returns 409");
+            AssertTrue(overRes.Body.Contains("INSUFFICIENT_STOCK:", StringComparison.Ordinal), "INSUFFICIENT_STOCK surfaced");
+
+            // Invalid movementType -> 400
+            var badTypeBody = JsonSerializer.Serialize(new
+            {
+                adjustment = new
+                {
+                    requestId = "http-bad-type",
+                    movementType = "sale",
+                    productId = curdId,
+                    quantity = -0.5m,
+                    unitCost = 0m,
+                    reason = "Bad type",
+                    batchNumber = "LOT-OK",
+                    expiryDate = "2099-12-31",
+                },
+            });
+            AssertEqual(400, server.HandleRequest(MakeReq("POST", "/api/inventory/adjustments", body: badTypeBody)).StatusCode, "Disallowed movementType returns 400");
+
+            // GET /api/inventory/movements?type=wastage,adjustment returns posted movement
+            var movRes = server.HandleRequest(MakeReq(
+                "GET",
+                "/api/inventory/movements",
+                query: new Dictionary<string, string> { ["type"] = "wastage,adjustment" }));
+            AssertEqual(200, movRes.StatusCode, "GET /api/inventory/movements returns 200");
+            using (var mDoc = JsonDocument.Parse(movRes.Body))
+            {
+                AssertEqual(1, mDoc.RootElement.GetProperty("movements").GetArrayLength(), "1 wastage movement returned");
+                AssertEqual("wastage", mDoc.RootElement.GetProperty("movements")[0].GetProperty("movementType").GetString(), "Type matches");
+            }
+
+            // Dispatcher unit check for inventory.postAdjustment + inventory.listBalances
+            using var dispDoc = JsonDocument.Parse(JsonSerializer.Serialize(new
+            {
+                requestId = "disp-1",
+                adjustment = new
+                {
+                    requestId = "disp-adj-1",
+                    movementType = "adjustment",
+                    productId = curdId,
+                    quantity = -0.5m,
+                    unitCost = 0m,
+                    reason = "Damage shrinkage",
+                    batchNumber = "LOT-OK",
+                    expiryDate = "2099-12-31",
+                },
+            }));
+            var dispJson = JsonSerializer.Serialize(
+                InventoryBridgeDispatcher.Dispatch("inventory.postAdjustment", dispDoc.RootElement, products, purchases));
+            using var dispOut = JsonDocument.Parse(dispJson);
+            AssertEqual(1.5m, dispOut.RootElement.GetProperty("productSellableStock").GetDecimal(), "Dispatcher adjustment updates sellable stock to 1.5");
+        }
+    }
+
+    public void HttpApi_PosSalesReturnsListContextPostRetryConflictAndErrors()
+    {
+        var fixedToday = new DateOnly(2026, 12, 9);
+        var (db, products, purchases, sales, server) = CreatePosFixture(fixedToday);
+        using (db)
+        using (server)
+        {
+            var beanId = SaveSampleProductId(products, "French Beans", active: true);
+            purchases.PostOpeningStock(new OpeningStockInput(
+                RequestId: "open-bean-1",
+                ProductId: beanId,
+                QuantityMicros: 3_000_000L,
+                UnitCostPaise: 3000L,
+                Reason: "Opening beans",
+                BatchNumber: "",
+                ExpiryDate: ""));
+
+            var sale = sales.FinalizeSale(new FinalizeSaleInput(
+                "http-sale-ret-1",
+                "cust-1",
+                "Meera Nair",
+                0,
+                "upi",
+                0,
+                [new PosCheckoutLineInput(beanId, 2_000_000L)])).Sale;
+
+            // GET /api/pos/sales
+            var listRes = server.HandleRequest(MakeReq(
+                "GET",
+                "/api/pos/sales",
+                query: new Dictionary<string, string> { ["search"] = "Meera" }));
+            AssertEqual(200, listRes.StatusCode, "GET /api/pos/sales returns 200");
+            using (var listDoc = JsonDocument.Parse(listRes.Body))
+            {
+                AssertEqual(1, listDoc.RootElement.GetProperty("sales").GetArrayLength(), "One matching sale listed");
+                AssertEqual(sale.InvoiceNumber, listDoc.RootElement.GetProperty("sales")[0].GetProperty("invoiceNumber").GetString(), "Invoice matches");
+            }
+
+            // GET /api/pos/sales/{id} -> 200 and 404 for unknown
+            var getRes = server.HandleRequest(MakeReq("GET", $"/api/pos/sales/{sale.Id}"));
+            AssertEqual(200, getRes.StatusCode, "GET /api/pos/sales/{id} returns 200");
+            AssertEqual(404, server.HandleRequest(MakeReq("GET", "/api/pos/sales/missing-id")).StatusCode, "Unknown sale returns 404");
+
+            // POST /api/pos/returns -> 201, retry -> 200, conflict -> 409, over-return -> 409
+            var retBody = JsonSerializer.Serialize(new
+            {
+                saleReturn = new
+                {
+                    idempotencyKey = "http-ret-key-1",
+                    saleId = sale.Id,
+                    refundMethod = "original",
+                    lines = new[]
+                    {
+                        new
+                        {
+                            saleLineId = sale.Lines[0].Id,
+                            quantity = 0.5m,
+                            condition = "resellable",
+                            reason = "Extra bag",
+                        },
+                    },
+                },
+            });
+
+            var postRes = server.HandleRequest(MakeReq("POST", "/api/pos/returns", body: retBody));
+            AssertEqual(201, postRes.StatusCode, "First POST /api/pos/returns returns 201");
+            using (var rDoc = JsonDocument.Parse(postRes.Body))
+            {
+                AssertTrue(!rDoc.RootElement.GetProperty("alreadyCommitted").GetBoolean(), "Not alreadyCommitted on first call");
+                AssertEqual("RET-0001", rDoc.RootElement.GetProperty("returnRecord").GetProperty("returnNumber").GetString(), "RET-0001 returned");
+                AssertEqual(1.5m, rDoc.RootElement.GetProperty("updatedStocks")[0].GetProperty("sellableStock").GetDecimal(), "Updated sellableStock = 1.5 returned");
+            }
+
+            var retryRes = server.HandleRequest(MakeReq("POST", "/api/pos/returns", body: retBody));
+            AssertEqual(200, retryRes.StatusCode, "Retry POST /api/pos/returns returns 200");
+            using (var retryDoc = JsonDocument.Parse(retryRes.Body))
+            {
+                AssertTrue(retryDoc.RootElement.GetProperty("alreadyCommitted").GetBoolean(), "Retry flags alreadyCommitted=true");
+            }
+
+            var conflictBody = JsonSerializer.Serialize(new
+            {
+                saleReturn = new
+                {
+                    idempotencyKey = "http-ret-key-1",
+                    saleId = sale.Id,
+                    refundMethod = "cash",
+                    lines = new[]
+                    {
+                        new
+                        {
+                            saleLineId = sale.Lines[0].Id,
+                            quantity = 0.5m,
+                            condition = "resellable",
+                            reason = "Extra bag",
+                        },
+                    },
+                },
+            });
+            var conflictRes = server.HandleRequest(MakeReq("POST", "/api/pos/returns", body: conflictBody));
+            AssertEqual(409, conflictRes.StatusCode, "Mismatched idempotencyKey returns 409");
+
+            var overBody = JsonSerializer.Serialize(new
+            {
+                saleReturn = new
+                {
+                    idempotencyKey = "http-ret-over",
+                    saleId = sale.Id,
+                    refundMethod = "cash",
+                    lines = new[]
+                    {
+                        new
+                        {
+                            saleLineId = sale.Lines[0].Id,
+                            quantity = 2.0m,
+                            condition = "damaged",
+                            reason = "Too many",
+                        },
+                    },
+                },
+            });
+            var overRes = server.HandleRequest(MakeReq("POST", "/api/pos/returns", body: overBody));
+            AssertEqual(409, overRes.StatusCode, "Over-return returns 409");
+
+            // Dispatcher pos.listSales / pos.getSale / pos.postReturn parity
+            using var dListReq = JsonDocument.Parse("{\"requestId\":\"d1\",\"search\":\"WP-0001\"}");
+            var dListJson = JsonSerializer.Serialize(PosBridgeDispatcher.Dispatch("pos.listSales", dListReq.RootElement, products, sales));
+            using var dListDoc = JsonDocument.Parse(dListJson);
+            AssertEqual(1, dListDoc.RootElement.GetProperty("sales").GetArrayLength(), "Bridge pos.listSales returns sale");
+
+            using var dGetReq = JsonDocument.Parse(JsonSerializer.Serialize(new { requestId = "d2", id = sale.InvoiceNumber }));
+            var dGetJson = JsonSerializer.Serialize(PosBridgeDispatcher.Dispatch("pos.getSale", dGetReq.RootElement, products, sales));
+            using var dGetDoc = JsonDocument.Parse(dGetJson);
+            AssertEqual(1.5m, dGetDoc.RootElement.GetProperty("context").GetProperty("lineStates")[0].GetProperty("returnableQty").GetDecimal(), "Remaining returnableQty = 1.5");
         }
     }
 }

@@ -4,7 +4,7 @@
    run confirmation validation separately from saving a draft.
    ========================================================================== */
 
-import { useMemo, useState } from 'react'
+import { useMemo, useRef, useState } from 'react'
 import {
   Badge,
   Button,
@@ -152,6 +152,7 @@ const ReceiptForm = ({
   )
   const [bridgeError, setBridgeError] = useState<string | null>(null)
   const [submitting, setSubmitting] = useState(false)
+  const submittingRef = useRef(false)
   const [confirmDialogOpen, setConfirmDialogOpen] = useState(false)
   const [cancelDialogOpen, setCancelDialogOpen] = useState(false)
 
@@ -266,9 +267,10 @@ const ReceiptForm = ({
   }
 
   const handleRequestConfirm = async () => {
-    if (!receipt || receipt.status !== 'draft' || !service.supportsConfirmation || submitting) {
+    if (!receipt || receipt.status !== 'draft' || !service.supportsConfirmation || submittingRef.current) {
       return
     }
+    submittingRef.current = true
     setSubmitting(true)
     setBridgeError(null)
     try {
@@ -286,14 +288,16 @@ const ReceiptForm = ({
         err instanceof Error ? err.message : 'Failed to validate receipt for confirmation'
       )
     } finally {
+      submittingRef.current = false
       setSubmitting(false)
     }
   }
 
   const handleConfirmApproved = async () => {
-    if (!receipt || receipt.status !== 'draft' || !service.supportsConfirmation || submitting) {
+    if (!receipt || receipt.status !== 'draft' || !service.supportsConfirmation || submittingRef.current) {
       return
     }
+    submittingRef.current = true
     setSubmitting(true)
     setBridgeError(null)
     try {
@@ -309,16 +313,18 @@ const ReceiptForm = ({
         applyMutationFailure(confirmed, 'confirm')
         return
       }
-      onSaved(
-        confirmed.receipt,
-        `Receipt ${confirmed.receipt.receiptNumber} confirmed in session (inventory and SQLite not updated)`
-      )
+      const confirmNotice =
+        service.mode === 'browser-memory'
+          ? `Receipt ${confirmed.receipt.receiptNumber} confirmed in session`
+          : `Receipt ${confirmed.receipt.receiptNumber} confirmed — inbound stock posted to SQLite ledger`
+      onSaved(confirmed.receipt, confirmNotice)
     } catch (err) {
       setConfirmDialogOpen(false)
       setBridgeError(
         err instanceof Error ? err.message : 'Failed to confirm receipt'
       )
     } finally {
+      submittingRef.current = false
       setSubmitting(false)
     }
   }
@@ -357,10 +363,10 @@ const ReceiptForm = ({
 
   const scopeNote =
     service.mode === 'browser-http'
-      ? 'Connected to desktop SQLite (127.0.0.1:5174) — saving or cancelling persists directly to the shared desktop database'
+      ? 'Connected to desktop SQLite (127.0.0.1:5174) — saving, cancelling, or confirming persists to the shared desktop database and posts inbound stock on confirm'
       : service.mode === 'desktop-webview'
-        ? 'Desktop SQLite draft slice — saving or cancelling persists locally; confirmation and inventory updates are not enabled yet'
-        : 'Browser preview session — drafts save to this browser (localStorage) and are not shared with desktop SQLite'
+        ? 'Desktop SQLite — drafts persist locally; confirming marks the receipt received and posts inbound stock to SQLite'
+        : 'Browser preview session — drafts save locally; desktop connection required to confirm stock'
 
   const errorAlertTitle =
     service.mode === 'browser-http'
@@ -896,11 +902,9 @@ const ReceiptForm = ({
               </div>
             ) : (
               <span className="receipt-form__hint">
-                {service.mode === 'browser-memory'
-                  ? 'Save draft first before confirming'
-                  : service.mode === 'browser-http'
-                    ? 'Shared desktop SQLite persistence'
-                    : 'Draft-only SQLite persistence'}
+                {service.mode === 'browser-memory' && !service.supportsConfirmation
+                  ? 'Desktop SQLite required to confirm receipts into stock'
+                  : 'Save draft first before confirming'}
               </span>
             )}
           </div>
@@ -915,7 +919,9 @@ const ReceiptForm = ({
         title="Confirm purchase receipt?"
         description={
           receipt
-            ? `Marks ${receipt.receiptNumber} as Received in this session only. Inventory balances and SQLite are not updated yet.`
+            ? service.mode === 'browser-memory'
+              ? `Marks ${receipt.receiptNumber} as Received in this session.`
+              : `Marks ${receipt.receiptNumber} as Received in desktop SQLite and posts inbound stock movements to inventory.`
             : undefined
         }
         cancelLabel="Keep as draft"

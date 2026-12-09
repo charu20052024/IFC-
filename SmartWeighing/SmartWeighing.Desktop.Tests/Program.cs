@@ -18,11 +18,20 @@ var tests = new (string Name, Action Run)[]
     (nameof(PurchaseStoreTests.PostOpeningStock_RetriesWithSameRequestId_ReturnIdempotentlyWithoutDoubleCrediting), () => RunPurchase(t => t.PostOpeningStock_RetriesWithSameRequestId_ReturnIdempotentlyWithoutDoubleCrediting())),
     (nameof(PurchaseStoreTests.PostOpeningStock_RejectsMismatchedRequestIdReuseWithoutAlteringStock), () => RunPurchase(t => t.PostOpeningStock_RejectsMismatchedRequestIdReuseWithoutAlteringStock())),
     (nameof(PurchaseStoreTests.PostOpeningStock_RejectsInvalidInputsAndRollsBackTransaction), () => RunPurchase(t => t.PostOpeningStock_RejectsInvalidInputsAndRollsBackTransaction())),
+    (nameof(PurchaseStoreTests.PostStockAdjustment_WritesOffExpiredLotViaWastageAndAppliesCountVarianceWithRollbackAndIdempotency), () => RunPurchase(t => t.PostStockAdjustment_WritesOffExpiredLotViaWastageAndAppliesCountVarianceWithRollbackAndIdempotency())),
     (nameof(OpeningStockBridgeTests.Dispatch_PostsOpeningStockAndHandlesRpcRetryIdempotently), () => RunOpeningBridge(t => t.Dispatch_PostsOpeningStockAndHandlesRpcRetryIdempotently())),
     (nameof(OpeningStockBridgeTests.Dispatch_RejectsMismatchedRequestIdAndNonNumericFields_AndFiltersOpeningMovements), () => RunOpeningBridge(t => t.Dispatch_RejectsMismatchedRequestIdAndNonNumericFields_AndFiltersOpeningMovements())),
     (nameof(ProductStoreTests.Save_StripsCurrentStockFromStoredJsonAndDefaultsDerivedStockToZero), () => RunProduct(t => t.Save_StripsCurrentStockFromStoredJsonAndDefaultsDerivedStockToZero())),
     (nameof(ProductStoreTests.ListAndGet_DeriveCurrentStockFromStockBalancesAcrossBatchesAndEdits), () => RunProduct(t => t.ListAndGet_DeriveCurrentStockFromStockBalancesAcrossBatchesAndEdits())),
     (nameof(ProductStoreTests.ListAndGet_OverrideLegacyJsonCurrentStockWithLedgerBalance), () => RunProduct(t => t.ListAndGet_OverrideLegacyJsonCurrentStockWithLedgerBalance())),
+    (nameof(ProductStoreTests.ListAndGet_DistinguishSellableAndExpiredStockWhilePreservingPhysicalTotal), () => RunProduct(t => t.ListAndGet_DistinguishSellableAndExpiredStockWhilePreservingPhysicalTotal())),
+    (nameof(SaleStoreTests.FinalizeSale_SelectsNonExpiredLotsByFefoDeductsLedgerAndProjectsProductsStock), () => RunSale(t => t.FinalizeSale_SelectsNonExpiredLotsByFefoDeductsLedgerAndProjectsProductsStock())),
+    (nameof(SaleStoreTests.FinalizeSale_RejectsExpiredOnlyStockAndCumulativeInsufficientCartWithoutPartialWrites), () => RunSale(t => t.FinalizeSale_RejectsExpiredOnlyStockAndCumulativeInsufficientCartWithoutPartialWrites())),
+    (nameof(SaleStoreTests.FinalizeSale_RetriesIdempotentlyAndRejectsMismatchedKeyOrInvalidInputs), () => RunSale(t => t.FinalizeSale_RetriesIdempotentlyAndRejectsMismatchedKeyOrInvalidInputs())),
+    (nameof(SaleStoreTests.PostReturn_ResellableRestocksOriginalFefoLotsWithCostSnapshotAndAllowsResale), () => RunSale(t => t.PostReturn_ResellableRestocksOriginalFefoLotsWithCostSnapshotAndAllowsResale())),
+    (nameof(SaleStoreTests.PostReturn_DiscountedInvoiceComputesProportionalPaiseAndFinalPartialReconcilesExactGrandTotal), () => RunSale(t => t.PostReturn_DiscountedInvoiceComputesProportionalPaiseAndFinalPartialReconcilesExactGrandTotal())),
+    (nameof(SaleStoreTests.PostReturn_SpoiledDamagedExpiredRecordWasteWithoutStockIncrease_AndBlocksResellableExpiredLot), () => RunSale(t => t.PostReturn_SpoiledDamagedExpiredRecordWasteWithoutStockIncrease_AndBlocksResellableExpiredLot())),
+    (nameof(SaleStoreTests.PostReturn_EnforcesIdempotencyConflictRollbackAndValidation), () => RunSale(t => t.PostReturn_EnforcesIdempotencyConflictRollbackAndValidation())),
     (nameof(WebViewMessageParserTests.TryParse_AcceptsStringifiedJsonFromWebviewTs), () => new WebViewMessageParserTests().TryParse_AcceptsStringifiedJsonFromWebviewTs()),
     (nameof(WebViewMessageParserTests.TryParse_AcceptsObjectFormAndCaseInsensitiveKeys), () => new WebViewMessageParserTests().TryParse_AcceptsObjectFormAndCaseInsensitiveKeys()),
     (nameof(WebViewMessageParserTests.TryParse_RejectsMissingOrInvalidType_WhilePreservingRequestId), () => new WebViewMessageParserTests().TryParse_RejectsMissingOrInvalidType_WhilePreservingRequestId()),
@@ -31,7 +40,18 @@ var tests = new (string Name, Action Run)[]
     (nameof(LocalPurchaseApiTests.HttpApi_SharesSqlitePurchasesProductsAndSuppliersWithStores), () => RunApi(t => t.HttpApi_SharesSqlitePurchasesProductsAndSuppliersWithStores())),
     (nameof(LocalPurchaseApiTests.HttpApi_RejectsInvalidRequestsWithoutMutatingDatabase), () => RunApi(t => t.HttpApi_RejectsInvalidRequestsWithoutMutatingDatabase())),
     (nameof(LocalPurchaseApiTests.HttpListener_RoundTripsAndHandlesPortConflictGracefully), () => RunApi(t => t.HttpListener_RoundTripsAndHandlesPortConflictGracefully())),
+    (nameof(LocalPurchaseApiTests.HttpApi_PostsOpeningStockListMovementsAndUpdatesProductsStock), () => RunApi(t => t.HttpApi_PostsOpeningStockListMovementsAndUpdatesProductsStock())),
+    (nameof(LocalPurchaseApiTests.HttpApi_ConfirmsPurchaseReceiptUpdatesLedgerStockAndHandlesErrors), () => RunApi(t => t.HttpApi_ConfirmsPurchaseReceiptUpdatesLedgerStockAndHandlesErrors())),
+    (nameof(LocalPurchaseApiTests.HttpApi_PosCheckoutValidatesStockAppliesFefoHandlesRetryAndUpdatesProductsStock), () => RunApi(t => t.HttpApi_PosCheckoutValidatesStockAppliesFefoHandlesRetryAndUpdatesProductsStock())),
+    (nameof(LocalPurchaseApiTests.HttpApi_InventoryBalancesWastageAndAdjustmentsUpdateStocksSafely), () => RunApi(t => t.HttpApi_InventoryBalancesWastageAndAdjustmentsUpdateStocksSafely())),
+    (nameof(LocalPurchaseApiTests.HttpApi_PosSalesReturnsListContextPostRetryConflictAndErrors), () => RunApi(t => t.HttpApi_PosSalesReturnsListContextPostRetryConflictAndErrors())),
 };
+
+static void RunSale(Action<SaleStoreTests> run)
+{
+    using var suite = new SaleStoreTests();
+    run(suite);
+}
 
 static void RunPurchase(Action<PurchaseStoreTests> run)
 {

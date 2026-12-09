@@ -1,21 +1,31 @@
 /* ==========================================================================
    Growth Enzyme WeighPOS — POS / Billing Page
-   Product grid → weigh interface → cart → checkout receipt.
+   Product grid → weigh interface → cart → SQLite checkout with FEFO stock.
    ========================================================================== */
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { Badge, Button } from '../../design-system/components'
 import ProductCatalogue, { type Product } from '../components/ProductCatalogue'
-import { toPosProduct } from '../components/productTypes'
 import WeighInterface from '../components/WeighInterface'
 import BillingPanel, {
   type CartItem,
   type PaymentMethod,
 } from '../components/BillingPanel'
 import CheckoutDialog, { type CheckoutLine } from '../components/CheckoutDialog'
-import { productService } from '../products/mock-data'
+import {
+  aggregateCartByProduct,
+  computePosTotalsPaise,
+  createSaleRequestId,
+  createUnavailablePosCheckoutService,
+  fetchDesktopPosProducts,
+  resolvePosSession,
+  validatePosCartStock,
+  type PosCheckoutService,
+  type PosSaleDto,
+  type PosStorageMode,
+} from '../services/posCheckoutService'
 import './pos-billing.css'
 
-const DEMO_TAX_RATE = 0
 const CART_STORAGE_KEY = 'weighpos-bill-v1'
 
 const CUSTOMERS = [
@@ -25,10 +35,29 @@ const CUSTOMERS = [
   { id: 'c3', name: 'Meena Iyer' },
 ]
 
+const HOST_MODE_META: Record<
+  PosStorageMode,
+  { badge: string; variant: 'secondary' | 'neutral'; detail: string }
+> = {
+  'desktop-webview': {
+    badge: 'Desktop SQLite',
+    variant: 'secondary',
+    detail: 'Sellable non-expired stock validated against SQLite · FEFO deduction on checkout',
+  },
+  'browser-http': {
+    badge: 'Connected to desktop SQLite',
+    variant: 'secondary',
+    detail: 'Shared with desktop SQLite via 127.0.0.1:5174 · FEFO deduction on checkout',
+  },
+  'desktop-unavailable': {
+    badge: 'Desktop required',
+    variant: 'neutral',
+    detail: 'Start SmartWeighing.Desktop to load sellable SQLite stock and complete sales',
+  },
+}
+
 const createLineId = (productId: string) =>
   `${productId}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`
-
-const round2 = (n: number) => Math.round((n + Number.EPSILON) * 100) / 100
 
 interface PersistedBill {
   cart: CartItem[]
@@ -49,7 +78,14 @@ const loadBill = (): PersistedBill | null => {
   }
 }
 
-const PosBilling = () => {
+export interface PosBillingProps {
+  initialService?: PosCheckoutService
+  initialProducts?: Product[]
+  initialApiError?: string | null
+}
+
+const PosBilling = (props: PosBillingProps) => {
+  const { initialService, initialProducts, initialApiError = null } = props
   const restored = useMemo(() => loadBill(), [])
 
   const [cart, setCart] = useState<CartItem[]>(restored?.cart ?? [])
@@ -62,40 +98,52 @@ const PosBilling = () => {
   const [customerId, setCustomerId] = useState(restored?.customerId ?? 'walk-in')
   const [selectedProduct, setSelectedProduct] = useState<Product | null>(null)
   const [checkoutOpen, setCheckoutOpen] = useState(false)
+  const [checkoutSubmitting, setCheckoutSubmitting] = useState(false)
+  const [checkoutError, setCheckoutError] = useState<string | null>(null)
+  const [committedSale, setCommittedSale] = useState<PosSaleDto | null>(null)
+  const [idempotencyKey, setIdempotencyKey] = useState<string>(() => createSaleRequestId())
   const [flash, setFlash] = useState<string | null>(null)
   const flashTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
-  const [products, setProducts] = useState<Product[]>([])
-  const [productsLoading, setProductsLoading] = useState(true)
-  const [invoiceSeq, setInvoiceSeq] = useState(() => {
-    const n = Number(sessionStorage.getItem('weighpos-invoice-seq') || '1001')
-    return Number.isFinite(n) && n > 0 ? n : 1001
-  })
 
-  // Single source of truth: same catalogue as the Products section.
-  useEffect(() => {
-    let cancelled = false
-    void (async () => {
-      setProductsLoading(true)
-      try {
-        const all = await productService.listAll({ status: 'active' })
-        if (cancelled) return
-        setProducts(all.map(toPosProduct))
-      } catch {
-        if (!cancelled) setProducts([])
-      } finally {
-        if (!cancelled) setProductsLoading(false)
-      }
-    })()
-    return () => {
-      cancelled = true
+  const [products, setProducts] = useState<Product[]>(initialProducts ?? [])
+  const [service, setService] = useState<PosCheckoutService>(
+    () => initialService ?? createUnavailablePosCheckoutService()
+  )
+  const [apiError, setApiError] = useState<string | null>(initialApiError)
+  const [productsLoading, setProductsLoading] = useState(!initialService)
+
+  const loadSession = useCallback(async () => {
+    setProductsLoading(true)
+    try {
+      const session = await resolvePosSession()
+      setService(session.service)
+      setProducts(session.products)
+      setApiError(session.apiError ?? null)
+    } catch (err) {
+      setService(createUnavailablePosCheckoutService())
+      setProducts([])
+      setApiError(err instanceof Error ? err.message : 'Unable to reach Desktop SQLite API')
+    } finally {
+      setProductsLoading(false)
     }
   }, [])
+
+  useEffect(() => {
+    if (initialService) return
+    void loadSession()
+  }, [initialService, loadSession])
 
   // Keep the open weigh modal in sync if the catalogue refreshes under it.
   useEffect(() => {
     if (!selectedProduct) return
     const fresh = products.find((p) => p.id === selectedProduct.id)
-    if (fresh && (fresh.price !== selectedProduct.price || fresh.unit !== selectedProduct.unit)) {
+    if (
+      fresh &&
+      (fresh.price !== selectedProduct.price ||
+        fresh.unit !== selectedProduct.unit ||
+        fresh.sellableStock !== selectedProduct.sellableStock ||
+        fresh.expiredStock !== selectedProduct.expiredStock)
+    ) {
       setSelectedProduct(fresh)
     }
   }, [products, selectedProduct])
@@ -106,7 +154,7 @@ const PosBilling = () => {
     flashTimerRef.current = setTimeout(() => {
       setFlash(null)
       flashTimerRef.current = null
-    }, 2600)
+    }, 3000)
   }, [])
 
   useEffect(() => {
@@ -129,6 +177,13 @@ const PosBilling = () => {
     }
   }, [cart, paymentMethod, discountPercent, customerId])
 
+  const qtyByProduct = useMemo(() => aggregateCartByProduct(cart), [cart])
+
+  const stockValidation = useMemo(
+    () => (service.supportsCheckout ? validatePosCartStock(cart, products) : { valid: false, errorsByProduct: {}, firstError: null }),
+    [cart, products, service.supportsCheckout]
+  )
+
   const addToBill = useCallback(
     (product: Product, weightKg: number) => {
       if (weightKg <= 0) return
@@ -140,7 +195,7 @@ const PosBilling = () => {
           weightKg: Math.round(weightKg * 1000) / 1000,
         },
       ])
-      showFlash(`Added ${product.name} · ${weightKg.toFixed(3)} kg to bill`)
+      showFlash(`Added ${product.name} · ${weightKg.toFixed(3)} ${product.unit} to bill`)
     },
     [showFlash]
   )
@@ -170,46 +225,119 @@ const PosBilling = () => {
     setPaymentMethod('cash')
   }, [])
 
+  const totals = useMemo(() => {
+    const pricedLines = cart.map((item) => {
+      const product = products.find((p) => p.id === item.productId)
+      return {
+        price: product?.price ?? 0,
+        quantity: item.weightKg,
+        pricingBaseQty: product?.pricingBaseQty,
+        sellMode: product?.sellMode,
+      }
+    })
+    return computePosTotalsPaise(pricedLines, discountPercent)
+  }, [cart, products, discountPercent])
+
   const checkoutLines: CheckoutLine[] = useMemo(() => {
-    return cart.flatMap((item) => {
+    return cart.flatMap((item, idx) => {
       const product = products.find((p) => p.id === item.productId)
       if (!product) return []
-      return [{ item, product, amount: product.price * item.weightKg }]
+      return [{ item, product, amount: (totals.lineTotalsPaise[idx] ?? 0) / 100 }]
     })
-  }, [cart, products])
-
-  const subtotal = useMemo(
-    () => round2(checkoutLines.reduce((sum, l) => sum + l.amount, 0)),
-    [checkoutLines]
-  )
-  const discount = round2(subtotal * (discountPercent / 100))
-  const tax = round2((subtotal - discount) * DEMO_TAX_RATE)
-  const grandTotal = round2(subtotal - discount + tax)
-
-  const invoiceNumber = useMemo(
-    () => `WP-${invoiceSeq}`,
-    [invoiceSeq]
-  )
+  }, [cart, products, totals.lineTotalsPaise])
 
   const customerName =
     CUSTOMERS.find((c) => c.id === customerId)?.name ?? 'Walk-in customer'
 
   const handleCheckoutOpen = useCallback(() => {
-    if (cart.length === 0) return
+    if (cart.length === 0 || !service.supportsCheckout) return
+    setCheckoutError(null)
+    setCommittedSale(null)
+    setIdempotencyKey(createSaleRequestId())
     setCheckoutOpen(true)
-  }, [cart.length])
+  }, [cart.length, service.supportsCheckout])
 
-  const handleCheckoutComplete = useCallback(() => {
+  const handleCheckoutClose = useCallback(() => {
     setCheckoutOpen(false)
-    clearBill()
-    const next = invoiceSeq + 1
-    setInvoiceSeq(next)
-    try {
-      sessionStorage.setItem('weighpos-invoice-seq', String(next))
-    } catch {
-      /* ignore */
-    }
-  }, [clearBill, invoiceSeq])
+    setCheckoutError(null)
+    setCommittedSale(null)
+    setIdempotencyKey(createSaleRequestId())
+  }, [])
+
+  const handleFinalizeSale = useCallback(
+    async (receivedAmount: number) => {
+      if (cart.length === 0 || !service.supportsCheckout) return
+      setCheckoutSubmitting(true)
+      setCheckoutError(null)
+      try {
+        const result = await service.finalizeSale({
+          idempotencyKey,
+          customerId,
+          customerName,
+          discountPercent,
+          paymentMethod,
+          receivedAmount,
+          items: cart.map((line) => ({
+            productId: line.productId,
+            quantity: line.weightKg,
+          })),
+        })
+
+        // Apply returned ledger stock immediately, then refresh full catalogue from SQLite.
+        if (Array.isArray(result.updatedStocks) && result.updatedStocks.length > 0) {
+          const updates = new Map(result.updatedStocks.map((s) => [s.productId, s]))
+          setProducts((prev) =>
+            prev.map((p) => {
+              const u = updates.get(p.id)
+              return u
+                ? {
+                    ...p,
+                    currentStock: u.currentStock,
+                    sellableStock: u.sellableStock,
+                    expiredStock: u.expiredStock,
+                  }
+                : p
+            })
+          )
+        }
+
+        setCommittedSale(result.sale)
+        clearBill()
+        showFlash(
+          `Sale ${result.sale.invoiceNumber} committed · stock deducted via FEFO`
+        )
+
+        if (!initialService) {
+          try {
+            const refreshed = await fetchDesktopPosProducts()
+            setProducts(refreshed)
+          } catch {
+            /* Keep updatedStocks snapshot if background refresh fails */
+          }
+        }
+      } catch (err) {
+        setCheckoutError(
+          err instanceof Error ? err.message : 'Checkout failed. Stock was not deducted.'
+        )
+      } finally {
+        setCheckoutSubmitting(false)
+      }
+    },
+    [
+      cart,
+      clearBill,
+      customerId,
+      customerName,
+      discountPercent,
+      idempotencyKey,
+      initialService,
+      paymentMethod,
+      service,
+      showFlash,
+    ]
+  )
+
+  const modeMeta = HOST_MODE_META[service.mode]
 
   return (
     <>
@@ -220,6 +348,31 @@ const PosBilling = () => {
       >
         {flash ?? ''}
       </div>
+
+      <div className="pos-status-bar">
+        <div className="pos-status-bar__left">
+          <Badge variant={modeMeta.variant}>{modeMeta.badge}</Badge>
+          <span className="pos-status-bar__detail">{modeMeta.detail}</span>
+        </div>
+        {service.mode === 'desktop-unavailable' && !initialService && (
+          <Button
+            type="button"
+            variant="secondary"
+            size="sm"
+            onClick={() => void loadSession()}
+          >
+            Reconnect desktop
+          </Button>
+        )}
+      </div>
+
+      {service.mode === 'desktop-unavailable' && apiError && (
+        <div className="pos-unavailable-banner" role="alert">
+          <strong>Desktop SQLite required for POS stock &amp; checkout.</strong>{' '}
+          <span>{apiError}</span>
+        </div>
+      )}
+
       <div className="pos-workspace">
         <div className="pos-workspace__left">
           {productsLoading ? (
@@ -247,16 +400,20 @@ const PosBilling = () => {
           paymentMethod={paymentMethod}
           discountPercent={discountPercent}
           onDiscountChange={setDiscountPercent}
-          subtotal={subtotal}
-          tax={tax}
-          discount={discount}
-          grandTotal={grandTotal}
+          subtotal={totals.subtotal}
+          tax={totals.tax}
+          discount={totals.discount}
+          grandTotal={totals.grandTotal}
+          hostUnavailable={!service.supportsCheckout}
+          stockErrorsByProduct={stockValidation.errorsByProduct}
         />
       </div>
 
       {selectedProduct && (
         <WeighInterface
           product={selectedProduct}
+          alreadyInCartQty={qtyByProduct.get(selectedProduct.id) ?? 0}
+          enforceStock={service.supportsCheckout}
           onAdd={addToBill}
           onClose={() => setSelectedProduct(null)}
         />
@@ -265,15 +422,18 @@ const PosBilling = () => {
       <CheckoutDialog
         open={checkoutOpen}
         lines={checkoutLines}
-        subtotal={subtotal}
-        tax={tax}
-        discount={discount}
-        grandTotal={grandTotal}
+        subtotal={totals.subtotal}
+        tax={totals.tax}
+        discount={totals.discount}
+        grandTotal={totals.grandTotal}
         paymentMethod={paymentMethod}
         customerName={customerName}
-        invoiceNumber={invoiceNumber}
-        onClose={() => setCheckoutOpen(false)}
-        onComplete={handleCheckoutComplete}
+        saleResult={committedSale}
+        submitting={checkoutSubmitting}
+        error={checkoutError}
+        offlineDisabled={!service.supportsCheckout}
+        onClose={handleCheckoutClose}
+        onFinalizeSale={handleFinalizeSale}
       />
     </>
   )

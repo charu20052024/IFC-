@@ -405,3 +405,100 @@
     max-width: none;
   }
 }
+
+.pos-status-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 12px;
+  padding: 8px 12px;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-control);
+  background: var(--color-surface);
+}
+
+.pos-status-bar__left {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+}
+
+.pos-status-bar__detail {
+  color: var(--color-text-muted);
+  font-size: 12px;
+}
+
+.pos-unavailable-banner {
+  margin-bottom: 12px;
+  padding: 10px 14px;
+  border: 1px solid var(--color-danger-border, #fecaca);
+  border-radius: var(--radius-control);
+  background: var(--color-danger-soft, #fef2f2);
+  color: var(--color-danger, #b91c1c);
+  font-size: 12px;
+}
+
+.product-card--out {
+  opacity: 0.72;
+}
+
+.product-card__stock {
+  display: block;
+  margin-top: 4px;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+.product-card__stock--ok {
+  color: var(--color-secondary);
+}
+
+.product-card__stock--empty {
+  color: var(--color-danger, #b91c1c);
+}
+
+.weigh-total__value--warn {
+  color: var(--color-danger, #b91c1c);
+}
+
+.bill-row--error {
+  border-color: var(--color-danger-border, #fecaca);
+  background: var(--color-danger-soft, #fef2f2);
+}
+
+.bill-row__stock-error {
+  margin: 4px 0 0;
+  color: var(--color-danger, #b91c1c);
+  font-size: 11px;
+  font-weight: 500;
+}
+
+.billing-panel__host-warning {
+  margin: 0 0 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-control);
+  background: var(--color-bg);
+  color: var(--color-text-muted);
+  font-size: 12px;
+}
+
+.checkout-pay__error {
+  margin-bottom: 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--color-danger-border, #fecaca);
+  border-radius: var(--radius-control);
+  background: var(--color-danger-soft, #fef2f2);
+  color: var(--color-danger, #b91c1c);
+  font-size: 12px;
+}
+
+.receipt__lot-meta {
+  margin-top: 2px;
+  color: var(--color-text-muted);
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+}
