@@ -443,7 +443,7 @@ public sealed class PurchaseStore
             return r.Read() ? ReadSupplier(r) : null;
         });
 
-    public PurchaseReceiptRecord SaveDraft(PurchaseDraftInput input)
+    public PurchaseReceiptRecord SaveDraft(PurchaseDraftInput input, AuthenticatedActor? actor = null)
     {
         ArgumentNullException.ThrowIfNull(input);
         ValidateDraftInput(input);
@@ -600,6 +600,8 @@ public sealed class PurchaseStore
                     totalPaise));
             }
 
+            AuthStore.StampRowAttribution(conn, tx, "purchases", id, actor);
+
             return new PurchaseReceiptRecord(
                 id,
                 receiptNumber,
@@ -623,7 +625,7 @@ public sealed class PurchaseStore
         });
     }
 
-    public PurchaseReceiptRecord CancelDraft(string id)
+    public PurchaseReceiptRecord CancelDraft(string id, AuthenticatedActor? actor = null)
     {
         if (string.IsNullOrWhiteSpace(id))
             throw new InvalidOperationException("RECEIPT_NOT_FOUND");
@@ -653,6 +655,8 @@ public sealed class PurchaseStore
             upd.Parameters.AddWithValue("$id", id.Trim());
             upd.ExecuteNonQuery();
 
+            AuthStore.StampRowAttribution(conn, tx, "purchases", id.Trim(), actor);
+
             return ReadReceipt(conn, tx, id.Trim())!;
         });
     }
@@ -662,7 +666,7 @@ public sealed class PurchaseStore
     /// 'received', appends 'inbound' stock_movements per line, and updates
     /// stock_balances quantity and weighted-average cost in one transaction.
     /// </summary>
-    public PurchaseReceiptRecord Confirm(string id)
+    public PurchaseReceiptRecord Confirm(string id, AuthenticatedActor? actor = null)
     {
         if (string.IsNullOrWhiteSpace(id))
             throw new InvalidOperationException("RECEIPT_NOT_FOUND");
@@ -746,6 +750,9 @@ public sealed class PurchaseStore
                     now);
             }
 
+            AuthStore.StampRowAttribution(conn, tx, "purchases", receiptId, actor);
+            AuthStore.StampStockMovementsByDocument(conn, tx, "purchase_receipt", receipt.Id, actor);
+
             return ReadReceipt(conn, tx, receiptId)!;
         });
     }
@@ -757,7 +764,7 @@ public sealed class PurchaseStore
     /// movement idempotently; reusing a RequestId with different payload throws
     /// a conflict error.
     /// </summary>
-    public OpeningStockResult PostOpeningStock(OpeningStockInput input)
+    public OpeningStockResult PostOpeningStock(OpeningStockInput input, AuthenticatedActor? actor = null)
     {
         ArgumentNullException.ThrowIfNull(input);
 
@@ -891,6 +898,8 @@ public sealed class PurchaseStore
                 input.UnitCostPaise,
                 now);
 
+            AuthStore.StampRowAttribution(conn, tx, "stock_movements", movementId, actor);
+
             var movement = new StockMovementRecord(
                 movementId,
                 "opening",
@@ -918,7 +927,7 @@ public sealed class PurchaseStore
     /// and updates stock_balances in one SQLite transaction. Blocks negative
     /// resulting lot balances and preserves idempotency by RequestId.
     /// </summary>
-    public StockAdjustmentResult PostStockAdjustment(StockAdjustmentInput input)
+    public StockAdjustmentResult PostStockAdjustment(StockAdjustmentInput input, AuthenticatedActor? actor = null)
     {
         ArgumentNullException.ThrowIfNull(input);
 
@@ -1132,6 +1141,8 @@ public sealed class PurchaseStore
                 requestId,
                 reason,
                 now);
+
+            AuthStore.StampRowAttribution(conn, tx, "stock_movements", movementId, actor);
 
             return new StockAdjustmentResult(movement, updatedBalance, AlreadyPosted: false);
         });

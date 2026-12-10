@@ -60,6 +60,11 @@ var tests = new (string Name, Action Run)[]
     (nameof(AuthStoreTests.LastActiveOwnerProtection_BlocksDeactivationOrDemotionUntilSecondActiveOwnerExists), () => RunAuth(t => t.LastActiveOwnerProtection_BlocksDeactivationOrDemotionUntilSecondActiveOwnerExists())),
     (nameof(AuthStoreTests.RolesAndPermissions_ResolvesLeastPrivilegeAndClearsEffectivePermissionsWhenInactive), () => RunAuth(t => t.RolesAndPermissions_ResolvesLeastPrivilegeAndClearsEffectivePermissionsWhenInactive())),
     (nameof(AuthStoreTests.AuditEvents_PersistsHistoryAndEnforcesAppendOnlyTriggers), () => RunAuth(t => t.AuditEvents_PersistsHistoryAndEnforcesAppendOnlyTriggers())),
+    (nameof(SecuritySessionAndAuthTests.SessionCreation_AndLifecycle_EnforcesCredentialsInactiveExpiryLogoutAndInvalidation), () => RunSec(t => t.SessionCreation_AndLifecycle_EnforcesCredentialsInactiveExpiryLogoutAndInvalidation())),
+    (nameof(SecuritySessionAndAuthTests.WebViewBridge_EnforcesPermissionsLeastPrivilegeAndBlocksPrivilegeEscalation), () => RunSec(t => t.WebViewBridge_EnforcesPermissionsLeastPrivilegeAndBlocksPrivilegeEscalation())),
+    (nameof(SecuritySessionAndAuthTests.HttpApi_EnforcesBearerTokensExpiryLogoutCorsAndRolesWithoutLeakingSecrets), () => RunSec(t => t.HttpApi_EnforcesBearerTokensExpiryLogoutCorsAndRolesWithoutLeakingSecrets())),
+    (nameof(SecuritySessionAndAuthTests.SpoofingProtection_AndActorAttribution_PopulatesNativeActorOnSalesReturnsShiftsCashAndPurchases), () => RunSec(t => t.SpoofingProtection_AndActorAttribution_PopulatesNativeActorOnSalesReturnsShiftsCashAndPurchases())),
+    (nameof(SecuritySessionAndAuthTests.AuditTrail_RecordsDeniedSensitiveOperationsWithoutLeakingSecretsOrTokens), () => RunSec(t => t.AuditTrail_RecordsDeniedSensitiveOperationsWithoutLeakingSecretsOrTokens())),
 };
 
 static void RunSale(Action<SaleStoreTests> run)
@@ -89,6 +94,12 @@ static void RunApi(Action<LocalPurchaseApiTests> run)
 static void RunOpeningBridge(Action<OpeningStockBridgeTests> run)
 {
     using var suite = new OpeningStockBridgeTests();
+    run(suite);
+}
+
+static void RunSec(Action<SecuritySessionAndAuthTests> run)
+{
+    using var suite = new SecuritySessionAndAuthTests();
     run(suite);
 }
 

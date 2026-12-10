@@ -23,6 +23,9 @@ public partial class MainWindow : Window
     private ProductStore? _products;
     private PurchaseStore? _purchases;
     private SaleStore? _sales;
+    private AuthStore? _auth;
+    private AuthSessionManager? _sessions;
+    private DesktopBridgeRouter? _bridgeRouter;
     private LocalPurchaseApiServer? _localApiServer;
 
     public MainWindow()
@@ -38,6 +41,8 @@ public partial class MainWindow : Window
         var server = new LocalPurchaseApiServer(
             listProducts: () => Db.Read(_ => Products.List()),
             getPurchases: () => Purchases,
+            getAuth: () => Auth,
+            getSessions: () => Sessions,
             getSales: () => Sales);
 
         try
@@ -118,6 +123,47 @@ public partial class MainWindow : Window
             {
                 _ = Purchases;
                 return _sales ??= new SaleStore(Db);
+            }
+        }
+    }
+
+    private AuthStore Auth
+    {
+        get
+        {
+            lock (_storeLock)
+            {
+                _ = Products;
+                _ = Purchases;
+                _ = Sales;
+                return _auth ??= new AuthStore(Db);
+            }
+        }
+    }
+
+    private AuthSessionManager Sessions
+    {
+        get
+        {
+            lock (_storeLock)
+            {
+                return _sessions ??= new AuthSessionManager(Auth);
+            }
+        }
+    }
+
+    private DesktopBridgeRouter BridgeRouter
+    {
+        get
+        {
+            lock (_storeLock)
+            {
+                return _bridgeRouter ??= new DesktopBridgeRouter(
+                    Products,
+                    Purchases,
+                    Sales,
+                    Auth,
+                    Sessions);
             }
         }
     }
@@ -208,18 +254,13 @@ public partial class MainWindow : Window
                 case "add-to-cart":
                     Debug.WriteLine($"[POS] Add to cart: {message.Payload}");
                     break;
-                case var t when t.StartsWith("product.", StringComparison.Ordinal):
-                    await HandleProductMessageAsync(t, message.Payload);
-                    break;
-                case var t when t.StartsWith("purchase.", StringComparison.Ordinal) ||
-                                t.StartsWith("supplier.", StringComparison.Ordinal):
-                    await HandlePurchaseMessageAsync(t, message.Payload);
-                    break;
-                case var t when t.StartsWith("inventory.", StringComparison.Ordinal):
-                    await HandleInventoryMessageAsync(t, message.Payload);
-                    break;
-                case var t when t.StartsWith("pos.", StringComparison.Ordinal):
-                    await HandlePosMessageAsync(t, message.Payload);
+                case var t when t.StartsWith("auth.", StringComparison.Ordinal) ||
+                                t.StartsWith("product.", StringComparison.Ordinal) ||
+                                t.StartsWith("purchase.", StringComparison.Ordinal) ||
+                                t.StartsWith("supplier.", StringComparison.Ordinal) ||
+                                t.StartsWith("inventory.", StringComparison.Ordinal) ||
+                                t.StartsWith("pos.", StringComparison.Ordinal):
+                    await HandleBridgeMessageAsync(t, message.Payload);
                     break;
                 default:
                     await ReportBridgeErrorAsync(
@@ -255,7 +296,7 @@ public partial class MainWindow : Window
         });
     }
 
-    private async Task HandleProductMessageAsync(string type, JsonElement payload)
+    private async Task HandleBridgeMessageAsync(string type, JsonElement payload)
     {
         string? requestId = null;
         try
@@ -267,200 +308,7 @@ public partial class MainWindow : Window
                 ? rid.GetString()
                 : null;
 
-            object? data = type switch
-            {
-                "product.list" => await Task.Run(() => new { products = Products.List() }),
-                "product.nextCodes" => await Task.Run(() =>
-                {
-                    var category = payload.TryGetProperty("category", out var c)
-                        ? c.GetString()
-                        : null;
-                    var (sku, plu) = Products.PeekNextCodes(category);
-                    return new { sku, plu };
-                }),
-                "product.checkConflicts" => await Task.Run(() =>
-                {
-                    var sku = payload.GetProperty("sku").GetString();
-                    var plu = payload.GetProperty("plu").GetString();
-                    var excludeId = payload.TryGetProperty("excludeId", out var ex) ? ex.GetString() : null;
-                    var barcodes = new List<string>();
-                    if (payload.TryGetProperty("barcodeValues", out var arr) &&
-                        arr.ValueKind == JsonValueKind.Array)
-                    {
-                        foreach (var b in arr.EnumerateArray())
-                        {
-                            var v = b.GetString();
-                            if (!string.IsNullOrEmpty(v)) barcodes.Add(v);
-                        }
-                    }
-                    var c = Products.CheckConflicts(sku, plu, barcodes, excludeId);
-                    return new { sku = c.Sku, plu = c.Plu, barcodes = c.Barcodes };
-                }),
-                "product.save" => await Task.Run(() =>
-                {
-                    var productEl = payload.GetProperty("product");
-                    var product = JsonNode.Parse(productEl.GetRawText()) as JsonObject
-                        ?? throw new InvalidOperationException("Missing product payload");
-                    var saved = Products.Save(product);
-                    return new { product = saved };
-                }),
-                "product.delete" => await Task.Run(() =>
-                {
-                    var id = payload.GetProperty("id").GetString()!;
-                    return new { deleted = Products.Delete(id) };
-                }),
-                _ => throw new InvalidOperationException($"Unknown method {type}"),
-            };
-
-            await SendToFrontendAsync(new
-            {
-                type = "bridge.result",
-                payload = new { requestId, ok = true, data },
-            });
-        }
-        catch (Exception ex)
-        {
-            Debug.WriteLine($"[POS] {type} failed: {ex.Message}");
-            await SendToFrontendAsync(new
-            {
-                type = "bridge.result",
-                payload = new { requestId, ok = false, error = ex.Message },
-            });
-        }
-    }
-
-    private async Task HandlePurchaseMessageAsync(string type, JsonElement payload)
-    {
-        string? requestId = null;
-        try
-        {
-            if (payload.ValueKind != JsonValueKind.Object)
-                throw new InvalidOperationException("Message payload must be a JSON object.");
-
-            requestId = payload.TryGetProperty("requestId", out var rid) && rid.ValueKind == JsonValueKind.String
-                ? rid.GetString()
-                : null;
-
-            object? data = type switch
-            {
-                "supplier.list" => await Task.Run(() => new
-                {
-                    suppliers = Purchases.ListSuppliers()
-                        .Select(PurchaseBridgeMapper.ToSupplierDto)
-                        .ToList(),
-                }),
-                "supplier.save" => await Task.Run(() =>
-                {
-                    var supEl = payload.GetProperty("supplier");
-                    var input = PurchaseBridgeMapper.ParseSupplierInput(supEl);
-                    return new { supplier = PurchaseBridgeMapper.ToSupplierDto(Purchases.SaveSupplier(input)) };
-                }),
-                "purchase.list" => await Task.Run(() =>
-                {
-                    var filter = payload.TryGetProperty("filter", out var f) && f.ValueKind == JsonValueKind.Object
-                        ? PurchaseBridgeMapper.ParsePurchaseFilter(f)
-                        : null;
-                    return new
-                    {
-                        receipts = Purchases.List(filter)
-                            .Select(PurchaseBridgeMapper.ToReceiptDto)
-                            .ToList(),
-                    };
-                }),
-                "purchase.get" => await Task.Run(() =>
-                {
-                    var id = payload.GetProperty("id").GetString()
-                        ?? throw new InvalidOperationException("RECEIPT_NOT_FOUND");
-                    var rec = Purchases.Get(id);
-                    return new { receipt = rec is null ? null : PurchaseBridgeMapper.ToReceiptDto(rec) };
-                }),
-                "purchase.saveDraft" => await Task.Run(() =>
-                {
-                    var draftEl = payload.GetProperty("draft");
-                    var input = PurchaseBridgeMapper.ParseDraftInput(draftEl);
-                    var saved = Purchases.SaveDraft(input);
-                    return new { receipt = PurchaseBridgeMapper.ToReceiptDto(saved) };
-                }),
-                "purchase.cancelDraft" => await Task.Run(() =>
-                {
-                    var id = payload.GetProperty("id").GetString()
-                        ?? throw new InvalidOperationException("RECEIPT_NOT_FOUND");
-                    var cancelled = Purchases.CancelDraft(id);
-                    return new { receipt = PurchaseBridgeMapper.ToReceiptDto(cancelled) };
-                }),
-                "purchase.confirm" => await Task.Run(() =>
-                {
-                    var id = payload.GetProperty("id").GetString()
-                        ?? throw new InvalidOperationException("RECEIPT_NOT_FOUND");
-                    var confirmed = Purchases.Confirm(id);
-                    return new { receipt = PurchaseBridgeMapper.ToReceiptDto(confirmed) };
-                }),
-                _ => throw new InvalidOperationException($"Unknown method {type}"),
-            };
-
-            await SendToFrontendAsync(new
-            {
-                type = "bridge.result",
-                payload = new { requestId, ok = true, data },
-            });
-        }
-        catch (Exception ex)
-        {
-            Debug.WriteLine($"[POS] {type} failed: {ex.Message}");
-            await SendToFrontendAsync(new
-            {
-                type = "bridge.result",
-                payload = new { requestId, ok = false, error = ex.Message },
-            });
-        }
-    }
-
-    private async Task HandleInventoryMessageAsync(string type, JsonElement payload)
-    {
-        string? requestId = null;
-        try
-        {
-            if (payload.ValueKind != JsonValueKind.Object)
-                throw new InvalidOperationException("Message payload must be a JSON object.");
-
-            requestId = payload.TryGetProperty("requestId", out var rid) && rid.ValueKind == JsonValueKind.String
-                ? rid.GetString()
-                : null;
-
-            var data = await Task.Run(() =>
-                InventoryBridgeDispatcher.Dispatch(type, payload, Products, Purchases));
-
-            await SendToFrontendAsync(new
-            {
-                type = "bridge.result",
-                payload = new { requestId, ok = true, data },
-            });
-        }
-        catch (Exception ex)
-        {
-            Debug.WriteLine($"[POS] {type} failed: {ex.Message}");
-            await SendToFrontendAsync(new
-            {
-                type = "bridge.result",
-                payload = new { requestId, ok = false, error = ex.Message },
-            });
-        }
-    }
-
-    private async Task HandlePosMessageAsync(string type, JsonElement payload)
-    {
-        string? requestId = null;
-        try
-        {
-            if (payload.ValueKind != JsonValueKind.Object)
-                throw new InvalidOperationException("Message payload must be a JSON object.");
-
-            requestId = payload.TryGetProperty("requestId", out var rid) && rid.ValueKind == JsonValueKind.String
-                ? rid.GetString()
-                : null;
-
-            var data = await Task.Run(() =>
-                PosBridgeDispatcher.Dispatch(type, payload, Products, Sales));
+            var data = await Task.Run(() => BridgeRouter.Dispatch(type, payload));
 
             await SendToFrontendAsync(new
             {

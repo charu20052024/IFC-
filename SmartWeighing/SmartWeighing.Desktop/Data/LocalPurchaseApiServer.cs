@@ -16,7 +16,8 @@ internal sealed record LocalApiRequest(
     string? Host,
     string? Origin,
     string? ContentType,
-    string Body);
+    string Body,
+    string? Authorization = null);
 
 internal sealed record LocalApiResponse(
     int StatusCode,
@@ -46,6 +47,8 @@ public sealed class LocalPurchaseApiServer : IDisposable
 
     private readonly Func<IReadOnlyList<JsonObject>> _listProducts;
     private readonly Func<PurchaseStore> _getPurchases;
+    private readonly Func<AuthStore> _getAuth;
+    private readonly Func<AuthSessionManager> _getSessions;
     private readonly Func<SaleStore>? _getSales;
     private readonly HashSet<string> _allowedOrigins;
     private readonly object _lifecycleLock = new();
@@ -58,12 +61,16 @@ public sealed class LocalPurchaseApiServer : IDisposable
     public LocalPurchaseApiServer(
         Func<IReadOnlyList<JsonObject>> listProducts,
         Func<PurchaseStore> getPurchases,
+        Func<AuthStore> getAuth,
+        Func<AuthSessionManager> getSessions,
         int port = DefaultPort,
         IEnumerable<string>? allowedOrigins = null,
         Func<SaleStore>? getSales = null)
     {
         _listProducts = listProducts ?? throw new ArgumentNullException(nameof(listProducts));
         _getPurchases = getPurchases ?? throw new ArgumentNullException(nameof(getPurchases));
+        _getAuth = getAuth ?? throw new ArgumentNullException(nameof(getAuth));
+        _getSessions = getSessions ?? throw new ArgumentNullException(nameof(getSessions));
         _getSales = getSales;
 
         if (port is <= 0 or > 65535)
@@ -189,7 +196,7 @@ public sealed class LocalPurchaseApiServer : IDisposable
             headers["Access-Control-Allow-Origin"] = normalizedOrigin;
             headers["Vary"] = "Origin";
             headers["Access-Control-Allow-Methods"] = "GET, POST, PUT, OPTIONS";
-            headers["Access-Control-Allow-Headers"] = "Content-Type";
+            headers["Access-Control-Allow-Headers"] = "Content-Type, Authorization";
         }
 
         if (string.Equals(req.Method, "OPTIONS", StringComparison.OrdinalIgnoreCase))
@@ -213,7 +220,7 @@ public sealed class LocalPurchaseApiServer : IDisposable
         var path = NormalizePath(req.Path);
         try
         {
-            return RouteRequest(req.Method.ToUpperInvariant(), path, req.Query, req.Body, headers);
+            return RouteRequest(req.Method.ToUpperInvariant(), path, req.Query, req.Body, req.Authorization, headers);
         }
         catch (OverflowException)
         {
@@ -240,17 +247,216 @@ public sealed class LocalPurchaseApiServer : IDisposable
         string path,
         IReadOnlyDictionary<string, string> query,
         string body,
+        string? authorizationHeader,
         Dictionary<string, string> headers)
     {
         if (path == "/api/health")
         {
             if (method != "GET") return MethodNotAllowed(headers);
-            return JsonOk(200, new { ok = true, mode = "desktop-sqlite" }, headers);
+            return JsonOk(200, new
+            {
+                ok = true,
+                mode = "desktop-sqlite",
+                authRequired = true,
+                needsBootstrap = _getAuth().NeedsOwnerBootstrap(),
+            }, headers);
+        }
+
+        if (path == "/api/auth/status")
+        {
+            if (method != "GET") return MethodNotAllowed(headers);
+            var optionalActor = TryValidateOptionalBearer(authorizationHeader);
+            return JsonOk(200, new
+            {
+                needsBootstrap = _getAuth().NeedsOwnerBootstrap(),
+                authenticated = optionalActor is not null,
+                user = optionalActor is null ? null : AuthBridgeMapper.ToSafeActorDto(optionalActor),
+                permissions = optionalActor?.Permissions ?? Array.Empty<string>(),
+            }, headers);
+        }
+
+        if (path == "/api/auth/bootstrap-owner")
+        {
+            if (method != "POST") return MethodNotAllowed(headers);
+            var root = ParseJsonObject(body);
+            var input = AuthBridgeMapper.ParseBootstrapOwnerInput(root);
+            var result = _getSessions().BootstrapOwnerAndCreateSession(input, clientKind: "http-api");
+            return JsonOk(201, new
+            {
+                authenticated = true,
+                accessToken = result.AccessToken,
+                expiresAtUtc = result.ExpiresAtUtc.ToString("O"),
+                user = AuthBridgeMapper.ToSafeActorDto(result.Actor),
+                permissions = result.Actor.Permissions,
+                recoveryKey = result.RecoveryKey,
+            }, headers);
+        }
+
+        if (path == "/api/auth/login")
+        {
+            if (method != "POST") return MethodNotAllowed(headers);
+            var root = ParseJsonObject(body);
+            var username = AuthBridgeMapper.GetString(root, "username");
+            var password = AuthBridgeMapper.GetString(root, "password");
+            var result = _getSessions().CreateSessionWithPassword(username, password, clientKind: "http-api");
+            if (!result.Succeeded || result.Actor is null || string.IsNullOrEmpty(result.AccessToken))
+                throw new InvalidOperationException($"{result.Code}:{result.Message}");
+
+            return JsonOk(200, new
+            {
+                authenticated = true,
+                accessToken = result.AccessToken,
+                expiresAtUtc = result.ExpiresAtUtc?.ToString("O"),
+                user = AuthBridgeMapper.ToSafeActorDto(result.Actor),
+                permissions = result.Actor.Permissions,
+            }, headers);
+        }
+
+        if (path == "/api/auth/verify-pin")
+        {
+            if (method != "POST") return MethodNotAllowed(headers);
+            var root = ParseJsonObject(body);
+            var username = AuthBridgeMapper.GetString(root, "username");
+            var pin = AuthBridgeMapper.GetString(root, "pin");
+            var result = _getSessions().CreateSessionWithPin(username, pin, clientKind: "http-api");
+            if (!result.Succeeded || result.Actor is null || string.IsNullOrEmpty(result.AccessToken))
+                throw new InvalidOperationException($"{result.Code}:{result.Message}");
+
+            return JsonOk(200, new
+            {
+                authenticated = true,
+                accessToken = result.AccessToken,
+                expiresAtUtc = result.ExpiresAtUtc?.ToString("O"),
+                user = AuthBridgeMapper.ToSafeActorDto(result.Actor),
+                permissions = result.Actor.Permissions,
+            }, headers);
+        }
+
+        if (path == "/api/auth/reset-owner-password")
+        {
+            if (method != "POST") return MethodNotAllowed(headers);
+            var root = ParseJsonObject(body);
+            var username = AuthBridgeMapper.GetString(root, "username");
+            var recoveryKey = AuthBridgeMapper.GetString(root, "recoveryKey");
+            var newPassword = AuthBridgeMapper.GetString(root, "newPassword");
+            var reset = _getSessions().ResetOwnerPasswordWithRecoveryKeyAndInvalidate(username, recoveryKey, newPassword);
+            if (!reset.Succeeded)
+                throw new InvalidOperationException($"{reset.Code}:{reset.Message}");
+
+            return JsonOk(200, new
+            {
+                ok = true,
+                code = reset.Code,
+                message = reset.Message,
+                newRecoveryKey = reset.NewRecoveryKey,
+            }, headers);
+        }
+
+        // All routes below require a valid bearer token bound to an active authenticated user.
+        var (actor, bearerToken) = RequireAuthenticatedActor(authorizationHeader, method, path);
+        var sessions = _getSessions();
+
+        if (path == "/api/auth/logout")
+        {
+            if (method != "POST") return MethodNotAllowed(headers);
+            var revoked = sessions.RevokeToken(bearerToken, "http_logout");
+            return JsonOk(200, new { ok = true, authenticated = false, loggedOut = revoked }, headers);
+        }
+
+        if (path == "/api/auth/roles")
+        {
+            if (method != "GET") return MethodNotAllowed(headers);
+            AuthBridgeMapper.AuthorizeOperation(sessions, actor, "auth.listRoles");
+            return JsonOk(200, new
+            {
+                roles = _getAuth().ListRoles().Select(AuthBridgeMapper.ToRoleDto).ToList(),
+            }, headers);
+        }
+
+        if (path == "/api/auth/users")
+        {
+            if (method == "GET")
+            {
+                AuthBridgeMapper.AuthorizeOperation(sessions, actor, "auth.listUsers");
+                return JsonOk(200, new
+                {
+                    users = _getAuth().ListUsers().Select(AuthBridgeMapper.ToSafeUserDto).ToList(),
+                }, headers);
+            }
+
+            if (method == "POST")
+            {
+                var root = ParseJsonObject(body);
+                var userEl = root.TryGetProperty("user", out var u) && u.ValueKind == JsonValueKind.Object ? u : root;
+                var input = AuthBridgeMapper.ParseCreateUserInput(userEl);
+                var created = sessions.CreateUserAuthorized(actor, input);
+                return JsonOk(201, new { user = AuthBridgeMapper.ToSafeUserDto(created) }, headers);
+            }
+
+            return MethodNotAllowed(headers);
+        }
+
+        const string userPrefix = "/api/auth/users/";
+        if (path.StartsWith(userPrefix, StringComparison.Ordinal))
+        {
+            var rest = path[userPrefix.Length..];
+            if (rest.EndsWith("/active", StringComparison.Ordinal))
+            {
+                var uid = Uri.UnescapeDataString(rest[..^"/active".Length]);
+                if (string.IsNullOrWhiteSpace(uid) || uid.Contains('/'))
+                    return JsonError(404, "USER_NOT_FOUND", headers);
+                if (method != "POST") return MethodNotAllowed(headers);
+                var root = ParseJsonObject(body);
+                var isActive = root.TryGetProperty("isActive", out var actEl) && actEl.ValueKind == JsonValueKind.True;
+                var updated = sessions.SetUserActiveAuthorized(actor, uid, isActive);
+                return JsonOk(200, new { user = AuthBridgeMapper.ToSafeUserDto(updated) }, headers);
+            }
+
+            if (rest.EndsWith("/roles", StringComparison.Ordinal))
+            {
+                var uid = Uri.UnescapeDataString(rest[..^"/roles".Length]);
+                if (string.IsNullOrWhiteSpace(uid) || uid.Contains('/'))
+                    return JsonError(404, "USER_NOT_FOUND", headers);
+                if (method != "PUT") return MethodNotAllowed(headers);
+                var root = ParseJsonObject(body);
+                var roleCodes = AuthBridgeMapper.ParseRoleCodes(root);
+                var updated = sessions.SetUserRolesAuthorized(actor, uid, roleCodes);
+                return JsonOk(200, new { user = AuthBridgeMapper.ToSafeUserDto(updated) }, headers);
+            }
+
+            if (rest.EndsWith("/reset-password", StringComparison.Ordinal))
+            {
+                var uid = Uri.UnescapeDataString(rest[..^"/reset-password".Length]);
+                if (string.IsNullOrWhiteSpace(uid) || uid.Contains('/'))
+                    return JsonError(404, "USER_NOT_FOUND", headers);
+                if (method != "POST") return MethodNotAllowed(headers);
+                var root = ParseJsonObject(body);
+                var newPassword = AuthBridgeMapper.GetString(root, "newPassword");
+                var updated = sessions.ResetPasswordAuthorized(actor, uid, newPassword);
+                return JsonOk(200, new { user = AuthBridgeMapper.ToSafeUserDto(updated) }, headers);
+            }
+
+            return JsonError(404, "NOT_FOUND", headers);
+        }
+
+        if (path == "/api/auth/audit-events")
+        {
+            if (method != "GET") return MethodNotAllowed(headers);
+            AuthBridgeMapper.AuthorizeOperation(sessions, actor, "auth.listAuditEvents");
+            var limit = 100;
+            if (query.TryGetValue("limit", out var rawLim) && int.TryParse(rawLim, out var parsedLim) && parsedLim is > 0 and <= 1000)
+                limit = parsedLim;
+            query.TryGetValue("eventType", out var eventType);
+            return JsonOk(200, new
+            {
+                events = _getAuth().ListAuditEvents(limit, eventType).Select(AuthBridgeMapper.ToAuditEventDto).ToList(),
+            }, headers);
         }
 
         if (path == "/api/products")
         {
             if (method != "GET") return MethodNotAllowed(headers);
+            AuthBridgeMapper.AuthorizeOperation(sessions, actor, "product.list");
             query.TryGetValue("status", out var statusFilter);
             var products = ReadPurchaseProducts(statusFilter);
             return JsonOk(200, new { products }, headers);
@@ -258,22 +464,28 @@ public sealed class LocalPurchaseApiServer : IDisposable
 
         if (path == "/api/suppliers")
         {
-            return method switch
+            if (method == "GET")
             {
-                "GET" => JsonOk(200, new
+                AuthBridgeMapper.AuthorizeOperation(sessions, actor, "supplier.list");
+                return JsonOk(200, new
                 {
                     suppliers = _getPurchases().ListSuppliers()
                         .Select(PurchaseBridgeMapper.ToSupplierDto)
                         .ToList(),
-                }, headers),
-                "POST" => SaveSupplier(body, headers),
-                _ => MethodNotAllowed(headers),
-            };
+                }, headers);
+            }
+            if (method == "POST")
+            {
+                AuthBridgeMapper.AuthorizeOperation(sessions, actor, "supplier.save");
+                return SaveSupplier(body, actor, sessions, headers);
+            }
+            return MethodNotAllowed(headers);
         }
 
         if (path == "/api/purchases")
         {
             if (method != "GET") return MethodNotAllowed(headers);
+            AuthBridgeMapper.AuthorizeOperation(sessions, actor, "purchase.list");
             var filter = new PurchaseFilter(
                 Search: query.TryGetValue("search", out var s) ? s : null,
                 Status: query.TryGetValue("status", out var st) ? st : null,
@@ -290,9 +502,10 @@ public sealed class LocalPurchaseApiServer : IDisposable
         if (path == "/api/purchases/drafts")
         {
             if (method != "POST") return MethodNotAllowed(headers);
+            AuthBridgeMapper.AuthorizeOperation(sessions, actor, "purchase.saveDraft");
             var root = ParseJsonObject(body);
             var parsed = PurchaseBridgeMapper.ParseDraftInput(root);
-            var saved = _getPurchases().SaveDraft(parsed with { Id = null });
+            var saved = _getPurchases().SaveDraft(parsed with { Id = null }, actor);
             return JsonOk(201, new { receipt = PurchaseBridgeMapper.ToReceiptDto(saved) }, headers);
         }
 
@@ -307,7 +520,9 @@ public sealed class LocalPurchaseApiServer : IDisposable
                     return JsonError(404, "RECEIPT_NOT_FOUND", headers);
                 if (method != "POST") return MethodNotAllowed(headers);
 
-                var cancelled = _getPurchases().CancelDraft(id);
+                AuthBridgeMapper.AuthorizeOperation(sessions, actor, "purchase.cancelDraft");
+                var cancelled = _getPurchases().CancelDraft(id, actor);
+                sessions.RecordSensitiveOperationSuccess(actor, "purchase.cancelled", "purchase", cancelled.Id);
                 return JsonOk(200, new { receipt = PurchaseBridgeMapper.ToReceiptDto(cancelled) }, headers);
             }
 
@@ -316,6 +531,7 @@ public sealed class LocalPurchaseApiServer : IDisposable
                 return JsonError(404, "NOT_FOUND", headers);
             if (method != "PUT") return MethodNotAllowed(headers);
 
+            AuthBridgeMapper.AuthorizeOperation(sessions, actor, "purchase.saveDraft");
             var root = ParseJsonObject(body);
             var parsed = PurchaseBridgeMapper.ParseDraftInput(root);
             if (!string.IsNullOrWhiteSpace(parsed.Id) &&
@@ -324,7 +540,7 @@ public sealed class LocalPurchaseApiServer : IDisposable
                 throw new InvalidOperationException("INVALID_ID:Draft ID in body does not match URL.");
             }
 
-            var saved = _getPurchases().SaveDraft(parsed with { Id = draftId });
+            var saved = _getPurchases().SaveDraft(parsed with { Id = draftId }, actor);
             return JsonOk(200, new { receipt = PurchaseBridgeMapper.ToReceiptDto(saved) }, headers);
         }
 
@@ -339,7 +555,9 @@ public sealed class LocalPurchaseApiServer : IDisposable
                     return JsonError(404, "RECEIPT_NOT_FOUND", headers);
                 if (method != "POST") return MethodNotAllowed(headers);
 
-                var confirmed = _getPurchases().Confirm(confirmId);
+                AuthBridgeMapper.AuthorizeOperation(sessions, actor, "purchase.confirm");
+                var confirmed = _getPurchases().Confirm(confirmId, actor);
+                sessions.RecordSensitiveOperationSuccess(actor, "purchase.confirmed", "purchase", confirmed.Id);
                 return JsonOk(200, new { receipt = PurchaseBridgeMapper.ToReceiptDto(confirmed) }, headers);
             }
 
@@ -348,6 +566,7 @@ public sealed class LocalPurchaseApiServer : IDisposable
                 return JsonError(404, "NOT_FOUND", headers);
             if (method != "GET") return MethodNotAllowed(headers);
 
+            AuthBridgeMapper.AuthorizeOperation(sessions, actor, "purchase.get");
             var rec = _getPurchases().Get(id);
             if (rec is null)
                 return JsonError(404, "RECEIPT_NOT_FOUND", headers);
@@ -358,42 +577,49 @@ public sealed class LocalPurchaseApiServer : IDisposable
         if (path == "/api/inventory/opening-movements")
         {
             if (method != "GET") return MethodNotAllowed(headers);
+            AuthBridgeMapper.AuthorizeOperation(sessions, actor, "inventory.listOpeningMovements");
             return ListOpeningMovements(query, headers);
         }
 
         if (path == "/api/inventory/opening-stock")
         {
             if (method != "POST") return MethodNotAllowed(headers);
-            return PostOpeningStock(body, headers);
+            AuthBridgeMapper.AuthorizeOperation(sessions, actor, "inventory.postOpeningStock");
+            return PostOpeningStock(body, actor, sessions, headers);
         }
 
         if (path == "/api/inventory/balances")
         {
             if (method != "GET") return MethodNotAllowed(headers);
+            AuthBridgeMapper.AuthorizeOperation(sessions, actor, "inventory.listBalances");
             return ListInventoryBalances(query, headers);
         }
 
         if (path == "/api/inventory/movements")
         {
             if (method != "GET") return MethodNotAllowed(headers);
+            AuthBridgeMapper.AuthorizeOperation(sessions, actor, "inventory.listMovements");
             return ListInventoryMovements(query, headers);
         }
 
         if (path == "/api/inventory/adjustments")
         {
             if (method != "POST") return MethodNotAllowed(headers);
-            return PostInventoryAdjustment(body, headers);
+            AuthBridgeMapper.AuthorizeOperation(sessions, actor, "inventory.postAdjustment");
+            return PostInventoryAdjustment(body, actor, sessions, headers);
         }
 
         if (path == "/api/pos/checkout")
         {
             if (method != "POST") return MethodNotAllowed(headers);
-            return PostPosCheckout(body, headers);
+            AuthBridgeMapper.AuthorizeOperation(sessions, actor, "pos.checkout");
+            return PostPosCheckout(body, actor, sessions, headers);
         }
 
         if (path == "/api/pos/sales")
         {
             if (method != "GET") return MethodNotAllowed(headers);
+            AuthBridgeMapper.AuthorizeOperation(sessions, actor, "pos.listSales");
             return ListPosSales(query, headers);
         }
 
@@ -404,23 +630,30 @@ public sealed class LocalPurchaseApiServer : IDisposable
             if (string.IsNullOrWhiteSpace(saleKey) || saleKey.Contains('/'))
                 return JsonError(404, "SALE_NOT_FOUND", headers);
             if (method != "GET") return MethodNotAllowed(headers);
+            AuthBridgeMapper.AuthorizeOperation(sessions, actor, "pos.getSale");
             return GetPosSale(saleKey, headers);
         }
 
         if (path == "/api/pos/returns")
         {
             if (method != "POST") return MethodNotAllowed(headers);
-            return PostPosReturn(body, headers);
+            AuthBridgeMapper.AuthorizeOperation(sessions, actor, "pos.postReturn");
+            return PostPosReturn(body, actor, sessions, headers);
         }
 
         if (path == "/api/pos/held-bills")
         {
-            return method switch
+            if (method == "GET")
             {
-                "GET" => ListPosHeldBills(query, headers),
-                "POST" => SavePosHeldBill(body, null, headers),
-                _ => MethodNotAllowed(headers),
-            };
+                AuthBridgeMapper.AuthorizeOperation(sessions, actor, "pos.listHeldBills");
+                return ListPosHeldBills(query, headers);
+            }
+            if (method == "POST")
+            {
+                AuthBridgeMapper.AuthorizeOperation(sessions, actor, "pos.holdBill");
+                return SavePosHeldBill(body, null, actor, sessions, headers);
+            }
+            return MethodNotAllowed(headers);
         }
 
         const string heldPrefix = "/api/pos/held-bills/";
@@ -433,36 +666,45 @@ public sealed class LocalPurchaseApiServer : IDisposable
                 if (string.IsNullOrWhiteSpace(idPart) || idPart.Contains('/'))
                     return JsonError(404, "HELD_BILL_NOT_FOUND", headers);
                 if (method != "POST") return MethodNotAllowed(headers);
-                return DiscardPosHeldBill(idPart, body, headers);
+                AuthBridgeMapper.AuthorizeOperation(sessions, actor, "pos.discardHeldBill");
+                return DiscardPosHeldBill(idPart, body, actor, sessions, headers);
             }
 
             var billKey = Uri.UnescapeDataString(rest);
             if (string.IsNullOrWhiteSpace(billKey) || billKey.Contains('/'))
                 return JsonError(404, "HELD_BILL_NOT_FOUND", headers);
-            return method switch
+            if (method == "GET")
             {
-                "GET" => GetPosHeldBill(billKey, headers),
-                "PUT" => SavePosHeldBill(body, billKey, headers),
-                _ => MethodNotAllowed(headers),
-            };
+                AuthBridgeMapper.AuthorizeOperation(sessions, actor, "pos.getHeldBill");
+                return GetPosHeldBill(billKey, headers);
+            }
+            if (method == "PUT")
+            {
+                AuthBridgeMapper.AuthorizeOperation(sessions, actor, "pos.holdBill");
+                return SavePosHeldBill(body, billKey, actor, sessions, headers);
+            }
+            return MethodNotAllowed(headers);
         }
 
         if (path == "/api/pos/shifts")
         {
             if (method != "GET") return MethodNotAllowed(headers);
+            AuthBridgeMapper.AuthorizeOperation(sessions, actor, "pos.listShifts");
             return ListPosShifts(query, headers);
         }
 
         if (path == "/api/pos/shifts/active")
         {
             if (method != "GET") return MethodNotAllowed(headers);
+            AuthBridgeMapper.AuthorizeOperation(sessions, actor, "pos.getActiveShift");
             return GetPosActiveShift(headers);
         }
 
         if (path == "/api/pos/shifts/open")
         {
             if (method != "POST") return MethodNotAllowed(headers);
-            return OpenPosShift(body, headers);
+            AuthBridgeMapper.AuthorizeOperation(sessions, actor, "pos.openShift");
+            return OpenPosShift(body, actor, sessions, headers);
         }
 
         const string shiftPrefix = "/api/pos/shifts/";
@@ -475,7 +717,8 @@ public sealed class LocalPurchaseApiServer : IDisposable
                 if (string.IsNullOrWhiteSpace(idPart) || idPart.Contains('/'))
                     return JsonError(404, "SHIFT_NOT_FOUND", headers);
                 if (method != "POST") return MethodNotAllowed(headers);
-                return PostPosCashMovement(idPart, body, headers);
+                AuthBridgeMapper.AuthorizeOperation(sessions, actor, "pos.recordCashMovement");
+                return PostPosCashMovement(idPart, body, actor, sessions, headers);
             }
 
             if (rest.EndsWith("/close", StringComparison.Ordinal))
@@ -484,13 +727,15 @@ public sealed class LocalPurchaseApiServer : IDisposable
                 if (string.IsNullOrWhiteSpace(idPart) || idPart.Contains('/'))
                     return JsonError(404, "SHIFT_NOT_FOUND", headers);
                 if (method != "POST") return MethodNotAllowed(headers);
-                return ClosePosShift(idPart, body, headers);
+                AuthBridgeMapper.AuthorizeOperation(sessions, actor, "pos.closeShift");
+                return ClosePosShift(idPart, body, actor, sessions, headers);
             }
 
             var shiftKey = Uri.UnescapeDataString(rest);
             if (string.IsNullOrWhiteSpace(shiftKey) || shiftKey.Contains('/'))
                 return JsonError(404, "SHIFT_NOT_FOUND", headers);
             if (method != "GET") return MethodNotAllowed(headers);
+            AuthBridgeMapper.AuthorizeOperation(sessions, actor, "pos.getShift");
             return GetPosShift(shiftKey, headers);
         }
 
@@ -539,7 +784,11 @@ public sealed class LocalPurchaseApiServer : IDisposable
         return JsonOk(200, new { shift = PosBridgeDispatcher.ToShiftDto(shift) }, headers);
     }
 
-    private LocalApiResponse OpenPosShift(string body, Dictionary<string, string> headers)
+    private LocalApiResponse OpenPosShift(
+        string body,
+        AuthenticatedActor actor,
+        AuthSessionManager sessions,
+        Dictionary<string, string> headers)
     {
         if (_getSales is null)
             return JsonError(503, "POS_UNAVAILABLE:POS shifts service is not configured.", headers);
@@ -551,11 +800,17 @@ public sealed class LocalPurchaseApiServer : IDisposable
             : root;
 
         var parsed = PosBridgeDispatcher.ParseOpenShiftInput(inputEl);
-        var result = _getSales().OpenShift(parsed);
+        var result = _getSales().OpenShift(parsed, actor);
+        sessions.RecordSensitiveOperationSuccess(actor, "pos.openShift", "shift", result.Shift.Id);
         return JsonOk(result.AlreadyCommitted ? 200 : 201, PosBridgeDispatcher.ToShiftResultDto(result), headers);
     }
 
-    private LocalApiResponse PostPosCashMovement(string shiftId, string body, Dictionary<string, string> headers)
+    private LocalApiResponse PostPosCashMovement(
+        string shiftId,
+        string body,
+        AuthenticatedActor actor,
+        AuthSessionManager sessions,
+        Dictionary<string, string> headers)
     {
         if (_getSales is null)
             return JsonError(503, "POS_UNAVAILABLE:POS shifts service is not configured.", headers);
@@ -567,11 +822,17 @@ public sealed class LocalPurchaseApiServer : IDisposable
             : root;
 
         var parsed = PosBridgeDispatcher.ParseCashMovementInput(inputEl, shiftId);
-        var result = _getSales().RecordCashMovement(parsed);
+        var result = _getSales().RecordCashMovement(parsed, actor);
+        sessions.RecordSensitiveOperationSuccess(actor, "pos.recordCashMovement", "cash_movement", result.Movement.Id);
         return JsonOk(result.AlreadyCommitted ? 200 : 201, PosBridgeDispatcher.ToCashMovementResultDto(result), headers);
     }
 
-    private LocalApiResponse ClosePosShift(string shiftId, string body, Dictionary<string, string> headers)
+    private LocalApiResponse ClosePosShift(
+        string shiftId,
+        string body,
+        AuthenticatedActor actor,
+        AuthSessionManager sessions,
+        Dictionary<string, string> headers)
     {
         if (_getSales is null)
             return JsonError(503, "POS_UNAVAILABLE:POS shifts service is not configured.", headers);
@@ -583,7 +844,8 @@ public sealed class LocalPurchaseApiServer : IDisposable
             : root;
 
         var parsed = PosBridgeDispatcher.ParseCloseShiftInput(inputEl, shiftId);
-        var result = _getSales().CloseShift(parsed);
+        var result = _getSales().CloseShift(parsed, actor);
+        sessions.RecordSensitiveOperationSuccess(actor, "pos.closeShift", "shift", result.Shift.Id);
         return JsonOk(200, PosBridgeDispatcher.ToShiftResultDto(result), headers);
     }
 
@@ -624,6 +886,8 @@ public sealed class LocalPurchaseApiServer : IDisposable
     private LocalApiResponse SavePosHeldBill(
         string body,
         string? routeIdOverride,
+        AuthenticatedActor actor,
+        AuthSessionManager sessions,
         Dictionary<string, string> headers)
     {
         if (_getSales is null)
@@ -636,7 +900,8 @@ public sealed class LocalPurchaseApiServer : IDisposable
             : root;
 
         var parsed = PosBridgeDispatcher.ParseHoldBillInput(inputEl, routeIdOverride);
-        var result = _getSales().HoldBill(parsed);
+        PosBridgeDispatcher.AuthorizeHoldBill(sessions, actor, parsed);
+        var result = _getSales().HoldBill(parsed, actor);
         var status = result.AlreadyCommitted || routeIdOverride is not null ? 200 : 201;
         return JsonOk(status, PosBridgeDispatcher.ToHoldBillResultDto(result), headers);
     }
@@ -644,6 +909,8 @@ public sealed class LocalPurchaseApiServer : IDisposable
     private LocalApiResponse DiscardPosHeldBill(
         string heldBillId,
         string body,
+        AuthenticatedActor actor,
+        AuthSessionManager sessions,
         Dictionary<string, string> headers)
     {
         if (_getSales is null)
@@ -663,7 +930,8 @@ public sealed class LocalPurchaseApiServer : IDisposable
             }
         }
 
-        var discarded = _getSales().DiscardHeldBill(heldBillId, expectedVersion);
+        var discarded = _getSales().DiscardHeldBill(heldBillId, expectedVersion, actor);
+        sessions.RecordSensitiveOperationSuccess(actor, "pos.discardHeldBill", "held_bill", discarded.Id);
         return JsonOk(200, new { heldBill = PosBridgeDispatcher.ToHeldBillDto(discarded) }, headers);
     }
 
@@ -703,7 +971,11 @@ public sealed class LocalPurchaseApiServer : IDisposable
         return JsonOk(200, new { context = PosBridgeDispatcher.ToReturnContextDto(context) }, headers);
     }
 
-    private LocalApiResponse PostPosReturn(string body, Dictionary<string, string> headers)
+    private LocalApiResponse PostPosReturn(
+        string body,
+        AuthenticatedActor actor,
+        AuthSessionManager sessions,
+        Dictionary<string, string> headers)
     {
         if (_getSales is null)
             return JsonError(503, "POS_UNAVAILABLE:POS returns service is not configured.", headers);
@@ -716,7 +988,8 @@ public sealed class LocalPurchaseApiServer : IDisposable
 
         var parsed = PosBridgeDispatcher.ParsePostSaleReturnInput(inputEl);
         var sales = _getSales();
-        var result = sales.PostReturn(parsed);
+        var result = sales.PostReturn(parsed, actor);
+        sessions.RecordSensitiveOperationSuccess(actor, "pos.postReturn", "sale_return", result.ReturnRecord.Id);
         var freshContext = sales.GetSaleReturnContext(result.ReturnRecord.SaleId)!;
 
         var affectedIds = result.ReturnRecord.Lines
@@ -747,7 +1020,11 @@ public sealed class LocalPurchaseApiServer : IDisposable
             headers);
     }
 
-    private LocalApiResponse PostPosCheckout(string body, Dictionary<string, string> headers)
+    private LocalApiResponse PostPosCheckout(
+        string body,
+        AuthenticatedActor actor,
+        AuthSessionManager sessions,
+        Dictionary<string, string> headers)
     {
         if (_getSales is null)
             return JsonError(503, "POS_UNAVAILABLE:POS checkout service is not configured.", headers);
@@ -759,7 +1036,8 @@ public sealed class LocalPurchaseApiServer : IDisposable
             : root;
 
         var parsed = PosBridgeDispatcher.ParseFinalizeSaleInput(inputEl);
-        var result = _getSales().FinalizeSale(parsed);
+        PosBridgeDispatcher.AuthorizeCheckout(sessions, actor, parsed);
+        var result = _getSales().FinalizeSale(parsed, actor);
 
         var affectedIds = result.Sale.Lines
             .Select(l => l.ProductId)
@@ -814,7 +1092,11 @@ public sealed class LocalPurchaseApiServer : IDisposable
         return JsonOk(200, new { movements }, headers);
     }
 
-    private LocalApiResponse PostOpeningStock(string body, Dictionary<string, string> headers)
+    private LocalApiResponse PostOpeningStock(
+        string body,
+        AuthenticatedActor actor,
+        AuthSessionManager sessions,
+        Dictionary<string, string> headers)
     {
         var root = ParseJsonObject(body);
         var inputEl = root.TryGetProperty("openingStock", out var nested) &&
@@ -824,7 +1106,8 @@ public sealed class LocalPurchaseApiServer : IDisposable
 
         var input = PurchaseBridgeMapper.ParseOpeningStockInput(inputEl);
         var purchases = _getPurchases();
-        var result = purchases.PostOpeningStock(input);
+        var result = purchases.PostOpeningStock(input, actor);
+        sessions.RecordSensitiveOperationSuccess(actor, "inventory.postOpeningStock", "stock_movement", result.Movement.Id);
         var (currentStock, sellableStock, expiredStock) = ReadProductStocksForApi(
             result.Movement.ProductId,
             purchases,
@@ -914,7 +1197,11 @@ public sealed class LocalPurchaseApiServer : IDisposable
         return JsonOk(200, new { movements }, headers);
     }
 
-    private LocalApiResponse PostInventoryAdjustment(string body, Dictionary<string, string> headers)
+    private LocalApiResponse PostInventoryAdjustment(
+        string body,
+        AuthenticatedActor actor,
+        AuthSessionManager sessions,
+        Dictionary<string, string> headers)
     {
         var root = ParseJsonObject(body);
         var inputEl = root.TryGetProperty("adjustment", out var nested) &&
@@ -924,7 +1211,8 @@ public sealed class LocalPurchaseApiServer : IDisposable
 
         var input = PurchaseBridgeMapper.ParseStockAdjustmentInput(inputEl);
         var purchases = _getPurchases();
-        var result = purchases.PostStockAdjustment(input);
+        var result = purchases.PostStockAdjustment(input, actor);
+        sessions.RecordSensitiveOperationSuccess(actor, "inventory.postAdjustment", "stock_movement", result.Movement.Id);
         var (currentStock, sellableStock, expiredStock) = ReadProductStocksForApi(
             result.Movement.ProductId,
             purchases,
@@ -960,12 +1248,66 @@ public sealed class LocalPurchaseApiServer : IDisposable
         return (computed, computed, 0m);
     }
 
-    private LocalApiResponse SaveSupplier(string body, Dictionary<string, string> headers)
+    private LocalApiResponse SaveSupplier(
+        string body,
+        AuthenticatedActor actor,
+        AuthSessionManager sessions,
+        Dictionary<string, string> headers)
     {
         var root = ParseJsonObject(body);
         var input = PurchaseBridgeMapper.ParseSupplierInput(root);
         var saved = _getPurchases().SaveSupplier(input);
+        sessions.RecordSensitiveOperationSuccess(actor, "supplier.saved", "supplier", saved.Id);
         return JsonOk(200, new { supplier = PurchaseBridgeMapper.ToSupplierDto(saved) }, headers);
+    }
+
+    private AuthenticatedActor? TryValidateOptionalBearer(string? authorizationHeader)
+    {
+        var token = ExtractBearerToken(authorizationHeader);
+        return token is null ? null : _getSessions().ValidateToken(token)?.Actor;
+    }
+
+    private (AuthenticatedActor Actor, string BearerToken) RequireAuthenticatedActor(
+        string? authorizationHeader,
+        string method,
+        string path)
+    {
+        var token = ExtractBearerToken(authorizationHeader);
+        if (string.IsNullOrEmpty(token))
+        {
+            _getSessions().RecordUnauthorizedAttempt(
+                "http_api",
+                $"{method} {path}",
+                path,
+                "Missing or malformed Authorization Bearer token.");
+            throw new InvalidOperationException("AUTH_REQUIRED:Authorization Bearer token is required.");
+        }
+
+        var snapshot = _getSessions().ValidateToken(token);
+        if (snapshot is null)
+        {
+            _getSessions().RecordUnauthorizedAttempt(
+                "http_api",
+                $"{method} {path}",
+                path,
+                "Bearer token is invalid, expired, or revoked.");
+            throw new InvalidOperationException("INVALID_TOKEN:Bearer token is invalid, expired, or revoked.");
+        }
+
+        return (snapshot.Actor, token);
+    }
+
+    private static string? ExtractBearerToken(string? authorizationHeader)
+    {
+        if (string.IsNullOrWhiteSpace(authorizationHeader))
+            return null;
+
+        var trimmed = authorizationHeader.Trim();
+        if (!trimmed.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase))
+            return null;
+
+        var token = trimmed[7..].Trim();
+        return string.IsNullOrEmpty(token) || token.Contains(' ') ? null : token;
     }
 
     private List<object> ReadPurchaseProducts(string? statusFilter)
@@ -1113,7 +1455,8 @@ public sealed class LocalPurchaseApiServer : IDisposable
                     Host: request.Headers["Host"],
                     Origin: request.Headers["Origin"],
                     ContentType: request.ContentType,
-                    Body: body);
+                    Body: body,
+                    Authorization: request.Headers["Authorization"]);
 
                 response = HandleRequest(apiReq);
             }
@@ -1236,12 +1579,35 @@ public sealed class LocalPurchaseApiServer : IDisposable
 
     private static int MapDomainErrorStatus(string message)
     {
+        if (message.StartsWith("AUTH_REQUIRED:", StringComparison.Ordinal) ||
+            message.StartsWith("INVALID_TOKEN:", StringComparison.Ordinal) ||
+            message.StartsWith("INVALID_CREDENTIALS:", StringComparison.Ordinal) ||
+            message.StartsWith("INVALID_RECOVERY_KEY:", StringComparison.Ordinal))
+        {
+            return 401;
+        }
+        if (message.StartsWith("FORBIDDEN_PERMISSION:", StringComparison.Ordinal) ||
+            message.StartsWith("OWNER_ROLE_REQUIRED:", StringComparison.Ordinal) ||
+            message.StartsWith("USER_INACTIVE:", StringComparison.Ordinal) ||
+            message.StartsWith("LAST_OWNER_PROTECTED:", StringComparison.Ordinal))
+        {
+            return 403;
+        }
+        if (message.StartsWith("ACCOUNT_LOCKED:", StringComparison.Ordinal))
+        {
+            return 423;
+        }
         if (message == "RECEIPT_NOT_FOUND" ||
             message == "SALE_NOT_FOUND" ||
             message == "HELD_BILL_NOT_FOUND" ||
-            message == "SHIFT_NOT_FOUND")
+            message == "SHIFT_NOT_FOUND" ||
+            message.StartsWith("USER_NOT_FOUND:", StringComparison.Ordinal))
+        {
             return 404;
-        if (message.StartsWith("INVALID_STATUS:", StringComparison.Ordinal) ||
+        }
+        if (message.StartsWith("BOOTSTRAP_ALREADY_COMPLETED:", StringComparison.Ordinal) ||
+            message.StartsWith("DUPLICATE_USERNAME:", StringComparison.Ordinal) ||
+            message.StartsWith("INVALID_STATUS:", StringComparison.Ordinal) ||
             message.StartsWith("CONFLICT_REQUEST_ID:", StringComparison.Ordinal) ||
             message.StartsWith("CONFLICT_VERSION:", StringComparison.Ordinal) ||
             message.StartsWith("HELD_BILL_NOT_ACTIVE:", StringComparison.Ordinal) ||

@@ -13,7 +13,8 @@ public static class InventoryBridgeDispatcher
         string type,
         JsonElement payload,
         ProductStore products,
-        PurchaseStore purchases)
+        PurchaseStore purchases,
+        AuthenticatedActor? actor = null)
     {
         ArgumentNullException.ThrowIfNull(products);
         ArgumentNullException.ThrowIfNull(purchases);
@@ -23,9 +24,9 @@ public static class InventoryBridgeDispatcher
 
         return type switch
         {
-            "inventory.postOpeningStock" => PostOpeningStock(payload, products, purchases),
+            "inventory.postOpeningStock" => PostOpeningStock(payload, products, purchases, actor),
             "inventory.listOpeningMovements" => ListOpeningMovements(payload, purchases),
-            "inventory.postAdjustment" => PostStockAdjustment(payload, products, purchases),
+            "inventory.postAdjustment" => PostStockAdjustment(payload, products, purchases, actor),
             "inventory.listMovements" => ListMovements(payload, purchases),
             "inventory.listBalances" => ListBalances(payload, purchases),
             _ => throw new InvalidOperationException($"Unknown method {type}"),
@@ -35,7 +36,8 @@ public static class InventoryBridgeDispatcher
     private static object PostOpeningStock(
         JsonElement payload,
         ProductStore products,
-        PurchaseStore purchases)
+        PurchaseStore purchases,
+        AuthenticatedActor? actor)
     {
         var inputEl = payload.TryGetProperty("openingStock", out var nested) &&
                       nested.ValueKind == JsonValueKind.Object
@@ -43,7 +45,7 @@ public static class InventoryBridgeDispatcher
             : throw new InvalidOperationException("Missing openingStock payload");
 
         var input = PurchaseBridgeMapper.ParseOpeningStockInput(inputEl);
-        var result = purchases.PostOpeningStock(input);
+        var result = purchases.PostOpeningStock(input, actor);
         var updatedProduct = products.Get(result.Movement.ProductId);
         var productCurrentStock = updatedProduct?["currentStock"]?.GetValue<decimal>()
             ?? (decimal)result.Balance.QuantityMicros / PurchaseStore.QtyMicrosPerUnit;
@@ -60,7 +62,8 @@ public static class InventoryBridgeDispatcher
     private static object PostStockAdjustment(
         JsonElement payload,
         ProductStore products,
-        PurchaseStore purchases)
+        PurchaseStore purchases,
+        AuthenticatedActor? actor)
     {
         var inputEl = payload.TryGetProperty("adjustment", out var nested) &&
                       nested.ValueKind == JsonValueKind.Object
@@ -68,7 +71,7 @@ public static class InventoryBridgeDispatcher
             : throw new InvalidOperationException("Missing adjustment payload");
 
         var input = PurchaseBridgeMapper.ParseStockAdjustmentInput(inputEl);
-        var result = purchases.PostStockAdjustment(input);
+        var result = purchases.PostStockAdjustment(input, actor);
         var updatedProduct = products.Get(result.Movement.ProductId);
         var productCurrentStock = updatedProduct?["currentStock"]?.GetValue<decimal>() ?? 0m;
         var productSellableStock = updatedProduct?["sellableStock"]?.GetValue<decimal>() ?? productCurrentStock;

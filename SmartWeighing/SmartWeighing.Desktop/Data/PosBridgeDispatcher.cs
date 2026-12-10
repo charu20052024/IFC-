@@ -12,7 +12,9 @@ public static class PosBridgeDispatcher
         string type,
         JsonElement payload,
         ProductStore products,
-        SaleStore sales)
+        SaleStore sales,
+        AuthenticatedActor? actor = null,
+        AuthSessionManager? sessions = null)
     {
         ArgumentNullException.ThrowIfNull(products);
         ArgumentNullException.ThrowIfNull(sales);
@@ -22,28 +24,52 @@ public static class PosBridgeDispatcher
 
         return type switch
         {
-            "pos.checkout" => Checkout(payload, products, sales),
+            "pos.checkout" => Checkout(payload, products, sales, actor, sessions),
             "pos.listSales" => ListSales(payload, sales),
             "pos.getSale" => GetSale(payload, sales),
-            "pos.postReturn" => PostReturn(payload, products, sales),
-            "pos.holdBill" => HoldBill(payload, sales),
+            "pos.postReturn" => PostReturn(payload, products, sales, actor),
+            "pos.holdBill" => HoldBill(payload, sales, actor, sessions),
             "pos.listHeldBills" => ListHeldBills(payload, sales),
             "pos.getHeldBill" => GetHeldBill(payload, sales),
-            "pos.discardHeldBill" => DiscardHeldBill(payload, sales),
+            "pos.discardHeldBill" => DiscardHeldBill(payload, sales, actor),
             "pos.getActiveShift" => GetActiveShift(sales),
             "pos.listShifts" => ListShifts(payload, sales),
             "pos.getShift" => GetShift(payload, sales),
-            "pos.openShift" => OpenShift(payload, sales),
-            "pos.recordCashMovement" => RecordCashMovement(payload, sales),
-            "pos.closeShift" => CloseShift(payload, sales),
+            "pos.openShift" => OpenShift(payload, sales, actor),
+            "pos.recordCashMovement" => RecordCashMovement(payload, sales, actor),
+            "pos.closeShift" => CloseShift(payload, sales, actor),
             _ => throw new InvalidOperationException($"Unknown method {type}"),
         };
+    }
+
+    public static void AuthorizeCheckout(AuthSessionManager sessions, AuthenticatedActor actor, FinalizeSaleInput parsed)
+    {
+        sessions.EnsurePermission(actor, "pos.sell", "sale", parsed.IdempotencyKey, "pos.checkout");
+        if (parsed.DiscountPercentBps > 0)
+        {
+            sessions.EnsurePermission(actor, "pos.discount_override", "sale", parsed.IdempotencyKey, "pos.checkout_discount");
+        }
+    }
+
+    public static void AuthorizeHoldBill(AuthSessionManager sessions, AuthenticatedActor actor, HoldBillInput parsed)
+    {
+        sessions.EnsurePermission(actor, "pos.sell", "held_bill", parsed.Id ?? parsed.IdempotencyKey, "pos.holdBill");
+        if (parsed.RepriceToCurrent)
+        {
+            sessions.EnsurePermission(actor, "pos.held_reprice", "held_bill", parsed.Id ?? parsed.IdempotencyKey, "pos.held_reprice");
+        }
+        if (parsed.DiscountPercentBps > 0)
+        {
+            sessions.EnsurePermission(actor, "pos.discount_override", "held_bill", parsed.Id ?? parsed.IdempotencyKey, "pos.holdBill_discount");
+        }
     }
 
     public static (FinalizeSaleResult Result, List<object> UpdatedStocks) ExecuteCheckout(
         JsonElement body,
         ProductStore products,
-        SaleStore sales)
+        SaleStore sales,
+        AuthenticatedActor? actor = null,
+        AuthSessionManager? sessions = null)
     {
         ArgumentNullException.ThrowIfNull(products);
         ArgumentNullException.ThrowIfNull(sales);
@@ -54,7 +80,12 @@ public static class PosBridgeDispatcher
             : body;
 
         var parsed = ParseFinalizeSaleInput(inputEl);
-        var result = sales.FinalizeSale(parsed);
+        if (sessions is not null && actor is not null)
+        {
+            AuthorizeCheckout(sessions, actor, parsed);
+        }
+
+        var result = sales.FinalizeSale(parsed, actor);
 
         var affectedIds = result.Sale.Lines
             .Select(l => l.ProductId)
@@ -87,7 +118,9 @@ public static class PosBridgeDispatcher
     private static object Checkout(
         JsonElement payload,
         ProductStore products,
-        SaleStore sales)
+        SaleStore sales,
+        AuthenticatedActor? actor,
+        AuthSessionManager? sessions)
     {
         if (!payload.TryGetProperty("checkout", out var checkoutEl) ||
             checkoutEl.ValueKind != JsonValueKind.Object)
@@ -95,7 +128,7 @@ public static class PosBridgeDispatcher
             throw new InvalidOperationException("Missing checkout payload");
         }
 
-        var (result, updatedStocks) = ExecuteCheckout(checkoutEl, products, sales);
+        var (result, updatedStocks) = ExecuteCheckout(checkoutEl, products, sales, actor, sessions);
         return ToCheckoutDto(result, updatedStocks);
     }
 
@@ -139,7 +172,8 @@ public static class PosBridgeDispatcher
     private static object PostReturn(
         JsonElement payload,
         ProductStore products,
-        SaleStore sales)
+        SaleStore sales,
+        AuthenticatedActor? actor)
     {
         var inputEl = payload.TryGetProperty("saleReturn", out var nested) &&
                       nested.ValueKind == JsonValueKind.Object
@@ -147,7 +181,7 @@ public static class PosBridgeDispatcher
             : throw new InvalidOperationException("Missing saleReturn payload");
 
         var parsed = ParsePostSaleReturnInput(inputEl);
-        var result = sales.PostReturn(parsed);
+        var result = sales.PostReturn(parsed, actor);
         var freshContext = sales.GetSaleReturnContext(result.ReturnRecord.SaleId)!;
 
         var affectedIds = result.ReturnRecord.Lines
@@ -252,7 +286,11 @@ public static class PosBridgeDispatcher
             ExpectedHeldBillVersion: expectedHeldBillVersion);
     }
 
-    private static object HoldBill(JsonElement payload, SaleStore sales)
+    private static object HoldBill(
+        JsonElement payload,
+        SaleStore sales,
+        AuthenticatedActor? actor,
+        AuthSessionManager? sessions)
     {
         var inputEl = payload.TryGetProperty("heldBill", out var nested) &&
                       nested.ValueKind == JsonValueKind.Object
@@ -260,7 +298,12 @@ public static class PosBridgeDispatcher
             : throw new InvalidOperationException("Missing heldBill payload");
 
         var parsed = ParseHoldBillInput(inputEl);
-        var result = sales.HoldBill(parsed);
+        if (sessions is not null && actor is not null)
+        {
+            AuthorizeHoldBill(sessions, actor, parsed);
+        }
+
+        var result = sales.HoldBill(parsed, actor);
         return ToHoldBillResultDto(result);
     }
 
@@ -295,11 +338,11 @@ public static class PosBridgeDispatcher
         return new { heldBill = ToHeldBillDto(bill) };
     }
 
-    private static object DiscardHeldBill(JsonElement payload, SaleStore sales)
+    private static object DiscardHeldBill(JsonElement payload, SaleStore sales, AuthenticatedActor? actor)
     {
         var id = GetStringOrEmpty(payload, "id");
         var expectedVersion = ReadOptionalPositiveLong(payload, "expectedVersion", "CONFLICT_VERSION", "Expected version");
-        var bill = sales.DiscardHeldBill(id, expectedVersion);
+        var bill = sales.DiscardHeldBill(id, expectedVersion, actor);
         return new { heldBill = ToHeldBillDto(bill) };
     }
 
@@ -605,7 +648,7 @@ public static class PosBridgeDispatcher
         return new { shift = ToShiftDto(shift) };
     }
 
-    private static object OpenShift(JsonElement payload, SaleStore sales)
+    private static object OpenShift(JsonElement payload, SaleStore sales, AuthenticatedActor? actor)
     {
         var inputEl = payload.TryGetProperty("shift", out var nested) &&
                       nested.ValueKind == JsonValueKind.Object
@@ -613,11 +656,11 @@ public static class PosBridgeDispatcher
             : throw new InvalidOperationException("Missing shift payload");
 
         var parsed = ParseOpenShiftInput(inputEl);
-        var result = sales.OpenShift(parsed);
+        var result = sales.OpenShift(parsed, actor);
         return ToShiftResultDto(result);
     }
 
-    private static object RecordCashMovement(JsonElement payload, SaleStore sales)
+    private static object RecordCashMovement(JsonElement payload, SaleStore sales, AuthenticatedActor? actor)
     {
         var inputEl = payload.TryGetProperty("movement", out var nested) &&
                       nested.ValueKind == JsonValueKind.Object
@@ -625,11 +668,11 @@ public static class PosBridgeDispatcher
             : throw new InvalidOperationException("Missing cash movement payload");
 
         var parsed = ParseCashMovementInput(inputEl);
-        var result = sales.RecordCashMovement(parsed);
+        var result = sales.RecordCashMovement(parsed, actor);
         return ToCashMovementResultDto(result);
     }
 
-    private static object CloseShift(JsonElement payload, SaleStore sales)
+    private static object CloseShift(JsonElement payload, SaleStore sales, AuthenticatedActor? actor)
     {
         var inputEl = payload.TryGetProperty("close", out var nested) &&
                       nested.ValueKind == JsonValueKind.Object
@@ -637,7 +680,7 @@ public static class PosBridgeDispatcher
             : throw new InvalidOperationException("Missing close shift payload");
 
         var parsed = ParseCloseShiftInput(inputEl);
-        var result = sales.CloseShift(parsed);
+        var result = sales.CloseShift(parsed, actor);
         return ToShiftResultDto(result);
     }
 

@@ -13,6 +13,7 @@ public sealed class LocalPurchaseApiTests : IDisposable
 {
     private readonly string _tempDir;
     private readonly string _dbPath;
+    private string? _activeBearerToken;
 
     public LocalPurchaseApiTests()
     {
@@ -41,9 +42,18 @@ public sealed class LocalPurchaseApiTests : IDisposable
         var products = new ProductStore(db);
         var purchases = new PurchaseStore(db);
         var sales = new SaleStore(db);
+        var auth = new AuthStore(db);
+        var sessions = new AuthSessionManager(auth);
+        var bootstrapped = sessions.BootstrapOwnerAndCreateSession(
+            new BootstrapOwnerInput("test_owner", "Test Owner", "TestOwnerPass!99"),
+            clientKind: "test-http");
+        _activeBearerToken = bootstrapped.AccessToken;
+
         var server = new LocalPurchaseApiServer(
             listProducts: () => db.Read(_ => products.List()),
             getPurchases: () => purchases,
+            getAuth: () => auth,
+            getSessions: () => sessions,
             port: port,
             getSales: () => sales);
         return (db, products, purchases, server);
@@ -56,9 +66,18 @@ public sealed class LocalPurchaseApiTests : IDisposable
         var products = new ProductStore(db, todayProvider: () => fixedToday);
         var purchases = new PurchaseStore(db);
         var sales = new SaleStore(db, todayProvider: () => fixedToday);
+        var auth = new AuthStore(db);
+        var sessions = new AuthSessionManager(auth);
+        var bootstrapped = sessions.BootstrapOwnerAndCreateSession(
+            new BootstrapOwnerInput("test_owner", "Test Owner", "TestOwnerPass!99"),
+            clientKind: "test-http");
+        _activeBearerToken = bootstrapped.AccessToken;
+
         var server = new LocalPurchaseApiServer(
             listProducts: () => db.Read(_ => products.List()),
             getPurchases: () => purchases,
+            getAuth: () => auth,
+            getSessions: () => sessions,
             getSales: () => sales);
         return (db, products, purchases, sales, server);
     }
@@ -80,14 +99,15 @@ public sealed class LocalPurchaseApiTests : IDisposable
         return saved["id"]!.GetValue<string>();
     }
 
-    private static LocalApiRequest MakeReq(
+    private LocalApiRequest MakeReq(
         string method,
         string path,
         string? body = null,
         string? origin = "http://localhost:5173",
         string? host = "127.0.0.1:5174",
         string? contentType = "application/json",
-        Dictionary<string, string>? query = null) =>
+        Dictionary<string, string>? query = null,
+        string? authorization = null) =>
         new(
             Method: method,
             Path: path,
@@ -95,7 +115,8 @@ public sealed class LocalPurchaseApiTests : IDisposable
             Host: host,
             Origin: origin,
             ContentType: contentType,
-            Body: body ?? string.Empty);
+            Body: body ?? string.Empty,
+            Authorization: authorization ?? (_activeBearerToken is null ? null : $"Bearer {_activeBearerToken}"));
 
     private static void AssertTrue(bool condition, string message)
     {
@@ -347,9 +368,13 @@ public sealed class LocalPurchaseApiTests : IDisposable
             AssertTrue(server.IsRunning, "Server reports running");
             AssertEqual($"http://127.0.0.1:{port}", server.BaseUrl, "Bound strictly to 127.0.0.1");
 
+            var secondAuth = new AuthStore(db);
+            var secondSessions = new AuthSessionManager(secondAuth);
             using var second = new LocalPurchaseApiServer(
                 () => db.Read(_ => products.List()),
                 () => purchases,
+                () => secondAuth,
+                () => secondSessions,
                 port: port);
             var conflictCaught = false;
             try
@@ -364,8 +389,17 @@ public sealed class LocalPurchaseApiTests : IDisposable
 
             using var handler = new HttpClientHandler { UseProxy = false };
             using var client = new HttpClient(handler);
+
+            using (var unauthMsg = new HttpRequestMessage(HttpMethod.Get, $"{server.BaseUrl}/api/purchases"))
+            {
+                unauthMsg.Headers.Add("Origin", "http://localhost:5173");
+                var unauthRes = client.Send(unauthMsg);
+                AssertEqual(HttpStatusCode.Unauthorized, unauthRes.StatusCode, "Live HTTP GET /api/purchases without bearer token returns 401");
+            }
+
             using var msg = new HttpRequestMessage(HttpMethod.Get, $"{server.BaseUrl}/api/purchases");
             msg.Headers.Add("Origin", "http://localhost:5173");
+            msg.Headers.Add("Authorization", $"Bearer {_activeBearerToken}");
             var httpRes = client.Send(msg);
             var payload = httpRes.Content.ReadAsStringAsync().GetAwaiter().GetResult();
             AssertEqual(HttpStatusCode.OK, httpRes.StatusCode, $"Live HTTP GET /api/purchases returns 200 (body: {payload})");

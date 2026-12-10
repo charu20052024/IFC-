@@ -79,6 +79,14 @@ public sealed record AuditEventRecord(
     string? TargetId,
     string DetailsJson);
 
+public sealed record AuthenticatedActor(
+    string UserId,
+    string Username,
+    string DisplayName,
+    IReadOnlyList<string> Roles,
+    IReadOnlyList<string> Permissions,
+    string? TerminalId = null);
+
 public sealed class AuthStore
 {
     public const string MigrationVersion008 = "008_users_roles_audit";
@@ -453,6 +461,163 @@ public sealed class AuthStore
             {
                 EnsureColumnExists(conn, tx, table, column, definition);
             }
+        }
+    }
+
+    public static void StampRowAttribution(
+        SqliteConnection conn,
+        SqliteTransaction tx,
+        string tableName,
+        string rowId,
+        AuthenticatedActor? actor,
+        string? approvedByUserId = null)
+    {
+        if (actor is null || string.IsNullOrWhiteSpace(rowId))
+            return;
+        if (!TableExists(conn, tx, "users") || !TableExists(conn, tx, tableName))
+            return;
+
+        EnsureTableAttributionColumns(conn, tx, tableName);
+
+        var actorDisplay = string.IsNullOrWhiteSpace(actor.DisplayName)
+            ? actor.Username
+            : $"{actor.DisplayName} ({actor.Username})";
+
+        using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
+
+        switch (tableName)
+        {
+            case "sales":
+            case "returns":
+                cmd.CommandText = $"""
+                    UPDATE {tableName}
+                    SET actor_user_id = $uid,
+                        actor_name = $uname,
+                        approved_by_user_id = $approver,
+                        terminal_id = $terminal
+                    WHERE id = $id
+                    """;
+                cmd.Parameters.AddWithValue("$uid", actor.UserId);
+                cmd.Parameters.AddWithValue("$uname", actorDisplay);
+                cmd.Parameters.AddWithValue("$approver", string.IsNullOrWhiteSpace(approvedByUserId) ? DBNull.Value : approvedByUserId);
+                cmd.Parameters.AddWithValue("$terminal", string.IsNullOrWhiteSpace(actor.TerminalId) ? DBNull.Value : actor.TerminalId);
+                cmd.Parameters.AddWithValue("$id", rowId);
+                cmd.ExecuteNonQuery();
+                break;
+
+            case "purchases":
+            case "stock_movements":
+                cmd.CommandText = $"""
+                    UPDATE {tableName}
+                    SET actor_user_id = $uid,
+                        actor_name = $uname,
+                        approved_by_user_id = $approver
+                    WHERE id = $id
+                    """;
+                cmd.Parameters.AddWithValue("$uid", actor.UserId);
+                cmd.Parameters.AddWithValue("$uname", actorDisplay);
+                cmd.Parameters.AddWithValue("$approver", string.IsNullOrWhiteSpace(approvedByUserId) ? DBNull.Value : approvedByUserId);
+                cmd.Parameters.AddWithValue("$id", rowId);
+                cmd.ExecuteNonQuery();
+                break;
+
+            case "carts":
+            case "cash_movements":
+                cmd.CommandText = $"""
+                    UPDATE {tableName}
+                    SET actor_user_id = $uid,
+                        actor_name = $uname
+                    WHERE id = $id
+                    """;
+                cmd.Parameters.AddWithValue("$uid", actor.UserId);
+                cmd.Parameters.AddWithValue("$uname", actorDisplay);
+                cmd.Parameters.AddWithValue("$id", rowId);
+                cmd.ExecuteNonQuery();
+                break;
+        }
+    }
+
+    public static void StampStockMovementsByDocument(
+        SqliteConnection conn,
+        SqliteTransaction tx,
+        string sourceType,
+        string sourceDocumentId,
+        AuthenticatedActor? actor,
+        string? approvedByUserId = null)
+    {
+        if (actor is null || string.IsNullOrWhiteSpace(sourceDocumentId))
+            return;
+        if (!TableExists(conn, tx, "users") || !TableExists(conn, tx, "stock_movements"))
+            return;
+
+        EnsureTableAttributionColumns(conn, tx, "stock_movements");
+
+        var actorDisplay = string.IsNullOrWhiteSpace(actor.DisplayName)
+            ? actor.Username
+            : $"{actor.DisplayName} ({actor.Username})";
+
+        using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = """
+            UPDATE stock_movements
+            SET actor_user_id = $uid,
+                actor_name = $uname,
+                approved_by_user_id = $approver
+            WHERE source_type = $stype
+              AND source_document_id = $docId
+            """;
+        cmd.Parameters.AddWithValue("$uid", actor.UserId);
+        cmd.Parameters.AddWithValue("$uname", actorDisplay);
+        cmd.Parameters.AddWithValue("$approver", string.IsNullOrWhiteSpace(approvedByUserId) ? DBNull.Value : approvedByUserId);
+        cmd.Parameters.AddWithValue("$stype", sourceType);
+        cmd.Parameters.AddWithValue("$docId", sourceDocumentId);
+        cmd.ExecuteNonQuery();
+    }
+
+    public static void StampShiftAttribution(
+        SqliteConnection conn,
+        SqliteTransaction tx,
+        string shiftId,
+        AuthenticatedActor? openedBy,
+        AuthenticatedActor? closedBy,
+        string? varianceApprovedByUserId = null)
+    {
+        if ((openedBy is null && closedBy is null && string.IsNullOrWhiteSpace(varianceApprovedByUserId)) ||
+            string.IsNullOrWhiteSpace(shiftId))
+            return;
+        if (!TableExists(conn, tx, "users") || !TableExists(conn, tx, "shifts"))
+            return;
+
+        EnsureTableAttributionColumns(conn, tx, "shifts");
+
+        using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = """
+            UPDATE shifts
+            SET opened_by_user_id = COALESCE($openedBy, opened_by_user_id),
+                closed_by_user_id = COALESCE($closedBy, closed_by_user_id),
+                variance_approved_by_user_id = COALESCE($varApprover, variance_approved_by_user_id)
+            WHERE id = $id
+            """;
+        cmd.Parameters.AddWithValue("$openedBy", openedBy is null ? DBNull.Value : openedBy.UserId);
+        cmd.Parameters.AddWithValue("$closedBy", closedBy is null ? DBNull.Value : closedBy.UserId);
+        cmd.Parameters.AddWithValue("$varApprover", string.IsNullOrWhiteSpace(varianceApprovedByUserId) ? DBNull.Value : varianceApprovedByUserId);
+        cmd.Parameters.AddWithValue("$id", shiftId);
+        cmd.ExecuteNonQuery();
+    }
+
+    private static void EnsureTableAttributionColumns(SqliteConnection conn, SqliteTransaction tx, string tableName)
+    {
+        foreach (var (table, columns) in OperationalAttributionColumns)
+        {
+            if (!string.Equals(table, tableName, StringComparison.Ordinal))
+                continue;
+            foreach (var (column, definition) in columns)
+            {
+                EnsureColumnExists(conn, tx, table, column, definition);
+            }
+            return;
         }
     }
 

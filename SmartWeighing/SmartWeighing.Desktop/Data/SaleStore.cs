@@ -511,7 +511,7 @@ public sealed class SaleStore
         alter.ExecuteNonQuery();
     }
 
-    public FinalizeSaleResult FinalizeSale(FinalizeSaleInput input)
+    public FinalizeSaleResult FinalizeSale(FinalizeSaleInput input, AuthenticatedActor? actor = null)
     {
         ArgumentNullException.ThrowIfNull(input);
 
@@ -924,6 +924,9 @@ public sealed class SaleStore
                 }
             }
 
+            AuthStore.StampRowAttribution(conn, tx, "sales", saleId, actor, approvedByUserId: null);
+            AuthStore.StampStockMovementsByDocument(conn, tx, "pos_sale", saleId, actor, approvedByUserId: null);
+
             var committed = ReadSaleById(conn, tx, saleId)!;
             return new FinalizeSaleResult(committed, AlreadyCommitted: false);
         });
@@ -1029,7 +1032,7 @@ public sealed class SaleStore
     /// ledger movements, and records spoiled/damaged/expired disposition without
     /// increasing sellable stock.
     /// </summary>
-    public PostSaleReturnResult PostReturn(PostSaleReturnInput input)
+    public PostSaleReturnResult PostReturn(PostSaleReturnInput input, AuthenticatedActor? actor = null)
     {
         ArgumentNullException.ThrowIfNull(input);
 
@@ -1331,6 +1334,9 @@ public sealed class SaleStore
                     }
                 }
             }
+
+            AuthStore.StampRowAttribution(conn, tx, "returns", returnId, actor, approvedByUserId: null);
+            AuthStore.StampStockMovementsByDocument(conn, tx, "pos_return", returnId, actor, approvedByUserId: null);
 
             var committed = ReadReturnById(conn, tx, returnId)!;
             return new PostSaleReturnResult(committed, AlreadyCommitted: false, restockedAllocations);
@@ -2088,7 +2094,7 @@ public sealed class SaleStore
     // Held bills (carts / cart_lines) — zero stock reservation or deduction
     // -------------------------------------------------------------------------
 
-    public HoldBillResult HoldBill(HoldBillInput input)
+    public HoldBillResult HoldBill(HoldBillInput input, AuthenticatedActor? actor = null)
     {
         ArgumentNullException.ThrowIfNull(input);
 
@@ -2209,6 +2215,8 @@ public sealed class SaleStore
                         meta.PricingBaseQtyMicros,
                         lineTotalPaise);
                 }
+
+                AuthStore.StampRowAttribution(conn, tx, "carts", cartId, actor);
 
                 var created = ReadRawHeldBill(conn, tx, cartId)!;
                 return new HoldBillResult(EnrichHeldBill(conn, tx, created, today), AlreadyCommitted: false);
@@ -2355,6 +2363,8 @@ public sealed class SaleStore
                     pl.QtyMicros, pl.UnitPricePaise, pl.BaseQtyMicros, pl.LineTotalPaise);
             }
 
+            AuthStore.StampRowAttribution(conn, tx, "carts", existing.Id, actor);
+
             var updated = ReadRawHeldBill(conn, tx, existing.Id)!;
             return new HoldBillResult(EnrichHeldBill(conn, tx, updated, today), AlreadyCommitted: false);
         });
@@ -2418,7 +2428,7 @@ public sealed class SaleStore
         });
     }
 
-    public HeldBillRecord DiscardHeldBill(string heldBillId, long? expectedVersion = null)
+    public HeldBillRecord DiscardHeldBill(string heldBillId, long? expectedVersion = null, AuthenticatedActor? actor = null)
     {
         if (string.IsNullOrWhiteSpace(heldBillId))
             throw new InvalidOperationException("HELD_BILL_NOT_FOUND");
@@ -2460,6 +2470,8 @@ public sealed class SaleStore
                         $"CONFLICT_VERSION:Held bill {existing.HoldNumber} changed concurrently.");
                 }
             }
+
+            AuthStore.StampRowAttribution(conn, tx, "carts", existing.Id, actor);
 
             var updated = ReadRawHeldBill(conn, tx, existing.Id)!;
             return EnrichHeldBill(conn, tx, updated, _todayProvider());
@@ -2774,7 +2786,7 @@ public sealed class SaleStore
     // Cash register shifts & reconciliation (shifts / cash_movements)
     // -------------------------------------------------------------------------
 
-    public ShiftResult OpenShift(OpenShiftInput input)
+    public ShiftResult OpenShift(OpenShiftInput input, AuthenticatedActor? actor = null)
     {
         ArgumentNullException.ThrowIfNull(input);
 
@@ -2785,9 +2797,9 @@ public sealed class SaleStore
         if (input.OpeningCashPaise < 0)
             throw new InvalidOperationException("INVALID_CASH_AMOUNT:Opening cash cannot be negative");
 
-        var openedBy = string.IsNullOrWhiteSpace(input.OpenedBy)
-            ? "Counter 01"
-            : input.OpenedBy.Trim();
+        var openedBy = actor is not null
+            ? (string.IsNullOrWhiteSpace(actor.DisplayName) ? actor.Username : $"{actor.DisplayName} ({actor.Username})")
+            : (string.IsNullOrWhiteSpace(input.OpenedBy) ? "Counter 01" : input.OpenedBy.Trim());
         var openingNote = input.OpeningNote?.Trim() ?? string.Empty;
 
         return _db.Write((conn, tx) =>
@@ -2845,6 +2857,8 @@ public sealed class SaleStore
                 ins.ExecuteNonQuery();
             }
 
+            AuthStore.StampShiftAttribution(conn, tx, shiftId, openedBy: actor, closedBy: null);
+
             var created = ReadShiftByIdOrNumber(conn, tx, shiftId)!;
             return new ShiftResult(created, AlreadyCommitted: false);
         });
@@ -2896,7 +2910,7 @@ public sealed class SaleStore
         });
     }
 
-    public CashMovementResult RecordCashMovement(CashMovementInput input)
+    public CashMovementResult RecordCashMovement(CashMovementInput input, AuthenticatedActor? actor = null)
     {
         ArgumentNullException.ThrowIfNull(input);
 
@@ -2978,13 +2992,15 @@ public sealed class SaleStore
                 bump.ExecuteNonQuery();
             }
 
+            AuthStore.StampRowAttribution(conn, tx, "cash_movements", movId, actor);
+
             var refreshedShift = ReadShiftByIdOrNumber(conn, tx, shift.Id)!;
             var createdMov = refreshedShift.CashMovements.First(m => m.Id == movId);
             return new CashMovementResult(createdMov, refreshedShift, AlreadyCommitted: false);
         });
     }
 
-    public ShiftResult CloseShift(CloseShiftInput input)
+    public ShiftResult CloseShift(CloseShiftInput input, AuthenticatedActor? actor = null)
     {
         ArgumentNullException.ThrowIfNull(input);
 
@@ -3081,6 +3097,8 @@ public sealed class SaleStore
                         $"CONFLICT_VERSION:Shift {existing.ShiftNumber} changed concurrently while closing.");
                 }
             }
+
+            AuthStore.StampShiftAttribution(conn, tx, existing.Id, openedBy: null, closedBy: actor, varianceApprovedByUserId: null);
 
             var closed = ReadShiftByIdOrNumber(conn, tx, existing.Id)!;
             return new ShiftResult(closed, AlreadyCommitted: false);
