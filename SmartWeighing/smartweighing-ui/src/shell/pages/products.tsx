@@ -6,6 +6,8 @@
 
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { Button } from '../../design-system/components'
+import { useOptionalAuth } from '../../features/auth/AuthContext'
+import { isDesktop } from '../../webview'
 import ProductTable from '../products/ProductTable'
 import ProductForm from '../products/ProductForm'
 import ProductDetails from '../products/ProductDetails'
@@ -33,6 +35,9 @@ const INITIAL_FILTER: ProductFilter = {
 const INITIAL_SORT: ProductSort = { field: 'name', direction: 'asc' }
 
 const ProductsPage = () => {
+  const auth = useOptionalAuth()
+  const canEditCatalogue = (auth?.can('pricing.write') ?? true) && isDesktop()
+
   const [products, setProducts] = useState<Product[]>([])
   const [stats, setStats] = useState<ProductStats | null>(null)
   const [categories, setCategories] = useState<string[]>([])
@@ -45,6 +50,7 @@ const ProductsPage = () => {
     total: 0,
   })
   const [loading, setLoading] = useState(false)
+  const [loadError, setLoadError] = useState<string | null>(null)
 
   const [showForm, setShowForm] = useState(false)
   const [showDetails, setShowDetails] = useState(false)
@@ -60,27 +66,38 @@ const ProductsPage = () => {
     try {
       const result = await productService.getProducts({ filter, sort, pagination })
       setProducts(result.products)
+      setLoadError(null)
       setPagination((prev) => ({ ...prev, total: result.total }))
       if (result.total > 0 && result.products.length === 0) {
         const lastPage = Math.max(1, Math.ceil(result.total / pagination.pageSize))
         if (lastPage !== pagination.page) setPagination((p) => ({ ...p, page: lastPage }))
       }
+    } catch (err) {
+      setProducts([])
+      setLoadError(err instanceof Error ? err.message : 'Could not load products from Desktop SQLite.')
     } finally {
       setLoading(false)
     }
   }, [filter, sort, pagination.page, pagination.pageSize])
 
   const fetchMeta = useCallback(async () => {
-    const [all, , brandList, s] = await Promise.all([
-      productService.listAll(),
-      productService.listAll(),
-      productService.listAll(),
-      productService.getStats(),
-    ])
-    setCategories(Array.from(new Set(all.map((p) => p.category))).sort())
-    setBrands(Array.from(new Set(brandList.map((p) => p.brand))).filter(Boolean).sort())
-    setStats(s)
-    return all
+    try {
+      const [all, , brandList, s] = await Promise.all([
+        productService.listAll(),
+        productService.listAll(),
+        productService.listAll(),
+        productService.getStats(),
+      ])
+      setCategories(Array.from(new Set(all.map((p) => p.category))).sort())
+      setBrands(Array.from(new Set(brandList.map((p) => p.brand))).filter(Boolean).sort())
+      setStats(s)
+      return all
+    } catch (err) {
+      setLoadError((prev) =>
+        prev ?? (err instanceof Error ? err.message : 'Could not load product catalogue metadata.')
+      )
+      return []
+    }
   }, [])
 
   useEffect(() => {
@@ -117,16 +134,24 @@ const ProductsPage = () => {
   }, [])
 
   const handleAdd = useCallback(() => {
+    if (!canEditCatalogue) return
     setEditingProduct(null)
     setShowForm(true)
-  }, [])
+  }, [canEditCatalogue])
 
-  const handleEdit = useCallback((product: Product) => {
-    setShowDetails(false)
-    setViewingProduct(null)
-    setEditingProduct(product)
-    setShowForm(true)
-  }, [])
+  const handleEdit = useCallback(
+    (product: Product) => {
+      if (!canEditCatalogue) {
+        showNotice('Catalogue edits require Manager or Owner access inside SmartWeighing Desktop.')
+        return
+      }
+      setShowDetails(false)
+      setViewingProduct(null)
+      setEditingProduct(product)
+      setShowForm(true)
+    },
+    [canEditCatalogue, showNotice]
+  )
 
   const handleView = useCallback((product: Product) => {
     setViewingProduct(product)
@@ -135,6 +160,10 @@ const ProductsPage = () => {
 
   const handleDelete = useCallback(
     async (product: Product) => {
+      if (!canEditCatalogue) {
+        showNotice('Product deletion requires Manager or Owner access inside SmartWeighing Desktop.')
+        return
+      }
       await productService.deleteProduct(product.id)
       setShowDetails(false)
       setViewingProduct(null)
@@ -142,15 +171,19 @@ const ProductsPage = () => {
       showNotice(`${product.nameEn} deleted`)
       await refreshAll()
     },
-    [refreshAll, showNotice]
+    [canEditCatalogue, refreshAll, showNotice]
   )
 
   const handleToggleFavorite = useCallback(
     async (product: Product) => {
+      if (!canEditCatalogue) {
+        showNotice('Catalogue edits require Manager or Owner access inside SmartWeighing Desktop.')
+        return
+      }
       await productService.updateProduct(product.id, { isFavorite: !product.isFavorite })
       await refreshAll()
     },
-    [refreshAll]
+    [canEditCatalogue, refreshAll, showNotice]
   )
 
   const handleSave = useCallback(
@@ -255,22 +288,49 @@ const ProductsPage = () => {
           <span className="products-page__count-detail">{statsLabel}</span>
         </div>
         <div className="products-page__actions">
-          <Button variant="secondary" size="md" onClick={() => setShowImport(true)}>
+          <Button
+            variant="secondary"
+            size="md"
+            disabled={!canEditCatalogue}
+            onClick={() => setShowImport(true)}
+          >
             Import
           </Button>
           <Button
             variant="ghost"
             size="md"
             onClick={() => void handleExport('filtered')}
-            disabled={loading}
+            disabled={loading || Boolean(loadError)}
           >
             Export
           </Button>
-          <Button variant="primary" size="md" onClick={handleAdd}>
+          <Button
+            variant="primary"
+            size="md"
+            disabled={!canEditCatalogue}
+            onClick={handleAdd}
+          >
             Add product
           </Button>
         </div>
       </div>
+
+      {!canEditCatalogue && (
+        <div className="products-page__notice" role="status">
+          {isDesktop()
+            ? 'Read-only catalogue view (Manager or Owner permission required to edit products).'
+            : 'Read-only catalogue view over HTTP (edit products directly inside SmartWeighing Desktop).'}
+        </div>
+      )}
+
+      {loadError && (
+        <div className="products-page__notice" role="alert">
+          <span>Could not load Desktop SQLite catalogue: {loadError}</span>{' '}
+          <Button variant="secondary" size="sm" onClick={() => void refreshAll()}>
+            Retry
+          </Button>
+        </div>
+      )}
 
       {notice && (
         <div className="products-page__notice" role="status">

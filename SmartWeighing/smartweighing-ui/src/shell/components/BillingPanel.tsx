@@ -57,6 +57,9 @@ export interface BillingPanelProps {
   priceDiffs?: readonly HeldBillPriceDiff[]
   onRepriceToCurrent?: () => void
   repriceSubmitting?: boolean
+  canSell?: boolean
+  canDiscount?: boolean
+  canRepriceHeld?: boolean
 }
 
 const getEffectiveUnitRate = (product: Product, item: CartItem): number =>
@@ -108,6 +111,9 @@ const BillingPanel = ({
   priceDiffs = [],
   onRepriceToCurrent,
   repriceSubmitting = false,
+  canSell = true,
+  canDiscount = true,
+  canRepriceHeld = true,
 }: BillingPanelProps) => {
   const hasStockError = Object.keys(stockErrorsByProduct).length > 0
   return (
@@ -195,7 +201,8 @@ const BillingPanel = ({
               type="button"
               variant="secondary"
               size="sm"
-              disabled={hostUnavailable || repriceSubmitting}
+              disabled={hostUnavailable || repriceSubmitting || !canRepriceHeld}
+              title={!canRepriceHeld ? 'Requires Manager or Owner permission (pos.held_reprice)' : undefined}
               onClick={onRepriceToCurrent}
             >
               {repriceSubmitting ? 'Repricing…' : 'Reprice to current price'}
@@ -386,12 +393,15 @@ const BillingPanel = ({
                 type="number"
                 min="0"
                 max="100"
+                disabled={!canDiscount}
+                title={!canDiscount ? 'Discount override requires Manager or Owner permission' : undefined}
                 value={discountPercent}
-                onChange={(e: React.ChangeEvent<HTMLInputElement>) =>
+                onChange={(e: React.ChangeEvent<HTMLInputElement>) => {
+                  if (!canDiscount) return
                   onDiscountChange(
                     Math.min(100, Math.max(0, Number(e.target.value) || 0))
                   )
-                }
+                }}
               />
             </label>
           </div>
@@ -447,7 +457,7 @@ const BillingPanel = ({
             variant="primary"
             size="lg"
             className="billing-panel__checkout"
-            disabled={cart.length === 0 || hostUnavailable || hasStockError}
+            disabled={cart.length === 0 || hostUnavailable || hasStockError || !canSell}
             onClick={onCheckout}
           >
             Checkout · {formatCurrency(grandTotal)}

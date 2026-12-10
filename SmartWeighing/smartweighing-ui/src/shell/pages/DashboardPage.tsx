@@ -1,4 +1,5 @@
 import { Button } from '../../design-system/components'
+import { useOptionalAuth } from '../../features/auth/AuthContext'
 import { IconPosBilling } from '../icons'
 import './dashboard.css'
 
@@ -13,8 +14,11 @@ const METRICS = [
   { label: 'Gross margin', value: '—', detail: 'Cost data unavailable' },
 ]
 
-const DashboardPage = ({ onOpenBilling }: DashboardPageProps) => (
-  <div className="dashboard-page">
+const DashboardPage = ({ onOpenBilling }: DashboardPageProps) => {
+  const auth = useOptionalAuth()
+  const canSell = auth?.can('pos.sell') ?? true
+  return (
+    <div className="dashboard-page">
     <section className="dashboard-metrics" aria-label="Today's business summary">
       {METRICS.map((metric) => (
         <article className="dashboard-metric" key={metric.label}>
@@ -42,6 +46,7 @@ const DashboardPage = ({ onOpenBilling }: DashboardPageProps) => (
             variant="primary"
             size="md"
             leftIcon={<IconPosBilling />}
+            disabled={!canSell}
             onClick={onOpenBilling}
           >
             Open POS / Billing
@@ -60,6 +65,7 @@ const DashboardPage = ({ onOpenBilling }: DashboardPageProps) => (
           <button
             type="button"
             className="dashboard-shortcut"
+            disabled={!canSell}
             onClick={onOpenBilling}
           >
             <span className="dashboard-shortcut__label">Start a sale</span>
@@ -77,6 +83,7 @@ const DashboardPage = ({ onOpenBilling }: DashboardPageProps) => (
       </section>
     </div>
   </div>
-)
+  )
+}
 
 export default DashboardPage

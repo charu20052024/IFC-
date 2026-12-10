@@ -93,7 +93,7 @@ export const PAGE_LABELS: Record<PageKey, string> = {
 
 export const PAGE_SUBTITLES: Record<PageKey, string> = {
   dashboard: 'Overview of today\u2019s sales and stock activity',
-  'pos-billing': 'Retail counter \u00b7 Demo checkout only',
+  'pos-billing': 'Retail counter \u00b7 SQLite checkout & weight billing',
   orders: 'View and manage customer orders',
   products: 'Manage product catalogue, pricing, and units',
   purchases: 'Record purchase receipts and supplier deliveries',

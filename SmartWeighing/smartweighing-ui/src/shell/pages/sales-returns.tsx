@@ -7,6 +7,7 @@
    ========================================================================== */
 
 import { useCallback, useEffect, useState } from 'react'
+import { useOptionalAuth } from '../../features/auth/AuthContext'
 import SalesReturnsPage from '../../features/sales-returns/SalesReturnsPage'
 import {
   createDesktopSalesReturnService,
@@ -18,6 +19,8 @@ import type { SaleSummaryDto } from '../../features/sales-returns/types'
 import { isDesktop } from '../../webview'
 
 const SalesReturnsShellPage = () => {
+  const auth = useOptionalAuth()
+  const canApproveReturns = auth?.can('pos.return_approve') ?? true
   const [sales, setSales] = useState<SaleSummaryDto[]>([])
   const [service, setService] = useState<SalesReturnService | null>(null)
   const [loading, setLoading] = useState(true)
@@ -76,12 +79,20 @@ const SalesReturnsShellPage = () => {
     )
   }
 
+  const approvalWarning = !canApproveReturns
+    ? 'Posting sales returns requires Manager or Owner approval (pos.return_approve).'
+    : null
+
   return (
     <SalesReturnsPage
       initialSales={sales}
-      service={service ?? createUnavailableSalesReturnService(apiError)}
-      desktopMode={service?.isDesktopAvailable ?? false}
-      apiError={apiError}
+      service={
+        canApproveReturns
+          ? (service ?? createUnavailableSalesReturnService(apiError))
+          : createUnavailableSalesReturnService(approvalWarning)
+      }
+      desktopMode={canApproveReturns && (service?.isDesktopAvailable ?? false)}
+      apiError={approvalWarning ?? apiError}
       onReconnectDesktop={handleReconnectDesktop}
     />
   )

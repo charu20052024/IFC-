@@ -5,6 +5,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Badge, Button } from '../../design-system/components'
+import { useOptionalAuth } from '../../features/auth/AuthContext'
 import ProductCatalogue, { type Product } from '../components/ProductCatalogue'
 import WeighInterface from '../components/WeighInterface'
 import BillingPanel, {
@@ -122,6 +123,13 @@ const PosBilling = (props: PosBillingProps) => {
     initialProducts,
     initialApiError = null,
   } = props
+  const auth = useOptionalAuth()
+  const canSell = auth?.can('pos.sell') ?? true
+  const canDiscount = auth?.can('pos.discount_override') ?? true
+  const canRepriceHeld = auth?.can('pos.held_reprice') ?? true
+  const canAccessShifts = auth
+    ? auth.canAny(['pos.shift.open', 'pos.shift.close', 'pos.cash_movement'])
+    : true
   const restored = useMemo(() => loadBill(), [])
 
   const [cart, setCart] = useState<CartItem[]>(restored?.cart ?? [])
@@ -799,7 +807,9 @@ const PosBilling = (props: PosBillingProps) => {
                 type="button"
                 variant="secondary"
                 size="sm"
+                disabled={!canAccessShifts}
                 onClick={() => {
+                  if (!canAccessShifts) return
                   if (shiftsService.isDesktopAvailable) {
                     void refreshShiftState(shiftsService)
                   }
@@ -875,6 +885,9 @@ const PosBilling = (props: PosBillingProps) => {
           priceDiffs={heldPriceDiffs}
           onRepriceToCurrent={() => void handleRepriceToCurrent()}
           repriceSubmitting={repriceSubmitting}
+          canSell={canSell}
+          canDiscount={canDiscount}
+          canRepriceHeld={canRepriceHeld}
         />
       </div>
 

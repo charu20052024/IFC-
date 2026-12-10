@@ -38,10 +38,10 @@ describe('productService seeding flags', () => {
     vi.doUnmock('../../webview')
   })
 
-  it('browser fallback sets only the browser seed flag and leaves desktop seed flag unset', async () => {
+  it('propagates desktop product.list errors instead of falling back to mock data or localStorage', async () => {
     vi.doMock('../../webview', () => ({
       isDesktop: () => true,
-      callDotnet: vi.fn().mockRejectedValue(new Error('Timeout waiting for product.list')),
+      callDotnet: vi.fn().mockRejectedValue(new Error('AUTH_REQUIRED:Active authenticated session is required.')),
     }))
 
     const {
@@ -50,11 +50,56 @@ describe('productService seeding flags', () => {
       productService,
     } = await import('./mock-data')
 
+    await expect(productService.listAll()).rejects.toThrow('AUTH_REQUIRED')
+    expect(storage.getItem(BROWSER_SEED_FLAG_KEY)).toBeNull()
+    expect(storage.getItem(DESKTOP_SEED_FLAG_KEY)).toBeNull()
+  })
+
+  it('loads authenticated SQLite products via desktop HTTP API in browser mode without localStorage fallback', async () => {
+    vi.doMock('../../webview', () => ({
+      isDesktop: () => false,
+      callDotnet: vi.fn(),
+    }))
+
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          products: [
+            {
+              id: 'sqlite-1',
+              nameEn: 'Cardamom',
+              shortLabel: 'CARDAMOM',
+              sku: 'SPC001',
+              plu: '3001',
+              category: 'Spices',
+              sellMode: 'weight',
+              unit: 'kg',
+              sellingPrice: 1200,
+              purchaseCost: 900,
+              currentStock: 4.5,
+              sellableStock: 4.5,
+              expiredStock: 0,
+              isActive: true,
+            },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      )
+    )
+    vi.stubGlobal('fetch', fetchMock)
+
+    const { setDesktopBearerToken } = await import('../desktopApi')
+    const { BROWSER_SEED_FLAG_KEY, productService } = await import('./mock-data')
+
+    setDesktopBearerToken('mem-bearer-123')
     const rows = await productService.listAll()
 
-    expect(rows.length).toBeGreaterThan(0)
-    expect(storage.getItem(BROWSER_SEED_FLAG_KEY)).toBe('1')
-    expect(storage.getItem(DESKTOP_SEED_FLAG_KEY)).toBeNull()
+    expect(rows).toHaveLength(1)
+    expect(rows[0]?.id).toBe('sqlite-1')
+    expect(storage.getItem(BROWSER_SEED_FLAG_KEY)).toBeNull()
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    const reqInit = fetchMock.mock.calls[0]?.[1] as RequestInit
+    expect(new Headers(reqInit.headers).get('Authorization')).toBe('Bearer mem-bearer-123')
   })
 
   it('existing browser seed flag does not skip desktop SQLite seeding when SQLite is empty', async () => {

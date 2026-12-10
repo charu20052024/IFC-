@@ -7,6 +7,7 @@
    ========================================================================== */
 
 import { useCallback, useEffect, useState } from 'react'
+import { useOptionalAuth } from '../../features/auth/AuthContext'
 import PurchasesPageImpl from '../../features/purchases/PurchasesPage'
 import {
   createDesktopPurchaseService,
@@ -30,6 +31,8 @@ const mapProducts = (
   }))
 
 const PurchasesShellPage = () => {
+  const auth = useOptionalAuth()
+  const canWritePurchases = auth?.can('purchases.write') ?? true
   const [products, setProducts] = useState<PurchaseProductInfo[]>([])
   const [service, setService] = useState<PurchaseService | null>(null)
   const [loading, setLoading] = useState(true)
@@ -62,11 +65,15 @@ const PurchasesShellPage = () => {
         setProducts(session.products)
         setService(session.service)
         setLoadError(null)
-      } catch {
+      } catch (err) {
         if (!cancelled) {
           setProducts([])
           setService(null)
-          setLoadError('Could not load the active product catalogue')
+          setLoadError(
+            err instanceof Error
+              ? err.message
+              : 'Could not load the active product catalogue'
+          )
         }
       } finally {
         if (!cancelled) setLoading(false)
@@ -109,6 +116,7 @@ const PurchasesShellPage = () => {
     <PurchasesPageImpl
       service={service}
       products={products}
+      readOnly={!canWritePurchases}
       onReconnectDesktop={isDesktop() ? undefined : handleReconnectDesktop}
       onReceiptConfirmed={() => invalidateDesktopProductCache()}
     />

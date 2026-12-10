@@ -23,6 +23,14 @@ interface PendingCall {
 }
 
 const pending = new Map<string, PendingCall>();
+const bridgeUnauthorizedListeners = new Set<() => void>();
+
+export function subscribeBridgeUnauthorized(listener: () => void): () => void {
+  bridgeUnauthorizedListeners.add(listener);
+  return () => {
+    bridgeUnauthorizedListeners.delete(listener);
+  };
+}
 
 function isWebViewAvailable(): boolean {
   return getChrome()?.webview != null;
@@ -120,7 +128,21 @@ export function callDotnet<T>(
     }, timeoutMs)
     pending.set(requestId, {
       resolve: resolve as (value: unknown) => void,
-      reject,
+      reject: (err: Error) => {
+        if (
+          !type.startsWith('auth.') &&
+          (err.message.startsWith('AUTH_REQUIRED:') || err.message.startsWith('INVALID_TOKEN:'))
+        ) {
+          for (const listener of [...bridgeUnauthorizedListeners]) {
+            try {
+              listener()
+            } catch {
+              // Ignore listener errors.
+            }
+          }
+        }
+        reject(err)
+      },
       timer,
     })
     sendToDotnet(type, { ...(payload as object), requestId })

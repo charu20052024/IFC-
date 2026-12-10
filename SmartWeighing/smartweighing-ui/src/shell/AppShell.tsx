@@ -1,9 +1,9 @@
 /* ==========================================================================
    Growth Enzyme WeighPOS — Application Shell
-    Main layout: fixed sidebar, fixed topbar, scrollable content area.
+   Permission-aware navigation, native session status bar, and sign out.
    ========================================================================== */
 
-import { useState } from 'react'
+import { useMemo, useState } from 'react'
 import {
   Sidebar,
   SidebarItem,
@@ -12,7 +12,10 @@ import {
   PageHeader,
   ContentContainer,
   Badge,
+  Button,
 } from '../design-system/components'
+import { useAuth } from '../features/auth/AuthContext'
+import { formatRoleLabel } from '../features/auth/AuthScreens'
 import {
   IconDashboard,
   IconPosBilling,
@@ -30,43 +33,151 @@ import { PAGES, PAGE_LABELS, PAGE_SUBTITLES, type PageKey } from './pages'
 import { DashboardPage } from './pages'
 import './shell.css'
 
-const NAV_GROUPS = [
+interface NavItemDef {
+  key: PageKey
+  label: string
+  Icon: React.ComponentType
+  anyOfPermissions?: readonly string[]
+}
+
+const NAV_GROUPS: { label: string; items: NavItemDef[] }[] = [
   {
     label: 'Main',
     items: [
-      { key: 'dashboard' as PageKey, label: 'Dashboard', Icon: IconDashboard },
-      { key: 'pos-billing' as PageKey, label: 'POS / Billing', Icon: IconPosBilling },
-      { key: 'orders' as PageKey, label: 'Orders', Icon: IconOrders },
+      { key: 'dashboard', label: 'Dashboard', Icon: IconDashboard },
+      {
+        key: 'pos-billing',
+        label: 'POS / Billing',
+        Icon: IconPosBilling,
+        anyOfPermissions: ['pos.sell', 'weighing.capture'],
+      },
+      {
+        key: 'orders',
+        label: 'Orders',
+        Icon: IconOrders,
+        anyOfPermissions: ['pos.sell', 'pos.return_request', 'pos.return_approve', 'reports.read_all', 'reports.read_own'],
+      },
     ],
   },
   {
     label: 'Management',
     items: [
-      { key: 'products' as PageKey, label: 'Products', Icon: IconProducts },
-      { key: 'purchases' as PageKey, label: 'Purchases', Icon: IconPurchases },
-      { key: 'inventory' as PageKey, label: 'Inventory', Icon: IconInventory },
+      {
+        key: 'products',
+        label: 'Products',
+        Icon: IconProducts,
+        anyOfPermissions: [
+          'pricing.write',
+          'pos.sell',
+          'weighing.capture',
+          'purchases.write',
+          'inventory.adjust',
+          'reports.read_stock',
+          'reports.read_all',
+        ],
+      },
+      {
+        key: 'purchases',
+        label: 'Purchases',
+        Icon: IconPurchases,
+        anyOfPermissions: ['purchases.write', 'reports.read_stock', 'reports.read_all'],
+      },
+      {
+        key: 'inventory',
+        label: 'Inventory',
+        Icon: IconInventory,
+        anyOfPermissions: ['inventory.adjust', 'reports.read_stock', 'reports.read_all'],
+      },
     ],
   },
   {
     label: 'Operations',
     items: [
-      { key: 'sales-returns' as PageKey, label: 'Sales Returns', Icon: IconReturns },
-      { key: 'wastage' as PageKey, label: 'Wastage', Icon: IconWastage },
-      { key: 'reports' as PageKey, label: 'Reports', Icon: IconReports },
+      {
+        key: 'sales-returns',
+        label: 'Sales Returns',
+        Icon: IconReturns,
+        anyOfPermissions: ['pos.return_approve', 'pos.return_request'],
+      },
+      {
+        key: 'wastage',
+        label: 'Wastage',
+        Icon: IconWastage,
+        anyOfPermissions: ['inventory.adjust'],
+      },
+      {
+        key: 'reports',
+        label: 'Reports',
+        Icon: IconReports,
+        anyOfPermissions: ['reports.read_all', 'reports.read_own', 'reports.read_stock'],
+      },
     ],
   },
   {
     label: 'System',
     items: [
-      { key: 'settings' as PageKey, label: 'Settings', Icon: IconSettings },
+      {
+        key: 'settings',
+        label: 'Settings',
+        Icon: IconSettings,
+        anyOfPermissions: ['users.manage', 'device.configure', 'audit.read'],
+      },
     ],
   },
 ]
 
-const AppShell = () => {
-  const [activePage, setActivePage] = useState<PageKey>('pos-billing')
+const PREFERRED_START_ORDER: PageKey[] = [
+  'pos-billing',
+  'inventory',
+  'purchases',
+  'orders',
+  'products',
+  'dashboard',
+]
 
-  const PageComponent = PAGES[activePage]
+const AppShell = () => {
+  const { user, transport, canAny, logout } = useAuth()
+  const [signingOut, setSigningOut] = useState(false)
+
+  const visibleGroups = useMemo(
+    () =>
+      NAV_GROUPS.map((group) => ({
+        ...group,
+        items: group.items.filter(
+          (item) => !item.anyOfPermissions || canAny(item.anyOfPermissions)
+        ),
+      })).filter((group) => group.items.length > 0),
+    [canAny]
+  )
+
+  const allowedKeys = useMemo(
+    () => new Set(visibleGroups.flatMap((g) => g.items.map((i) => i.key))),
+    [visibleGroups]
+  )
+
+  const defaultPage = useMemo(() => {
+    for (const key of PREFERRED_START_ORDER) {
+      if (allowedKeys.has(key)) return key
+    }
+    return 'dashboard'
+  }, [allowedKeys])
+
+  const [activePage, setActivePage] = useState<PageKey>(defaultPage)
+
+  const effectivePage: PageKey = allowedKeys.has(activePage) ? activePage : defaultPage
+  const PageComponent = PAGES[effectivePage]
+
+  const transportLabel =
+    transport === 'desktop-webview' ? 'Desktop SQLite' : 'Desktop HTTP API'
+
+  const handleLogout = async () => {
+    setSigningOut(true)
+    try {
+      await logout()
+    } finally {
+      setSigningOut(false)
+    }
+  }
 
   return (
     <div className="shell">
@@ -79,12 +190,12 @@ const AppShell = () => {
             </span>
             <span className="sidebar-brand-text">WeighPOS</span>
           </div>
-          {NAV_GROUPS.map((group) => (
+          {visibleGroups.map((group) => (
             <SidebarSection key={group.label} label={group.label}>
               {group.items.map((item) => (
                 <SidebarItem
                   key={item.key}
-                  active={activePage === item.key}
+                  active={effectivePage === item.key}
                   icon={<item.Icon />}
                   onClick={() => setActivePage(item.key)}
                 >
@@ -95,16 +206,39 @@ const AppShell = () => {
           ))}
         </Sidebar>
 
-        <Topbar actions={<Badge variant="neutral">Demo mode</Badge>} />
+        <Topbar
+          actions={
+            <div className="shell-topbar-user">
+              <Badge variant="secondary">{transportLabel}</Badge>
+              {user && (
+                <>
+                  <span className="shell-topbar-user__name">{user.displayName}</span>
+                  <span className="shell-topbar-user__role">
+                    ({formatRoleLabel(user.roles)})
+                  </span>
+                </>
+              )}
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                isLoading={signingOut}
+                onClick={() => void handleLogout()}
+              >
+                Sign out
+              </Button>
+            </div>
+          }
+        />
 
         <div className="shell-content">
           <div className="shell-main">
             <PageHeader
-              title={PAGE_LABELS[activePage]}
-              subtitle={PAGE_SUBTITLES[activePage]}
+              title={PAGE_LABELS[effectivePage]}
+              subtitle={PAGE_SUBTITLES[effectivePage]}
             />
             <ContentContainer narrow>
-              {activePage === 'dashboard' ? (
+              {effectivePage === 'dashboard' ? (
                 <DashboardPage onOpenBilling={() => setActivePage('pos-billing')} />
               ) : (
                 <PageComponent />

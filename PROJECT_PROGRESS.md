@@ -797,4 +797,34 @@
   - **Catalog product create/update/delete (`product.save` / `product.delete`):** Mapped to `pricing.write` (`owner`/`manager` only), as `AuthStore` does not define a separate `products.write` permission.
   - **Live desktop & frontend pairing (Section 31.3 pending):** Until the Section 31.3 login/bootstrap UI and Bearer-token client wiring are implemented in `smartweighing-ui`, protected desktop bridge and HTTP API calls from the un-updated frontend will be rejected with `AUTH_REQUIRED` / `401`. No live interactive desktop UI testing was performed in this slice.
 
+---
+
+## 33. Section 31.3 — Owner Setup, Login UI & Frontend Authentication Integration (2026-12-10)
+
+- **Scope & Blueprint Basis (§4, §5, §14, §17):** Connected the React frontend (`smartweighing-ui`) to the native `DesktopBridgeRouter` / `LocalPurchaseApiServer` authentication & authorization architecture implemented in Sections 31.1 and 31.2, applied Unslop visual craft across the setup/login/recovery gate, removed silent mock/`localStorage` product catalogue fallbacks, and enforced permission-aware UI controls while keeping native C# checks authoritative.
+- **Files Changed:**
+  - `SmartWeighing/smartweighing-ui/src/shell/desktopApi.ts`: Added module-memory-only Bearer token management (`setDesktopBearerToken`, `getDesktopBearerToken`, `clearDesktopBearerToken`), automatic `Authorization: Bearer` header injection on protected HTTP API calls, and `subscribeDesktopUnauthorized` on HTTP `401` responses for expired/revoked tokens.
+  - `SmartWeighing/smartweighing-ui/src/webview.ts`: Added `subscribeBridgeUnauthorized` triggered cleanly when protected bridge commands return `AUTH_REQUIRED:` or `INVALID_TOKEN:`.
+  - `SmartWeighing/smartweighing-ui/src/features/auth/types/index.ts` *(new)*, `services/authService.ts` *(new)*, `AuthContext.tsx` *(new)*, `AuthScreens.tsx` *(new)*, `auth.css` *(new)*: Implemented `AuthProvider` and `AuthGate` preventing the main POS application (`AppShell`) from rendering until authenticated via WebView2 (`auth.*`) or HTTP (`/api/auth/*`):
+    - **First-run Owner Setup:** Checks `needsBootstrap`; collects username, display name, and password without hardcoded passwords; displays the one-time `GWPOS-...` recovery key once with copy support and a required save-acknowledgement checkbox before entering the workspace.
+    - **Login & Lockout / Inactive Handling:** Password and Quick PIN mode switcher with clear error handling for invalid credentials, account lockout, and deactivated accounts.
+    - **Owner Recovery Flow:** Dedicated recovery screen calling `resetOwnerPassword` (`POST /api/auth/reset-owner-password` / `auth.resetOwnerPassword`), clearing any active session token, requiring acknowledgement of the rotated replacement recovery key, and returning cleanly to sign in without bypassing login.
+    - **Desktop Required Gate:** Displays explicit host-required status and `Reconnect desktop` action when the desktop API is unreachable (`desktop-unavailable`).
+  - `SmartWeighing/smartweighing-ui/src/App.tsx`, `shell/AppShell.tsx`, `shell/pages.tsx`: Wrapped `AppShell` inside `<AuthProvider><AuthGate>`, replaced the `"Demo mode"` topbar badge with authentic transport (`Desktop SQLite` / `Desktop HTTP API`) + authenticated operator/role display + `Sign out`, and filtered navigation items (`POS / Billing`, `Orders`, `Products`, `Purchases`, `Inventory`, `Sales Returns`, `Wastage`, `Reports`, `Settings`) by live native `permissions` with automatic safe fallback routing.
+  - `SmartWeighing/smartweighing-ui/src/shell/products/mock-data.ts`: Removed `.catch(() => loadBrowserSync())` fallback on desktop failure (clearing `loadPromise` and propagating errors), added authenticated `GET /api/products` SQLite loading via `fetchDesktopApiJson` for browser HTTP sessions instead of mock/`localStorage`, and ensured product mutations require WebView2 desktop SQLite.
+  - `SmartWeighing/smartweighing-ui/src/shell/pages/products.tsx`, `purchases.tsx`, `inventory.tsx`, `sales-returns.tsx`, `DashboardPage.tsx`, `pos-billing.tsx`, `components/BillingPanel.tsx`, `features/purchases/PurchasesPage.tsx`: Added explicit product-catalogue error banners with `Retry`, and added permission-aware UI disabling/read-only advisories for `pricing.write`, `purchases.write`, `inventory.adjust`, `pos.sell`, `pos.discount_override`, `pos.held_reprice`, `pos.return_approve`, and shift permissions.
+  - `SmartWeighing/smartweighing-ui/src/features/auth/services/authService.test.ts` *(new)* & `shell/products/mock-data.test.ts`: Added 5 auth/gate/Bearer/permission tests and updated product-loader tests to verify desktop error propagation + Bearer-authenticated HTTP `/api/products` without `localStorage` fallback; rebuilt `SmartWeighing.Desktop/wwwroot`.
+- **Verification Results (post-final-code-edit):**
+  - `npm test` (`vitest run`): **12 test files passed, 71 tests passed, 0 failed** (including 5 new tests in `authService.test.ts` and updated `mock-data.test.ts`).
+  - `npm run lint` (`oxlint`): **0 errors** (`13` warnings).
+  - `npm run build:desktop`: **PASSED** (`935 ms`, synced `dist` -> `SmartWeighing.Desktop/wwwroot`).
+  - `dotnet build IFC-\SmartWeighing\SmartWeighing.Desktop\SmartWeighing.Desktop.csproj -c Release --no-restore`: **PASSED** (`0 Error(s)`, `1 Warning(s)` pre-existing `NU1903`).
+  - `dotnet build IFC-\SmartWeighing\SmartWeighing.Desktop.Tests\SmartWeighing.Desktop.Tests.csproj -c Release --no-restore`: **PASSED** (`0 Error(s)`, `1 Warning(s)` pre-existing `NU1903`).
+  - `SmartWeighing.Desktop.Tests.exe` (sandboxed): `62 passed, 1 failed` (`HttpListener_RoundTripsAndHandlesPortConflictGracefully` failed solely due to sandbox socket restriction: `The handle is invalid`).
+  - `SmartWeighing.Desktop.Tests.exe` (`BypassSandbox: true`, host): **63 passed, 0 failed**.
+- **Remaining Work & Interactive Verification Note:**
+  - All checks above are automated unit, SSR, API, and C# SQLite host tests; interactive live testing in the launched `SmartWeighing.Desktop.exe` WPF window and standalone `http://localhost:5173` browser has not yet been performed for Section 31.3.
+  - User-management & audit-log viewer UI inside `Settings` (creating/activating/role-editing staff via the existing `/api/auth/users` and `/api/auth/audit-events` endpoints) remains as a subsequent admin UI slice (`Section 31.4`).
+
+
 

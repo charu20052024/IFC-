@@ -5,6 +5,11 @@
    ========================================================================== */
 
 import { isDesktop, callDotnet } from '../../webview'
+import {
+  DEFAULT_DESKTOP_API_BASE_URL,
+  fetchDesktopApiJson,
+  normalizeDesktopBaseUrl,
+} from '../desktopApi'
 import type {
   Product,
   ProductConflicts,
@@ -548,46 +553,82 @@ const EXTRA_SEED: Product[] = [
 
 const SEED_PRODUCTS: Product[] = [...MOCK_PRODUCTS, ...EXTRA_SEED].map((p) => ({ ...p }))
 
-const STORAGE_KEY = 'weighpos-products-v1'
 export const BROWSER_SEED_FLAG_KEY = 'weighpos-catalogue-seeded-v1'
 export const DESKTOP_SEED_FLAG_KEY = 'weighpos-desktop-catalogue-seeded-v1'
 
-let products: Product[] = SEED_PRODUCTS
-let idCounter = products.length
-let internalCounter = products.length
+let products: Product[] = []
+let idCounter = 0
+let internalCounter = 0
 let loadPromise: Promise<void> | null = null
 
-function persistBrowser(): void {
-  try {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(products))
-  } catch {
-    // quota / private mode — in-memory only for this session
-  }
-}
+function mapHttpProduct(raw: Record<string, unknown>): Product {
+  const id = String(raw.id ?? '')
+  const sku = String(raw.sku ?? '')
+  const sellModeRaw = String(raw.sellMode ?? 'weight')
+  const sellMode =
+    sellModeRaw === 'count' || sellModeRaw === 'prepack' ? sellModeRaw : 'weight'
+  const currentStock =
+    typeof raw.currentStock === 'number' && Number.isFinite(raw.currentStock)
+      ? raw.currentStock
+      : 0
+  const sellableStock =
+    typeof raw.sellableStock === 'number' && Number.isFinite(raw.sellableStock)
+      ? raw.sellableStock
+      : currentStock
+  const expiredStock =
+    typeof raw.expiredStock === 'number' && Number.isFinite(raw.expiredStock)
+      ? raw.expiredStock
+      : 0
 
-function loadBrowserSync(): void {
-  try {
-    const raw = localStorage.getItem(STORAGE_KEY)
-    if (raw) {
-      const parsed: unknown = JSON.parse(raw)
-      if (Array.isArray(parsed) && parsed.length > 0) {
-        products = parsed as Product[]
-      } else if (Array.isArray(parsed)) {
-        // Explicit empty catalogue — stay empty (user deleted everything).
-        products = []
-      } else {
-        products = SEED_PRODUCTS.map((p) => ({ ...p }))
-        persistBrowser()
-      }
-    } else {
-      products = SEED_PRODUCTS.map((p) => ({ ...p }))
-      persistBrowser()
-      localStorage.setItem(BROWSER_SEED_FLAG_KEY, '1')
-    }
-  } catch {
-    products = SEED_PRODUCTS.map((p) => ({ ...p }))
+  return {
+    id,
+    internalId: typeof raw.internalId === 'string' && raw.internalId ? raw.internalId : sku || id,
+    nameEn: String(raw.nameEn ?? ''),
+    nameTamil: typeof raw.nameTamil === 'string' ? raw.nameTamil : undefined,
+    shortLabel: String(raw.shortLabel ?? raw.nameEn ?? ''),
+    sku,
+    plu: String(raw.plu ?? ''),
+    brand: typeof raw.brand === 'string' ? raw.brand : '',
+    category: String(raw.category ?? ''),
+    description: typeof raw.description === 'string' ? raw.description : undefined,
+    isFavorite: Boolean(raw.isFavorite),
+    isActive: raw.isActive !== false,
+    images: [],
+    barcodes: Array.isArray(raw.barcodes) ? (raw.barcodes as Product['barcodes']) : [],
+    sellMode,
+    unit: String(raw.unit ?? 'kg'),
+    pricingBaseQty:
+      typeof raw.pricingBaseQty === 'number' && Number.isFinite(raw.pricingBaseQty)
+        ? raw.pricingBaseQty
+        : 1,
+    prepackWeight:
+      typeof raw.prepackWeight === 'number' && Number.isFinite(raw.prepackWeight)
+        ? raw.prepackWeight
+        : undefined,
+    prepackUnit: typeof raw.prepackUnit === 'string' ? raw.prepackUnit : undefined,
+    pricePerPack:
+      typeof raw.pricePerPack === 'number' && Number.isFinite(raw.pricePerPack)
+        ? raw.pricePerPack
+        : undefined,
+    minSaleQty: 0.1,
+    purchaseCost:
+      typeof raw.purchaseCost === 'number' && Number.isFinite(raw.purchaseCost)
+        ? raw.purchaseCost
+        : 0,
+    sellingPrice:
+      typeof raw.sellingPrice === 'number' && Number.isFinite(raw.sellingPrice)
+        ? raw.sellingPrice
+        : 0,
+    taxCategory: 'exclusive',
+    reorderThreshold: 0,
+    batchTracking: Boolean(raw.batchTracking),
+    expiryTracking: Boolean(raw.expiryTracking),
+    currentStock,
+    sellableStock,
+    expiredStock,
+    createdAt: '',
+    updatedAt: '',
   }
-  syncCounters()
 }
 
 function syncCounters(): void {
@@ -651,14 +692,25 @@ async function loadDesktop(): Promise<void> {
   syncCounters()
 }
 
-/** Load catalogue once per page session (SQLite or localStorage). */
+async function loadDesktopHttp(): Promise<void> {
+  const baseUrl = normalizeDesktopBaseUrl(DEFAULT_DESKTOP_API_BASE_URL)
+  const { data } = await fetchDesktopApiJson<{ products?: Record<string, unknown>[] }>(
+    baseUrl,
+    '/api/products',
+    { method: 'GET', headers: { Accept: 'application/json' } },
+    { fetchFn: fetch, timeoutMs: 4000 }
+  )
+  products = Array.isArray(data?.products) ? data.products.map(mapHttpProduct) : []
+  syncCounters()
+}
+
+/** Load catalogue once per page session strictly from Desktop SQLite (WebView2 or HTTP API). */
 function ensureLoaded(): Promise<void> {
   if (!loadPromise) {
-    loadPromise = isDesktop()
-      ? loadDesktop().catch(() => {
-          loadBrowserSync()
-        })
-      : Promise.resolve().then(() => loadBrowserSync())
+    loadPromise = (isDesktop() ? loadDesktop() : loadDesktopHttp()).catch((err) => {
+      loadPromise = null
+      throw err
+    })
   }
   return loadPromise
 }
@@ -674,7 +726,6 @@ export function refreshDesktopProductStock(
   sellableStock?: number,
   expiredStock?: number
 ): void {
-  if (!isDesktop()) return
   products = products.map((p) =>
     p.id === productId
       ? {
@@ -689,7 +740,7 @@ export function refreshDesktopProductStock(
 }
 
 export function invalidateDesktopProductCache(): void {
-  if (!isDesktop()) return
+  products = []
   loadPromise = null
 }
 
@@ -821,7 +872,6 @@ export const productService: ProductService = {
     if (isDesktop()) {
       return callDotnet<{ sku: string; plu: string }>('product.nextCodes', { category })
     }
-    await delay(40)
     return nextFreeCodes(category, products)
   },
 
@@ -835,7 +885,6 @@ export const productService: ProductService = {
         excludeId,
       })
     }
-    await delay(60)
     const cleanSku = sku.trim().toLowerCase()
     const cleanPlu = plu.trim()
     const values = barcodeValues.map((v) => v.trim()).filter(Boolean)
@@ -857,79 +906,37 @@ export const productService: ProductService = {
   createProduct: async (draft) => {
     await ensureLoaded()
 
+    if (!isDesktop()) {
+      throw new Error('Product creation is only supported inside SmartWeighing Desktop.')
+    }
+
     const skuAuto = draft.skuAuto ?? draft.sku.trim().length === 0
     const pluAuto = draft.pluAuto ?? draft.plu.trim().length === 0
 
-    if (isDesktop()) {
-      // Final allocation happens in the SQLite transaction.
-      const body = {
-        ...stripAutoFlags(draft),
-        skuAuto,
-        pluAuto,
-        barcodes: draft.barcodes.map((b, i) =>
-          i === 0 && !b.value.trim() && pluAuto
-            ? { ...b, value: draft.plu.trim() || b.value }
-            : b
-        ),
-      }
-      const saved = await callDotnet<{ product: Product }>('product.save', {
-        product: body,
-      })
-      products = [saved.product, ...products]
-      syncCounters()
-      return saved.product
-    }
-
-    await delay(200)
-    idCounter += 1
-    internalCounter += 1
-    const now = new Date().toISOString()
-
-    let sku = draft.sku.trim()
-    let plu = draft.plu.trim()
-
-    if (skuAuto && pluAuto) {
-      const next = nextFreeCodes(draft.category, products)
-      sku = next.sku
-      plu = next.plu
-    } else if (skuAuto) {
-      const next = nextFreeCodes(draft.category, products)
-      sku = next.sku
-      if (products.some((p) => p.plu === plu)) throw new Error('DUPLICATE_PLU')
-    } else if (pluAuto) {
-      const next = nextFreeCodes(draft.category, products)
-      plu = next.plu
-      if (products.some((p) => p.sku.toLowerCase() === sku.toLowerCase()))
-        throw new Error('DUPLICATE_SKU')
-    } else {
-      if (products.some((p) => p.sku.toLowerCase() === sku.toLowerCase()))
-        throw new Error('DUPLICATE_SKU')
-      if (products.some((p) => p.plu === plu))
-        throw new Error('DUPLICATE_PLU')
-    }
-
-    const created: Product = {
+    // Final allocation happens in the SQLite transaction.
+    const body = {
       ...stripAutoFlags(draft),
-      sku,
-      plu,
+      skuAuto,
+      pluAuto,
       barcodes: draft.barcodes.map((b, i) =>
-        i === 0 && !b.value.trim() ? { ...b, value: plu } : b
+        i === 0 && !b.value.trim() && pluAuto
+          ? { ...b, value: draft.plu.trim() || b.value }
+          : b
       ),
-      id: `p${String(idCounter).padStart(3, '0')}`,
-      internalId: `INT-${String(internalCounter).padStart(4, '0')}`,
-      createdAt: now,
-      updatedAt: now,
-    } as Product
-    products = [created, ...products]
-    persistBrowser()
-    return created
+    }
+    const saved = await callDotnet<{ product: Product }>('product.save', {
+      product: body,
+    })
+    products = [saved.product, ...products]
+    syncCounters()
+    return saved.product
   },
 
   createMany: async (drafts) => {
     await ensureLoaded()
     const created: Product[] = []
     for (const draft of drafts) {
-      // Reuse createProduct so desktop/browser paths stay consistent.
+      // Reuse createProduct so desktop validation stays consistent.
       // eslint-disable-next-line no-await-in-loop
       const p = await productService.createProduct(draft)
       created.push(p)
@@ -939,6 +946,9 @@ export const productService: ProductService = {
 
   updateProduct: async (id, updates) => {
     await ensureLoaded()
+    if (!isDesktop()) {
+      throw new Error('Product updates are only supported inside SmartWeighing Desktop.')
+    }
     const idx = products.findIndex((p) => p.id === id)
     if (idx === -1) return null
 
@@ -951,33 +961,22 @@ export const productService: ProductService = {
       updatedAt: new Date().toISOString(),
     }
 
-    if (isDesktop()) {
-      const saved = await callDotnet<{ product: Product }>('product.save', {
-        product: stripAutoFlags(merged),
-      })
-      products = products.map((p, i) => (i === idx ? saved.product : p))
-      return saved.product
-    }
-
-    await delay(120)
-    products = products.map((p, i) => (i === idx ? merged : p))
-    persistBrowser()
-    return merged
+    const saved = await callDotnet<{ product: Product }>('product.save', {
+      product: stripAutoFlags(merged),
+    })
+    products = products.map((p, i) => (i === idx ? saved.product : p))
+    return saved.product
   },
 
   deleteProduct: async (id) => {
     await ensureLoaded()
-    if (isDesktop()) {
-      const res = await callDotnet<{ deleted: boolean }>('product.delete', { id })
-      const before = products.length
-      products = products.filter((p) => p.id !== id)
-      return res.deleted || products.length < before
+    if (!isDesktop()) {
+      throw new Error('Product deletion is only supported inside SmartWeighing Desktop.')
     }
-    await delay(100)
+    const res = await callDotnet<{ deleted: boolean }>('product.delete', { id })
     const before = products.length
     products = products.filter((p) => p.id !== id)
-    persistBrowser()
-    return products.length < before
+    return res.deleted || products.length < before
   },
 
   exportProducts: async (rows) => {

@@ -7,6 +7,7 @@
    ========================================================================== */
 
 import { useCallback, useEffect, useState } from 'react'
+import { useOptionalAuth } from '../../features/auth/AuthContext'
 import OpeningStockPage from '../../features/inventory-control/OpeningStockPage'
 import WastageAdjustmentPanel from '../../features/inventory-control/WastageAdjustmentPanel'
 import {
@@ -51,6 +52,8 @@ const mapOpeningProducts = (
   })
 
 const InventoryShellPage = () => {
+  const auth = useOptionalAuth()
+  const canAdjustInventory = auth?.can('inventory.adjust') ?? true
   const [activeTab, setActiveTab] = useState<InventoryTab>('opening')
   const [products, setProducts] = useState<OpeningStockProductInfo[]>([])
   const [openingService, setOpeningService] = useState<OpeningStockService | null>(null)
@@ -91,12 +94,16 @@ const InventoryShellPage = () => {
         )
         setApiError(session.apiError)
         setLoadError(null)
-      } catch {
+      } catch (err) {
         if (!active) return
         setProducts([])
         setOpeningService(isDesktop() ? null : createUnavailableOpeningStockService())
         setAdjustmentService(isDesktop() ? null : createUnavailableStockAdjustmentService())
-        setLoadError('Could not load the active product catalogue')
+        setLoadError(
+          err instanceof Error
+            ? err.message
+            : 'Could not load the active product catalogue'
+        )
       } finally {
         if (active) setLoading(false)
       }
@@ -193,16 +200,36 @@ const InventoryShellPage = () => {
       {activeTab === 'opening' ? (
         <OpeningStockPage
           products={products}
-          service={openingService}
-          apiError={apiError}
+          service={
+            canAdjustInventory
+              ? openingService
+              : createUnavailableOpeningStockService(
+                  'Read-only inventory view: inventory.adjust permission is required to post opening stock.'
+                )
+          }
+          apiError={
+            canAdjustInventory
+              ? apiError
+              : 'Read-only inventory view: inventory.adjust permission is required to post opening stock.'
+          }
           onReconnectDesktop={isDesktop() ? undefined : handleReconnectDesktop}
           onStockUpdated={handleStockUpdated}
         />
       ) : (
         <WastageAdjustmentPanel
           products={products}
-          service={adjustmentService}
-          apiError={apiError}
+          service={
+            canAdjustInventory
+              ? adjustmentService
+              : createUnavailableStockAdjustmentService(
+                  'Read-only inventory view: inventory.adjust permission is required to post wastage or adjustments.'
+                )
+          }
+          apiError={
+            canAdjustInventory
+              ? apiError
+              : 'Read-only inventory view: inventory.adjust permission is required to post wastage or adjustments.'
+          }
           onReconnectDesktop={isDesktop() ? undefined : handleReconnectDesktop}
           onStockUpdated={handleStockUpdated}
         />

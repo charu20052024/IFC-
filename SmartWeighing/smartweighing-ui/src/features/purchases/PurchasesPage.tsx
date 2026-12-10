@@ -20,6 +20,7 @@ import './purchases.css'
 export interface PurchasesPageProps {
   service?: PurchaseService
   products?: readonly PurchaseProductInfo[]
+  readOnly?: boolean
   onReconnectDesktop?: () => void
   onReceiptConfirmed?: (receipt: PurchaseReceipt) => void
 }
@@ -64,6 +65,7 @@ const STORAGE_STATUS_COPY: Record<
 const PurchasesPage = ({
   service: externalService,
   products = DEFAULT_PURCHASE_PRODUCTS,
+  readOnly = false,
   onReconnectDesktop,
   onReceiptConfirmed,
 }: PurchasesPageProps) => {
@@ -212,7 +214,7 @@ const PurchasesPage = ({
           <Button
             variant="primary"
             size="md"
-            disabled={loadingList || openingReceipt || Boolean(loadError)}
+            disabled={readOnly || loadingList || openingReceipt || Boolean(loadError)}
             onClick={handleCreateDraft}
           >
             New receipt draft
