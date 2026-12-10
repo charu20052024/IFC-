@@ -23,6 +23,8 @@ import type {
 interface RawAuthBridgePayload {
   needsBootstrap?: boolean
   authenticated?: boolean
+  hasPin?: boolean
+  pinLoginAvailable?: boolean
   user?: AuthenticatedUser | null
   permissions?: string[]
   recoveryKey?: string
@@ -35,36 +37,40 @@ export interface CreateAuthServiceOptions extends DesktopHttpOptions {
   callDotnetFn?: typeof callDotnet
 }
 
+const DOMAIN_ERROR_CODE_RE = /^[A-Z][A-Z0-9_]{2,39}$/
+
 export function formatAuthError(err: unknown): string {
   const raw = err instanceof Error ? err.message : String(err ?? 'Authentication failed')
   const colonIdx = raw.indexOf(':')
-  if (colonIdx > 0 && colonIdx < 40) {
+  if (colonIdx > 0) {
     const code = raw.slice(0, colonIdx).trim()
     const detail = raw.slice(colonIdx + 1).trim()
-    switch (code) {
-      case 'ACCOUNT_LOCKED':
-        return detail || 'This account is temporarily locked due to repeated failed attempts.'
-      case 'USER_INACTIVE':
-        return 'This account has been deactivated. Contact an Owner or Manager.'
-      case 'INVALID_CREDENTIALS':
-        return 'Invalid username or credentials.'
-      case 'INVALID_RECOVERY_KEY':
-        return detail || 'The recovery key is invalid or has already been used.'
-      case 'BOOTSTRAP_ALREADY_COMPLETED':
-        return 'An initial Owner account already exists. Refresh to sign in.'
-      case 'AUTH_REQUIRED':
-      case 'INVALID_TOKEN':
-        return 'Your session is missing, expired, or has been signed out. Sign in to continue.'
-      case 'FORBIDDEN_PERMISSION':
-      case 'OWNER_ROLE_REQUIRED':
-        return detail || 'You do not have permission for this action.'
-      case 'INVALID_USERNAME':
-      case 'INVALID_DISPLAY_NAME':
-      case 'INVALID_PASSWORD':
-      case 'INVALID_PIN':
-        return detail || raw
-      default:
-        return detail || raw
+    if (DOMAIN_ERROR_CODE_RE.test(code)) {
+      switch (code) {
+        case 'ACCOUNT_LOCKED':
+          return detail || 'This account is temporarily locked due to repeated failed attempts.'
+        case 'USER_INACTIVE':
+          return 'This account has been deactivated. Contact an Owner or Manager.'
+        case 'INVALID_CREDENTIALS':
+          return 'Invalid username or credentials.'
+        case 'INVALID_RECOVERY_KEY':
+          return detail || 'The recovery key is invalid or has already been used.'
+        case 'BOOTSTRAP_ALREADY_COMPLETED':
+          return 'An initial Owner account already exists. Refresh to sign in.'
+        case 'AUTH_REQUIRED':
+        case 'INVALID_TOKEN':
+          return 'Your session is missing, expired, or has been signed out. Sign in to continue.'
+        case 'FORBIDDEN_PERMISSION':
+        case 'OWNER_ROLE_REQUIRED':
+          return detail || 'You do not have permission for this action.'
+        case 'INVALID_USERNAME':
+        case 'INVALID_DISPLAY_NAME':
+        case 'INVALID_PASSWORD':
+        case 'INVALID_PIN':
+          return detail || raw
+        default:
+          return detail || raw
+      }
     }
   }
   return raw
@@ -81,14 +87,29 @@ export function createAuthService(options: CreateAuthServiceOptions = {}): AuthS
   return {
     getStatus: async (): Promise<AuthStatusResult> => {
       if (checkDesktop()) {
-        const res = await invokeDotnet<RawAuthBridgePayload>('auth.status', {})
-        return {
-          transport: 'desktop-webview',
-          needsBootstrap: Boolean(res.needsBootstrap),
-          authenticated: Boolean(res.authenticated && res.user),
-          user: res.authenticated && res.user ? res.user : null,
-          permissions: Array.isArray(res.permissions) ? res.permissions : [],
-          apiError: null,
+        try {
+          const res = await invokeDotnet<RawAuthBridgePayload>('auth.status', {})
+          return {
+            transport: 'desktop-webview',
+            needsBootstrap: Boolean(res.needsBootstrap),
+            authenticated: Boolean(res.authenticated && res.user),
+            hasPin: Boolean(res.hasPin ?? res.user?.hasPin),
+            pinLoginAvailable: Boolean(res.pinLoginAvailable),
+            user: res.authenticated && res.user ? res.user : null,
+            permissions: Array.isArray(res.permissions) ? res.permissions : [],
+            apiError: null,
+          }
+        } catch (err) {
+          return {
+            transport: 'desktop-webview',
+            needsBootstrap: false,
+            authenticated: false,
+            hasPin: false,
+            pinLoginAvailable: false,
+            user: null,
+            permissions: [],
+            apiError: formatAuthError(err),
+          }
         }
       }
 
@@ -103,6 +124,8 @@ export function createAuthService(options: CreateAuthServiceOptions = {}): AuthS
           transport: 'browser-http',
           needsBootstrap: Boolean(data.needsBootstrap),
           authenticated: Boolean(data.authenticated && data.user),
+          hasPin: Boolean(data.hasPin ?? data.user?.hasPin),
+          pinLoginAvailable: Boolean(data.pinLoginAvailable),
           user: data.authenticated && data.user ? data.user : null,
           permissions: Array.isArray(data.permissions) ? data.permissions : [],
           apiError: null,
@@ -113,6 +136,8 @@ export function createAuthService(options: CreateAuthServiceOptions = {}): AuthS
             transport: 'browser-http',
             needsBootstrap: false,
             authenticated: false,
+            hasPin: false,
+            pinLoginAvailable: false,
             user: null,
             permissions: [],
             apiError: formatAuthError(err),
@@ -123,6 +148,8 @@ export function createAuthService(options: CreateAuthServiceOptions = {}): AuthS
           transport: 'desktop-unavailable',
           needsBootstrap: false,
           authenticated: false,
+          hasPin: false,
+          pinLoginAvailable: false,
           user: null,
           permissions: [],
           apiError:

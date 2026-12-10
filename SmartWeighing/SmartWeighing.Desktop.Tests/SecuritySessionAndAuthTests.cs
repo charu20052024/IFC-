@@ -828,4 +828,95 @@ public sealed class SecuritySessionAndAuthTests : IDisposable
 
         throw new InvalidOperationException($"{message} (no {typeof(TException).Name} thrown).");
     }
+
+    public void AuthStatus_AndOptionalPin_TracksBootstrapLoginAndPinAvailabilitySafely()
+    {
+        using var db = new SqliteDatabase(_dbPath);
+        var products = new ProductStore(db);
+        var purchases = new PurchaseStore(db);
+        var sales = new SaleStore(db);
+        var auth = new AuthStore(db);
+        var sessions = new AuthSessionManager(auth);
+        var router = new DesktopBridgeRouter(products, purchases, sales, auth, sessions);
+        using var server = new LocalPurchaseApiServer(
+            listProducts: () => db.Read(_ => products.List()),
+            getPurchases: () => purchases,
+            getAuth: () => auth,
+            getSessions: () => sessions,
+            getSales: () => sales);
+
+        // 1. Simulate exact stringified WebView2 message from webview.ts before bootstrap
+        var rawWebMsg = JsonSerializer.Serialize(new
+        {
+            type = "auth.status",
+            payload = new { requestId = "req-init-1" },
+        });
+        var parsedOk = WebViewMessageParser.TryParse(
+            JsonSerializer.Serialize(rawWebMsg),
+            out var parsedMsg,
+            out var reqId,
+            out var parseErr);
+        AssertTrue(parsedOk && parsedMsg is not null && parsedMsg.Type == "auth.status", $"Bridge parser must accept auth.status ({parseErr})");
+        AssertEqual("req-init-1", reqId, "Request ID extracted");
+
+        var preStatusBridge = ToNode(router.Dispatch(parsedMsg!.Type, parsedMsg.Payload));
+        AssertTrue(preStatusBridge["needsBootstrap"]!.GetValue<bool>(), "Before bootstrap: needsBootstrap=true");
+        AssertTrue(!preStatusBridge["authenticated"]!.GetValue<bool>(), "Before bootstrap: authenticated=false");
+        AssertTrue(!preStatusBridge["hasPin"]!.GetValue<bool>(), "Before bootstrap: hasPin=false");
+        AssertTrue(!preStatusBridge["pinLoginAvailable"]!.GetValue<bool>(), "Before bootstrap: pinLoginAvailable=false");
+
+        var preStatusHttp = ToNode(JsonSerializer.Deserialize<object>(
+            server.HandleRequest(MakeHttpReq("GET", "/api/auth/status")).Body)!);
+        AssertTrue(preStatusHttp["needsBootstrap"]!.GetValue<bool>(), "HTTP status matches bridge before bootstrap");
+        AssertTrue(!preStatusHttp["pinLoginAvailable"]!.GetValue<bool>(), "HTTP pinLoginAvailable=false before bootstrap");
+
+        // 2. Bootstrap Owner without PIN -> no automatic default PIN created, hasPin=false, pinLoginAvailable=false
+        Dispatch(router, "auth.bootstrapOwner", new
+        {
+            username = "pin_test_owner",
+            displayName = "Owner NoPin",
+            password = "OwnerPassword!99",
+        });
+
+        var postBootStatus = ToNode(Dispatch(router, "auth.status", new { }));
+        AssertTrue(!postBootStatus["needsBootstrap"]!.GetValue<bool>(), "After bootstrap: needsBootstrap=false");
+        AssertTrue(postBootStatus["authenticated"]!.GetValue<bool>(), "After bootstrap: authenticated=true");
+        AssertTrue(!postBootStatus["hasPin"]!.GetValue<bool>(), "Owner has no PIN by default");
+        AssertTrue(!postBootStatus["user"]!["hasPin"]!.GetValue<bool>(), "user.hasPin is false when no PIN configured");
+        AssertTrue(!postBootStatus["pinLoginAvailable"]!.GetValue<bool>(), "pinLoginAvailable stays false when Owner has no PIN");
+
+        // 3. Logout -> unauthenticated status shows authenticated=false & pinLoginAvailable=false
+        Dispatch(router, "auth.logout", new { });
+        var loggedOutStatus = ToNode(Dispatch(router, "auth.status", new { }));
+        AssertTrue(!loggedOutStatus["needsBootstrap"]!.GetValue<bool>());
+        AssertTrue(!loggedOutStatus["authenticated"]!.GetValue<bool>());
+        AssertTrue(!loggedOutStatus["pinLoginAvailable"]!.GetValue<bool>());
+
+        // 4. Login as Owner -> still hasPin=false, pinLoginAvailable=false
+        Dispatch(router, "auth.login", new { username = "pin_test_owner", password = "OwnerPassword!99" });
+        var afterOwnerLogin = ToNode(Dispatch(router, "auth.status", new { }));
+        AssertTrue(afterOwnerLogin["authenticated"]!.GetValue<bool>());
+        AssertTrue(!afterOwnerLogin["hasPin"]!.GetValue<bool>());
+        AssertTrue(!afterOwnerLogin["pinLoginAvailable"]!.GetValue<bool>());
+
+        // 5. Create cashier WITH explicit PIN -> pinLoginAvailable becomes true, Owner still has hasPin=false, Cashier has hasPin=true
+        Dispatch(router, "auth.createUser", new
+        {
+            username = "pin_cashier",
+            displayName = "Cashier With Pin",
+            password = "CashierPassword!99",
+            pin = "5678",
+            roleCodes = new[] { "cashier" },
+        });
+        var ownerSeesPinAvail = ToNode(Dispatch(router, "auth.status", new { }));
+        AssertTrue(!ownerSeesPinAvail["hasPin"]!.GetValue<bool>(), "Owner's own hasPin stays false");
+        AssertTrue(ownerSeesPinAvail["pinLoginAvailable"]!.GetValue<bool>(), "Terminal pinLoginAvailable becomes true when active user has PIN");
+
+        var cashierLogin = ToNode(Dispatch(router, "auth.verifyPin", new { username = "pin_cashier", pin = "5678" }));
+        AssertTrue(cashierLogin["user"]!["hasPin"]!.GetValue<bool>(), "Cashier actor DTO exposes hasPin=true");
+        var cashierStatus = ToNode(Dispatch(router, "auth.status", new { }));
+        AssertTrue(cashierStatus["hasPin"]!.GetValue<bool>(), "Authenticated Cashier status exposes hasPin=true");
+        AssertTrue(!cashierStatus.ToJsonString().Contains("5678", StringComparison.Ordinal), "PIN must never be leaked");
+        AssertTrue(cashierStatus["pinHash"] is null, "PIN hash must never be exposed");
+    }
 }

@@ -86,6 +86,8 @@ public sealed class DesktopBridgeRouter
                 {
                     needsBootstrap = _auth.NeedsOwnerBootstrap(),
                     authenticated = actor is not null,
+                    hasPin = actor?.HasPin ?? false,
+                    pinLoginAvailable = _auth.HasAnyPinConfigured(),
                     user = actor is null ? null : AuthBridgeMapper.ToSafeActorDto(actor),
                     permissions = actor?.Permissions ?? Array.Empty<string>(),
                 };

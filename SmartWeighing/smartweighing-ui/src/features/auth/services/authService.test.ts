@@ -278,7 +278,8 @@ describe('authService and AuthGate', () => {
     expect(setupHtml).not.toContain('POS / Billing')
     expect(setupHtml).not.toContain('Demo mode')
 
-    const loginHtml = renderToStaticMarkup(
+    // When no active user has a PIN configured (pinLoginAvailable=false), hide Quick PIN tab.
+    const loginNoPinHtml = renderToStaticMarkup(
       createElement(
         AuthProvider,
         {
@@ -286,6 +287,8 @@ describe('authService and AuthGate', () => {
             transport: 'browser-http',
             needsBootstrap: false,
             authenticated: false,
+            hasPin: false,
+            pinLoginAvailable: false,
             user: null,
             permissions: [],
           },
@@ -293,10 +296,55 @@ describe('authService and AuthGate', () => {
         createElement(AuthGate, null, createElement(AppShell))
       )
     )
-    expect(loginHtml).toContain('Sign in to terminal')
-    expect(loginHtml).toContain('Quick PIN')
-    expect(loginHtml).toContain('Recover Owner password')
-    expect(loginHtml).not.toContain('Checkout')
+    expect(loginNoPinHtml).toContain('Sign in to terminal')
+    expect(loginNoPinHtml).toContain('Password')
+    expect(loginNoPinHtml).not.toContain('Quick PIN')
+    expect(loginNoPinHtml).toContain('Recover Owner password')
+    expect(loginNoPinHtml).not.toContain('Checkout')
+
+    // When a PIN-enabled account exists (pinLoginAvailable=true), show Quick PIN while defaulting to Password.
+    const loginWithPinHtml = renderToStaticMarkup(
+      createElement(
+        AuthProvider,
+        {
+          initialStatus: {
+            transport: 'desktop-webview',
+            needsBootstrap: false,
+            authenticated: false,
+            hasPin: false,
+            pinLoginAvailable: true,
+            user: null,
+            permissions: [],
+          },
+        },
+        createElement(AuthGate, null, createElement(AppShell))
+      )
+    )
+    expect(loginWithPinHtml).toContain('Quick PIN')
+    expect(loginWithPinHtml).toMatch(/aria-selected="true"[^>]*>Password</)
+
+    // Genuine WebView2 bridge failure inside WPF shows Desktop authentication error (not "Desktop host required").
+    const bridgeErrorHtml = renderToStaticMarkup(
+      createElement(
+        AuthProvider,
+        {
+          initialStatus: {
+            transport: 'desktop-webview',
+            needsBootstrap: false,
+            authenticated: false,
+            hasPin: false,
+            pinLoginAvailable: false,
+            user: null,
+            permissions: [],
+            apiError: 'Unhandled message type: auth.status',
+          },
+        },
+        createElement(AuthGate, null, createElement(AppShell))
+      )
+    )
+    expect(bridgeErrorHtml).toContain('Desktop authentication error')
+    expect(bridgeErrorHtml).toContain('Unhandled message type: auth.status')
+    expect(bridgeErrorHtml).not.toContain('Desktop host required')
 
     const unavailableHtml = renderToStaticMarkup(
       createElement(
@@ -469,5 +517,19 @@ describe('authService and AuthGate', () => {
       createElement(PurchasesPage, { readOnly: true })
     )
     expect(readOnlyPurchasesHtml).toMatch(/disabled=""[^>]*>New receipt draft</)
+  })
+
+  it('preserves desktop-webview transport and untruncated error message when desktop auth.status fails', async () => {
+    const failingDesktop = createAuthService({
+      isDesktopFn: () => true,
+      callDotnetFn: (async () => {
+        throw new Error('Unhandled message type: auth.status')
+      }) as never,
+    })
+
+    const status = await failingDesktop.getStatus()
+    expect(status.transport).toBe('desktop-webview')
+    expect(status.authenticated).toBe(false)
+    expect(status.apiError).toBe('Unhandled message type: auth.status')
   })
 })

@@ -172,7 +172,9 @@ public partial class MainWindow : Window
     {
         try
         {
-            await WebView.EnsureCoreWebView2Async();
+            await Task.WhenAll(
+                WebView.EnsureCoreWebView2Async(),
+                Task.Run(() => _ = BridgeRouter));
 
             if (WebView.CoreWebView2 is null) return;
 

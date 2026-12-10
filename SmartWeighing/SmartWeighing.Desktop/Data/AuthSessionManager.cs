@@ -173,7 +173,8 @@ public sealed class AuthSessionManager
             liveUser.DisplayName,
             liveUser.Roles,
             livePermissions,
-            _terminalId);
+            _terminalId,
+            liveUser.HasPin);
 
         lock (_lock)
         {
@@ -501,7 +502,8 @@ public sealed class AuthSessionManager
             user.DisplayName,
             user.Roles,
             permissions,
-            _terminalId);
+            _terminalId,
+            user.HasPin);
 
         _auth.AppendAuditEvent(new AuditEventInput(
             EventType: "auth.session_created",

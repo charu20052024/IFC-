@@ -23,7 +23,8 @@ public sealed record UserRecord(
     string? PasswordChangedAtUtc,
     string CreatedAt,
     string UpdatedAt,
-    IReadOnlyList<string> Roles);
+    IReadOnlyList<string> Roles,
+    bool HasPin = false);
 
 public sealed record BootstrapOwnerInput(
     string Username,
@@ -85,7 +86,8 @@ public sealed record AuthenticatedActor(
     string DisplayName,
     IReadOnlyList<string> Roles,
     IReadOnlyList<string> Permissions,
-    string? TerminalId = null);
+    string? TerminalId = null,
+    bool HasPin = false);
 
 public sealed class AuthStore
 {
@@ -628,6 +630,16 @@ public sealed class AuthStore
             using var cmd = conn.CreateCommand();
             cmd.CommandText = "SELECT COUNT(*) FROM users";
             return Convert.ToInt64(cmd.ExecuteScalar(), CultureInfo.InvariantCulture) == 0;
+        });
+    }
+
+    public bool HasAnyPinConfigured()
+    {
+        return _db.Read(conn =>
+        {
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = "SELECT COUNT(*) FROM users WHERE is_active = 1 AND pin_hash IS NOT NULL AND pin_hash <> ''";
+            return Convert.ToInt64(cmd.ExecuteScalar(), CultureInfo.InvariantCulture) > 0;
         });
     }
 
@@ -1743,7 +1755,8 @@ public sealed class AuthStore
         cmd.CommandText = """
             SELECT id, username, display_name, is_active, failed_attempts,
                    locked_until_utc, last_login_at_utc, password_changed_at_utc,
-                   created_at, updated_at
+                   created_at, updated_at,
+                   (pin_hash IS NOT NULL AND pin_hash <> '') AS has_pin
             FROM users
             WHERE id = $id
             """;
@@ -1762,6 +1775,7 @@ public sealed class AuthStore
         var passwordChangedAtUtc = reader.IsDBNull(7) ? null : reader.GetString(7);
         var createdAt = reader.GetString(8);
         var updatedAt = reader.GetString(9);
+        var hasPin = reader.GetInt64(10) == 1;
 
         var roles = ReadUserRoles(conn, tx, id);
         return new UserRecord(
@@ -1775,7 +1789,8 @@ public sealed class AuthStore
             passwordChangedAtUtc,
             createdAt,
             updatedAt,
-            roles);
+            roles,
+            hasPin);
     }
 
     private static IReadOnlyList<string> ReadUserRoles(SqliteConnection conn, SqliteTransaction? tx, string userId)

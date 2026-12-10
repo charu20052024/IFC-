@@ -6,12 +6,15 @@ export interface AuthenticatedUser {
   displayName: string
   roles: string[]
   terminalId?: string | null
+  hasPin?: boolean
 }
 
 export interface AuthStatusResult {
   transport: AuthTransportMode
   needsBootstrap: boolean
   authenticated: boolean
+  hasPin?: boolean
+  pinLoginAvailable?: boolean
   user: AuthenticatedUser | null
   permissions: string[]
   apiError?: string | null
@@ -35,6 +38,7 @@ export interface LoginResponse {
   authenticated: boolean
   user: AuthenticatedUser
   permissions: string[]
+  pinLoginAvailable?: boolean
   expiresAtUtc?: string
 }
 

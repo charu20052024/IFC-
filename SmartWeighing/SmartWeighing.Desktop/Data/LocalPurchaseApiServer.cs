@@ -270,6 +270,8 @@ public sealed class LocalPurchaseApiServer : IDisposable
             {
                 needsBootstrap = _getAuth().NeedsOwnerBootstrap(),
                 authenticated = optionalActor is not null,
+                hasPin = optionalActor?.HasPin ?? false,
+                pinLoginAvailable = _getAuth().HasAnyPinConfigured(),
                 user = optionalActor is null ? null : AuthBridgeMapper.ToSafeActorDto(optionalActor),
                 permissions = optionalActor?.Permissions ?? Array.Empty<string>(),
             }, headers);

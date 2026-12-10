@@ -65,6 +65,7 @@ var tests = new (string Name, Action Run)[]
     (nameof(SecuritySessionAndAuthTests.HttpApi_EnforcesBearerTokensExpiryLogoutCorsAndRolesWithoutLeakingSecrets), () => RunSec(t => t.HttpApi_EnforcesBearerTokensExpiryLogoutCorsAndRolesWithoutLeakingSecrets())),
     (nameof(SecuritySessionAndAuthTests.SpoofingProtection_AndActorAttribution_PopulatesNativeActorOnSalesReturnsShiftsCashAndPurchases), () => RunSec(t => t.SpoofingProtection_AndActorAttribution_PopulatesNativeActorOnSalesReturnsShiftsCashAndPurchases())),
     (nameof(SecuritySessionAndAuthTests.AuditTrail_RecordsDeniedSensitiveOperationsWithoutLeakingSecretsOrTokens), () => RunSec(t => t.AuditTrail_RecordsDeniedSensitiveOperationsWithoutLeakingSecretsOrTokens())),
+    (nameof(SecuritySessionAndAuthTests.AuthStatus_AndOptionalPin_TracksBootstrapLoginAndPinAvailabilitySafely), () => RunSec(t => t.AuthStatus_AndOptionalPin_TracksBootstrapLoginAndPinAvailabilitySafely())),
 };
 
 static void RunSale(Action<SaleStoreTests> run)

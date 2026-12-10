@@ -356,8 +356,9 @@ const LoginScreen = ({
   transportBadge: string
   onOpenRecovery: () => void
 }) => {
-  const { loginWithPassword, loginWithPin, sessionNotice } = useAuth()
+  const { loginWithPassword, loginWithPin, sessionNotice, pinLoginAvailable } = useAuth()
   const [mode, setMode] = useState<'password' | 'pin'>('password')
+  const effectiveMode = pinLoginAvailable ? mode : 'password'
   const [username, setUsername] = useState('')
   const [password, setPassword] = useState('')
   const [pin, setPin] = useState('')
@@ -369,7 +370,7 @@ const LoginScreen = ({
     setError(null)
     setSubmitting(true)
     try {
-      if (mode === 'password') {
+      if (effectiveMode === 'password') {
         await loginWithPassword(username.trim(), password)
         setPassword('')
       } else {
@@ -401,34 +402,36 @@ const LoginScreen = ({
         </div>
       )}
 
-      <div className="auth-segmented" role="tablist" aria-label="Sign-in method">
-        <button
-          type="button"
-          role="tab"
-          aria-selected={mode === 'password'}
-          className={`auth-segmented__tab ${mode === 'password' ? 'auth-segmented__tab--active' : ''}`}
-          onClick={() => {
-            setMode('password')
-            setPin('')
-            setError(null)
-          }}
-        >
-          Password
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={mode === 'pin'}
-          className={`auth-segmented__tab ${mode === 'pin' ? 'auth-segmented__tab--active' : ''}`}
-          onClick={() => {
-            setMode('pin')
-            setPassword('')
-            setError(null)
-          }}
-        >
-          Quick PIN
-        </button>
-      </div>
+      {pinLoginAvailable && (
+        <div className="auth-segmented" role="tablist" aria-label="Sign-in method">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={effectiveMode === 'password'}
+            className={`auth-segmented__tab ${effectiveMode === 'password' ? 'auth-segmented__tab--active' : ''}`}
+            onClick={() => {
+              setMode('password')
+              setPin('')
+              setError(null)
+            }}
+          >
+            Password
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={effectiveMode === 'pin'}
+            className={`auth-segmented__tab ${effectiveMode === 'pin' ? 'auth-segmented__tab--active' : ''}`}
+            onClick={() => {
+              setMode('pin')
+              setPassword('')
+              setError(null)
+            }}
+          >
+            Quick PIN
+          </button>
+        </div>
+      )}
 
       <form className="auth-form" onSubmit={(e) => void handleSubmit(e)}>
         <Input
@@ -438,7 +441,7 @@ const LoginScreen = ({
           onChange={(e) => setUsername(e.target.value)}
           required
         />
-        {mode === 'password' ? (
+        {effectiveMode === 'password' ? (
           <Input
             label="Password"
             type="password"
@@ -528,6 +531,27 @@ export const AuthGate = ({ children }: { children: ReactNode }) => {
         )}
         <Button type="button" variant="primary" size="md" onClick={() => void refreshStatus()}>
           Reconnect desktop
+        </Button>
+      </AuthFrame>
+    )
+  }
+
+  if (connectionError && !authenticated) {
+    return (
+      <AuthFrame
+        title={
+          transport === 'desktop-webview'
+            ? 'Desktop authentication error'
+            : 'Desktop API authentication error'
+        }
+        subtitle="The desktop SQLite host responded with an unexpected status error."
+        transportBadge={transportBadge}
+      >
+        <div className="auth-alert auth-alert--error" role="alert">
+          {connectionError}
+        </div>
+        <Button type="button" variant="primary" size="md" onClick={() => void refreshStatus()}>
+          Retry sign-in check
         </Button>
       </AuthFrame>
     )

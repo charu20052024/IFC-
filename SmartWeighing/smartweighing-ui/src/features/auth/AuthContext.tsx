@@ -12,7 +12,7 @@ import {
   subscribeDesktopUnauthorized,
 } from '../../shell/desktopApi'
 import { invalidateDesktopProductCache } from '../../shell/products/mock-data'
-import { subscribeBridgeUnauthorized } from '../../webview'
+import { isDesktop, subscribeBridgeUnauthorized } from '../../webview'
 import { createAuthService, formatAuthError } from './services/authService'
 import type {
   AuthenticatedUser,
@@ -28,6 +28,7 @@ export interface AuthContextValue {
   transport: AuthTransportMode
   needsBootstrap: boolean
   authenticated: boolean
+  pinLoginAvailable: boolean
   user: AuthenticatedUser | null
   permissions: string[]
   sessionNotice: string | null
@@ -67,13 +68,16 @@ export const AuthProvider = ({
 
   const [loading, setLoading] = useState(!initialStatus)
   const [transport, setTransport] = useState<AuthTransportMode>(
-    initialStatus?.transport ?? 'desktop-unavailable'
+    initialStatus?.transport ?? (isDesktop() ? 'desktop-webview' : 'desktop-unavailable')
   )
   const [needsBootstrap, setNeedsBootstrap] = useState(
     initialStatus?.needsBootstrap ?? false
   )
   const [authenticated, setAuthenticated] = useState(
     initialStatus?.authenticated ?? false
+  )
+  const [pinLoginAvailable, setPinLoginAvailable] = useState(
+    initialStatus?.pinLoginAvailable ?? false
   )
   const [user, setUser] = useState<AuthenticatedUser | null>(
     initialStatus?.user ?? null
@@ -113,13 +117,15 @@ export const AuthProvider = ({
       setTransport(next.transport)
       setNeedsBootstrap(next.needsBootstrap)
       setAuthenticated(next.authenticated)
+      setPinLoginAvailable(Boolean(next.pinLoginAvailable))
       setUser(next.user)
       setPermissions(next.permissions)
       setConnectionError(next.apiError ?? null)
     } catch (err) {
-      setTransport('desktop-unavailable')
+      setTransport(isDesktop() ? 'desktop-webview' : 'desktop-unavailable')
       setNeedsBootstrap(false)
       setAuthenticated(false)
+      setPinLoginAvailable(false)
       setUser(null)
       setPermissions([])
       setConnectionError(formatAuthError(err))
@@ -138,14 +144,16 @@ export const AuthProvider = ({
         setTransport(next.transport)
         setNeedsBootstrap(next.needsBootstrap)
         setAuthenticated(next.authenticated)
+        setPinLoginAvailable(Boolean(next.pinLoginAvailable))
         setUser(next.user)
         setPermissions(next.permissions)
         setConnectionError(next.apiError ?? null)
       } catch (err) {
         if (!active) return
-        setTransport('desktop-unavailable')
+        setTransport(isDesktop() ? 'desktop-webview' : 'desktop-unavailable')
         setNeedsBootstrap(false)
         setAuthenticated(false)
+        setPinLoginAvailable(false)
         setUser(null)
         setPermissions([])
         setConnectionError(formatAuthError(err))
@@ -229,6 +237,13 @@ export const AuthProvider = ({
     setPermissions([])
     setPendingRecoveryKey(null)
     setSessionNotice('Signed out cleanly.')
+    try {
+      const next = await service.getStatus()
+      setPinLoginAvailable(Boolean(next.pinLoginAvailable))
+      setNeedsBootstrap(next.needsBootstrap)
+    } catch {
+      // Keep prior pinLoginAvailable state if status check fails during sign-out.
+    }
   }, [service])
 
   const permissionSet = useMemo(() => new Set(permissions), [permissions])
@@ -249,6 +264,7 @@ export const AuthProvider = ({
       transport,
       needsBootstrap,
       authenticated,
+      pinLoginAvailable,
       user,
       permissions,
       sessionNotice,
@@ -269,6 +285,7 @@ export const AuthProvider = ({
       transport,
       needsBootstrap,
       authenticated,
+      pinLoginAvailable,
       user,
       permissions,
       sessionNotice,

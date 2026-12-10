@@ -828,3 +828,36 @@
 
 
 
+
+---
+
+## 34. Section 31.3 Fix — Desktop Authentication Integration & Optional PIN Login (2026-12-10)
+
+- **Root Causes Diagnosed:**
+  1. **`"Desktop host required"` + `"Error: auth.status"`:**
+     - `SmartWeighing/smartweighing-ui/src/features/auth/services/authService.ts` (`formatAuthError`) stripped everything before the first `:` whenever `colonIdx > 0 && colonIdx < 40`, turning `"Unhandled message type: auth.status"` (when an older desktop binary handled newly synced `wwwroot` assets, or on any message containing `:`) into literally `"auth.status"`.
+     - `SmartWeighing/smartweighing-ui/src/features/auth/AuthContext.tsx` caught any `service.getStatus()` error and forced `transport = 'desktop-unavailable'`, causing `AuthScreens.tsx` inside WPF WebView2 to display `"Desktop host required"` even when `window.chrome.webview` was present.
+     - `SmartWeighing/SmartWeighing.Desktop/MainWindow.xaml.cs` initialized `BridgeRouter` (SQLite startup, migrations, and store wiring) lazily on the first bridge message rather than before `WebView.CoreWebView2.Navigate(...)`.
+  2. **Unconfigured Quick PIN Tab Shown on Login:**
+     - `AuthScreens.tsx` unconditionally rendered the `Password` / `Quick PIN` mode selector even when no active user had a configured PIN (`users.pin_hash IS NULL`). On live `%LOCALAPPDATA%\SmartWeighing\weighpos.db` inspection (read-only), the active owner account (`growthenzymetech`) has `has_pin = 0`, 29 products, and migrations `001`–`008` applied.
+- **Files Changed:**
+  - `SmartWeighing/SmartWeighing.Desktop/Data/AuthStore.cs`: Added `HasPin` (`bool`) to `UserRecord` and `AuthenticatedActor`, updated `ReadUserById` to project `(pin_hash IS NOT NULL AND pin_hash <> '') AS has_pin` without ever exposing `pin_hash`, and added `HasAnyPinConfigured()`.
+  - `SmartWeighing/SmartWeighing.Desktop/Data/AuthSessionManager.cs` & `AuthBridgeMapper.cs`: Propagated `HasPin` / `hasPin` into `AuthenticatedActor`, `ToSafeActorDto`, and `ToSafeUserDto`.
+  - `SmartWeighing/SmartWeighing.Desktop/Data/DesktopBridgeRouter.cs` & `LocalPurchaseApiServer.cs`: Kept `auth.status` and `GET /api/auth/status` safely callable before login and added `hasPin` and `pinLoginAvailable` booleans without exposing PINs or PIN hashes.
+  - `SmartWeighing/SmartWeighing.Desktop/MainWindow.xaml.cs`: Updated `InitializeWebViewAsync()` to initialize `BridgeRouter` alongside `EnsureCoreWebView2Async()` before `Navigate(...)`.
+  - `SmartWeighing/smartweighing-ui/src/features/auth/types/index.ts`, `services/authService.ts`, `AuthContext.tsx`, `AuthScreens.tsx`:
+    - Restricted `formatAuthError()` colon prefix stripping to uppercase domain error codes (`/^[A-Z][A-Z0-9_]{2,39}$/`).
+    - Preserved `transport: 'desktop-webview'` when WebView2 `auth.status` fails, surfacing a dedicated `"Desktop authentication error"` (or `"Desktop API authentication error"` in HTTP mode) screen with `Retry sign-in check` instead of falsely displaying `"Desktop host required"`.
+    - Defaulted login mode to `'password'` and hid the `Quick PIN` selector whenever `pinLoginAvailable` is false; no default PIN is generated or assigned.
+  - `SmartWeighing/SmartWeighing.Desktop.Tests/SecuritySessionAndAuthTests.cs`, `Program.cs`, and `SmartWeighing/smartweighing-ui/src/features/auth/services/authService.test.ts`: Added `AuthStatus_AndOptionalPin_TracksBootstrapLoginAndPinAvailabilitySafely` plus Vitest coverage for `pinLoginAvailable` (`false`/`true`), `"Desktop authentication error"` rendering, and preserving `'desktop-webview'` + untruncated `apiError` on failed `auth.status`.
+- **Verification Results (post-final-code-edit):**
+  - `npm test` (`vitest run`): **12 test files passed, 72 tests passed, 0 failed**.
+  - `npm run lint` (`oxlint`): **0 errors** (`13` warnings).
+  - `npm run build:desktop`: **PASSED** (`707 ms`, synced `dist` -> `SmartWeighing.Desktop/wwwroot`).
+  - `dotnet build SmartWeighing/SmartWeighing.Desktop/SmartWeighing.Desktop.csproj -c Release --no-restore`: **PASSED** (`0 Error(s)`, `1 Warning(s)` pre-existing `NU1903`).
+  - `dotnet build SmartWeighing/SmartWeighing.Desktop.Tests/SmartWeighing.Desktop.Tests.csproj -c Release --no-restore`: **PASSED** (`0 Error(s)`, `1 Warning(s)` pre-existing `NU1903`).
+  - `SmartWeighing.Desktop.Tests.exe` (sandboxed): `63 passed, 1 failed` (`HttpListener_RoundTripsAndHandlesPortConflictGracefully` failed solely on sandbox socket/port-binding restriction: `The handle is invalid`).
+  - `SmartWeighing.Desktop.Tests.exe` (`BypassSandbox: true`, host): **64 passed, 0 failed**.
+- **Remaining Limitations & Live Verification Status:**
+  - **Live Desktop Launch Pending User Close of Existing Debug Process:** During verification, an older Debug `SmartWeighing.Desktop.exe` (`PID 39104`, launched via `dotnet.exe` `PID 32144`) was already running and holding `127.0.0.1:5174` and `bin\Debug\net10.0-windows`, so a second desktop instance was not launched over it and live UI inspection of the rebuilt Release app (`SmartWeighing.Desktop\bin\Release\net10.0-windows\SmartWeighing.Desktop.exe`) remains pending closing that Debug window first.
+  - **Optional PIN Management UI:** Configuring or changing an operator PIN is deferred to a future account-settings slice; until configured for at least one active account, Password login remains the default and only shown sign-in method.

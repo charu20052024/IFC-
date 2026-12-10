@@ -207,6 +207,7 @@ public static class AuthBridgeMapper
         displayName = actor.DisplayName,
         roles = actor.Roles,
         terminalId = actor.TerminalId,
+        hasPin = actor.HasPin,
     };
 
     public static object ToSafeUserDto(UserRecord user) => new
@@ -222,6 +223,7 @@ public static class AuthBridgeMapper
         createdAt = user.CreatedAt,
         updatedAt = user.UpdatedAt,
         roles = user.Roles,
+        hasPin = user.HasPin,
     };
 
     public static object ToRoleDto(RoleDefinition role) => new
