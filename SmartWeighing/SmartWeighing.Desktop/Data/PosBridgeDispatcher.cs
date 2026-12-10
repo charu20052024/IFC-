@@ -26,6 +26,16 @@ public static class PosBridgeDispatcher
             "pos.listSales" => ListSales(payload, sales),
             "pos.getSale" => GetSale(payload, sales),
             "pos.postReturn" => PostReturn(payload, products, sales),
+            "pos.holdBill" => HoldBill(payload, sales),
+            "pos.listHeldBills" => ListHeldBills(payload, sales),
+            "pos.getHeldBill" => GetHeldBill(payload, sales),
+            "pos.discardHeldBill" => DiscardHeldBill(payload, sales),
+            "pos.getActiveShift" => GetActiveShift(sales),
+            "pos.listShifts" => ListShifts(payload, sales),
+            "pos.getShift" => GetShift(payload, sales),
+            "pos.openShift" => OpenShift(payload, sales),
+            "pos.recordCashMovement" => RecordCashMovement(payload, sales),
+            "pos.closeShift" => CloseShift(payload, sales),
             _ => throw new InvalidOperationException($"Unknown method {type}"),
         };
     }
@@ -207,7 +217,11 @@ public static class PosBridgeDispatcher
 
                 var pid = GetStringOrEmpty(item, "productId");
                 var qty = GetRequiredFiniteDecimal(item, "quantity", "INVALID_QUANTITY", $"Line {lineNo}: quantity");
-                items.Add(new PosCheckoutLineInput(pid, PurchaseStore.QtyToMicros(qty)));
+                var srcCartLineId = GetStringOrEmpty(item, "sourceCartLineId");
+                items.Add(new PosCheckoutLineInput(
+                    pid,
+                    PurchaseStore.QtyToMicros(qty),
+                    string.IsNullOrWhiteSpace(srcCartLineId) ? null : srcCartLineId.Trim()));
             }
         }
 
@@ -223,6 +237,9 @@ public static class PosBridgeDispatcher
             ? GetFiniteDecimal(recvEl, "PAYMENT_MISMATCH", "Received amount")
             : 0m;
 
+        var heldBillId = GetStringOrEmpty(el, "heldBillId");
+        var expectedHeldBillVersion = ReadOptionalPositiveLong(el, "expectedHeldBillVersion", "CONFLICT_VERSION", "Expected held bill version");
+
         return new FinalizeSaleInput(
             IdempotencyKey: GetStringOrEmpty(el, "idempotencyKey"),
             CustomerId: GetStringOrEmpty(el, "customerId"),
@@ -230,7 +247,177 @@ public static class PosBridgeDispatcher
             DiscountPercentBps: SaleStore.PercentToBps(discountPercent),
             PaymentMethod: GetStringOrEmpty(el, "paymentMethod"),
             ReceivedPaise: PurchaseStore.RupeesToPaise(receivedAmount),
-            Items: items);
+            Items: items,
+            HeldBillId: string.IsNullOrWhiteSpace(heldBillId) ? null : heldBillId.Trim(),
+            ExpectedHeldBillVersion: expectedHeldBillVersion);
+    }
+
+    private static object HoldBill(JsonElement payload, SaleStore sales)
+    {
+        var inputEl = payload.TryGetProperty("heldBill", out var nested) &&
+                      nested.ValueKind == JsonValueKind.Object
+            ? nested
+            : throw new InvalidOperationException("Missing heldBill payload");
+
+        var parsed = ParseHoldBillInput(inputEl);
+        var result = sales.HoldBill(parsed);
+        return ToHoldBillResultDto(result);
+    }
+
+    private static object ListHeldBills(JsonElement payload, SaleStore sales)
+    {
+        var search = payload.TryGetProperty("search", out var s) && s.ValueKind == JsonValueKind.String
+            ? s.GetString()
+            : null;
+        var limit = 50;
+        if (payload.TryGetProperty("limit", out var lim) &&
+            lim.ValueKind == JsonValueKind.Number &&
+            lim.TryGetInt32(out var parsedLimit) &&
+            parsedLimit is > 0 and <= 200)
+        {
+            limit = parsedLimit;
+        }
+
+        var list = sales.ListHeldBills(search, limit)
+            .Select(ToHeldBillDto)
+            .ToList();
+        return new { heldBills = list };
+    }
+
+    private static object GetHeldBill(JsonElement payload, SaleStore sales)
+    {
+        var id = GetStringOrEmpty(payload, "id");
+        if (string.IsNullOrWhiteSpace(id))
+            id = GetStringOrEmpty(payload, "holdNumber");
+
+        var bill = sales.GetHeldBill(id)
+            ?? throw new InvalidOperationException("HELD_BILL_NOT_FOUND");
+        return new { heldBill = ToHeldBillDto(bill) };
+    }
+
+    private static object DiscardHeldBill(JsonElement payload, SaleStore sales)
+    {
+        var id = GetStringOrEmpty(payload, "id");
+        var expectedVersion = ReadOptionalPositiveLong(payload, "expectedVersion", "CONFLICT_VERSION", "Expected version");
+        var bill = sales.DiscardHeldBill(id, expectedVersion);
+        return new { heldBill = ToHeldBillDto(bill) };
+    }
+
+    public static HoldBillInput ParseHoldBillInput(JsonElement el, string? routeIdOverride = null)
+    {
+        var lines = new List<HeldBillLineInput>();
+        if (el.TryGetProperty("lines", out var arr) && arr.ValueKind == JsonValueKind.Array)
+        {
+            var lineNo = 0;
+            foreach (var item in arr.EnumerateArray())
+            {
+                lineNo += 1;
+                if (item.ValueKind != JsonValueKind.Object)
+                    throw new InvalidOperationException($"INVALID_LINE:Line {lineNo} must be an object");
+
+                var pid = GetStringOrEmpty(item, "productId");
+                var qty = GetRequiredFiniteDecimal(item, "quantity", "INVALID_QUANTITY", $"Line {lineNo}: quantity");
+                var srcId = GetStringOrEmpty(item, "sourceCartLineId");
+                lines.Add(new HeldBillLineInput(
+                    pid,
+                    PurchaseStore.QtyToMicros(qty),
+                    string.IsNullOrWhiteSpace(srcId) ? null : srcId.Trim()));
+            }
+        }
+
+        var discountPercent = el.TryGetProperty("discountPercent", out var discEl) &&
+                              discEl.ValueKind != JsonValueKind.Null &&
+                              discEl.ValueKind != JsonValueKind.Undefined
+            ? GetFiniteDecimal(discEl, "INVALID_DISCOUNT", "Discount percentage")
+            : 0m;
+
+        var id = !string.IsNullOrWhiteSpace(routeIdOverride)
+            ? routeIdOverride.Trim()
+            : GetStringOrEmpty(el, "id");
+        var expectedVersion = ReadOptionalPositiveLong(el, "expectedVersion", "CONFLICT_VERSION", "Expected version");
+        var repriceToCurrent = el.TryGetProperty("repriceToCurrent", out var rEl) &&
+                               rEl.ValueKind == JsonValueKind.True;
+
+        return new HoldBillInput(
+            IdempotencyKey: GetStringOrEmpty(el, "idempotencyKey"),
+            CustomerId: GetStringOrEmpty(el, "customerId"),
+            CustomerName: GetStringOrEmpty(el, "customerName"),
+            DiscountPercentBps: SaleStore.PercentToBps(discountPercent),
+            PaymentMethod: GetStringOrEmpty(el, "paymentMethod"),
+            Note: GetStringOrEmpty(el, "note"),
+            Lines: lines,
+            Id: string.IsNullOrWhiteSpace(id) ? null : id.Trim(),
+            ExpectedVersion: expectedVersion,
+            RepriceToCurrent: repriceToCurrent);
+    }
+
+    public static object ToHoldBillResultDto(HoldBillResult result) => new
+    {
+        alreadyCommitted = result.AlreadyCommitted,
+        heldBill = ToHeldBillDto(result.HeldBill),
+    };
+
+    public static object ToHeldBillDto(HeldBillRecord b) => new
+    {
+        id = b.Id,
+        holdNumber = b.HoldNumber,
+        idempotencyKey = b.IdempotencyKey,
+        customerId = b.CustomerId,
+        customerName = b.CustomerName,
+        discountPercent = (decimal)b.DiscountPercentBps / 100m,
+        paymentMethod = b.PaymentMethod,
+        note = b.Note,
+        status = b.Status,
+        version = b.Version,
+        convertedSaleId = b.ConvertedSaleId,
+        subtotal = (decimal)b.SubtotalPaise / 100m,
+        discount = (decimal)b.DiscountPaise / 100m,
+        taxTotal = (decimal)b.TaxTotalPaise / 100m,
+        grandTotal = (decimal)b.GrandTotalPaise / 100m,
+        hasPriceChanges = b.HasPriceChanges,
+        hasStockIssues = b.HasStockIssues,
+        hasInactiveProducts = b.HasInactiveProducts,
+        businessDate = b.BusinessDate,
+        createdAt = b.CreatedAt,
+        updatedAt = b.UpdatedAt,
+        lines = b.Lines.Select(l => new
+        {
+            id = l.Id,
+            lineIndex = l.LineIndex,
+            productId = l.ProductId,
+            productName = l.ProductName,
+            sku = l.Sku,
+            unit = l.Unit,
+            sellMode = l.SellMode,
+            quantity = (decimal)l.QuantityMicros / PurchaseStore.QtyMicrosPerUnit,
+            unitPrice = (decimal)l.UnitPricePaise / 100m,
+            pricingBaseQty = (decimal)l.PricingBaseQtyMicros / PurchaseStore.QtyMicrosPerUnit,
+            lineTotal = (decimal)l.LineTotalPaise / 100m,
+            productExists = l.ProductExists,
+            productActive = l.ProductActive,
+            currentUnitPrice = (decimal)l.CurrentUnitPricePaise / 100m,
+            currentPricingBaseQty = (decimal)l.CurrentPricingBaseQtyMicros / PurchaseStore.QtyMicrosPerUnit,
+            priceChanged = l.PriceChanged,
+            currentSellableStock = (decimal)l.CurrentSellableMicros / PurchaseStore.QtyMicrosPerUnit,
+            stockInsufficient = l.StockInsufficient,
+        }).ToList(),
+    };
+
+    private static long? ReadOptionalPositiveLong(
+        JsonElement el,
+        string prop,
+        string errorCode,
+        string label)
+    {
+        if (!el.TryGetProperty(prop, out var v) ||
+            v.ValueKind == JsonValueKind.Null ||
+            v.ValueKind == JsonValueKind.Undefined)
+        {
+            return null;
+        }
+        if (v.ValueKind != JsonValueKind.Number || !v.TryGetInt64(out var val) || val < 1)
+            throw new InvalidOperationException($"{errorCode}:{label} must be a positive integer");
+        return val;
     }
 
     public static object ToSaleDto(SaleRecord s) => new
@@ -382,6 +569,172 @@ public static class PosBridgeDispatcher
         }).ToList(),
         context = ToReturnContextDto(context),
         updatedStocks,
+    };
+
+    private static object GetActiveShift(SaleStore sales)
+    {
+        var active = sales.GetActiveShift();
+        return new { shift = active is null ? null : ToShiftDto(active) };
+    }
+
+    private static object ListShifts(JsonElement payload, SaleStore sales)
+    {
+        var limit = 50;
+        if (payload.TryGetProperty("limit", out var lim) &&
+            lim.ValueKind == JsonValueKind.Number &&
+            lim.TryGetInt32(out var parsedLimit) &&
+            parsedLimit is > 0 and <= 200)
+        {
+            limit = parsedLimit;
+        }
+
+        var shifts = sales.ListShifts(limit)
+            .Select(ToShiftDto)
+            .ToList();
+        return new { shifts };
+    }
+
+    private static object GetShift(JsonElement payload, SaleStore sales)
+    {
+        var id = GetStringOrEmpty(payload, "id");
+        if (string.IsNullOrWhiteSpace(id))
+            id = GetStringOrEmpty(payload, "shiftNumber");
+
+        var shift = sales.GetShift(id)
+            ?? throw new InvalidOperationException("SHIFT_NOT_FOUND");
+        return new { shift = ToShiftDto(shift) };
+    }
+
+    private static object OpenShift(JsonElement payload, SaleStore sales)
+    {
+        var inputEl = payload.TryGetProperty("shift", out var nested) &&
+                      nested.ValueKind == JsonValueKind.Object
+            ? nested
+            : throw new InvalidOperationException("Missing shift payload");
+
+        var parsed = ParseOpenShiftInput(inputEl);
+        var result = sales.OpenShift(parsed);
+        return ToShiftResultDto(result);
+    }
+
+    private static object RecordCashMovement(JsonElement payload, SaleStore sales)
+    {
+        var inputEl = payload.TryGetProperty("movement", out var nested) &&
+                      nested.ValueKind == JsonValueKind.Object
+            ? nested
+            : throw new InvalidOperationException("Missing cash movement payload");
+
+        var parsed = ParseCashMovementInput(inputEl);
+        var result = sales.RecordCashMovement(parsed);
+        return ToCashMovementResultDto(result);
+    }
+
+    private static object CloseShift(JsonElement payload, SaleStore sales)
+    {
+        var inputEl = payload.TryGetProperty("close", out var nested) &&
+                      nested.ValueKind == JsonValueKind.Object
+            ? nested
+            : throw new InvalidOperationException("Missing close shift payload");
+
+        var parsed = ParseCloseShiftInput(inputEl);
+        var result = sales.CloseShift(parsed);
+        return ToShiftResultDto(result);
+    }
+
+    public static OpenShiftInput ParseOpenShiftInput(JsonElement el)
+    {
+        var openingCash = GetRequiredFiniteDecimal(el, "openingCash", "INVALID_CASH_AMOUNT", "Opening cash");
+        var openedBy = GetStringOrEmpty(el, "openedBy");
+        var openingNote = GetStringOrEmpty(el, "openingNote");
+        return new OpenShiftInput(
+            IdempotencyKey: GetStringOrEmpty(el, "idempotencyKey"),
+            OpeningCashPaise: PurchaseStore.RupeesToPaise(openingCash),
+            OpenedBy: string.IsNullOrWhiteSpace(openedBy) ? "Counter 01" : openedBy.Trim(),
+            OpeningNote: openingNote);
+    }
+
+    public static CashMovementInput ParseCashMovementInput(JsonElement el, string? shiftIdOverride = null)
+    {
+        var amount = GetRequiredFiniteDecimal(el, "amount", "INVALID_CASH_AMOUNT", "Amount");
+        var sid = !string.IsNullOrWhiteSpace(shiftIdOverride)
+            ? shiftIdOverride.Trim()
+            : GetStringOrEmpty(el, "shiftId");
+
+        return new CashMovementInput(
+            IdempotencyKey: GetStringOrEmpty(el, "idempotencyKey"),
+            ShiftId: sid,
+            MovementType: GetStringOrEmpty(el, "movementType"),
+            AmountPaise: PurchaseStore.RupeesToPaise(amount),
+            Reason: GetStringOrEmpty(el, "reason"));
+    }
+
+    public static CloseShiftInput ParseCloseShiftInput(JsonElement el, string? shiftIdOverride = null)
+    {
+        var counted = GetRequiredFiniteDecimal(el, "countedCash", "INVALID_CASH_AMOUNT", "Counted cash");
+        var sid = !string.IsNullOrWhiteSpace(shiftIdOverride)
+            ? shiftIdOverride.Trim()
+            : GetStringOrEmpty(el, "shiftId");
+        var expectedVersion = ReadOptionalPositiveLong(el, "expectedVersion", "CONFLICT_VERSION", "Expected version");
+
+        return new CloseShiftInput(
+            IdempotencyKey: GetStringOrEmpty(el, "idempotencyKey"),
+            ShiftId: sid,
+            CountedCashPaise: PurchaseStore.RupeesToPaise(counted),
+            ExpectedVersion: expectedVersion,
+            ClosingNote: GetStringOrEmpty(el, "closingNote"));
+    }
+
+    public static object ToShiftResultDto(ShiftResult result) => new
+    {
+        alreadyCommitted = result.AlreadyCommitted,
+        shift = ToShiftDto(result.Shift),
+    };
+
+    public static object ToCashMovementResultDto(CashMovementResult result) => new
+    {
+        alreadyCommitted = result.AlreadyCommitted,
+        movement = ToCashMovementDto(result.Movement),
+        shift = ToShiftDto(result.Shift),
+    };
+
+    public static object ToCashMovementDto(CashMovementRecord m) => new
+    {
+        id = m.Id,
+        shiftId = m.ShiftId,
+        idempotencyKey = m.IdempotencyKey,
+        movementType = m.MovementType,
+        amount = (decimal)m.AmountPaise / 100m,
+        reason = m.Reason,
+        createdAt = m.CreatedAt,
+    };
+
+    public static object ToShiftDto(ShiftRecord s) => new
+    {
+        id = s.Id,
+        shiftNumber = s.ShiftNumber,
+        openIdempotencyKey = s.OpenIdempotencyKey,
+        closeIdempotencyKey = s.CloseIdempotencyKey,
+        openedBy = s.OpenedBy,
+        openingCash = (decimal)s.OpeningCashPaise / 100m,
+        openingNote = s.OpeningNote,
+        status = s.Status,
+        version = s.Version,
+        cashSales = (decimal)s.CashSalesPaise / 100m,
+        upiSales = (decimal)s.UpiSalesPaise / 100m,
+        cardSales = (decimal)s.CardSalesPaise / 100m,
+        cashRefunds = (decimal)s.CashRefundsPaise / 100m,
+        upiRefunds = (decimal)s.UpiRefundsPaise / 100m,
+        cardRefunds = (decimal)s.CardRefundsPaise / 100m,
+        cashIn = (decimal)s.CashInPaise / 100m,
+        cashOut = (decimal)s.CashOutPaise / 100m,
+        expectedCash = (decimal)s.ExpectedCashPaise / 100m,
+        countedCash = s.CountedCashPaise.HasValue ? (decimal?)((decimal)s.CountedCashPaise.Value / 100m) : null,
+        discrepancy = s.DiscrepancyPaise.HasValue ? (decimal?)((decimal)s.DiscrepancyPaise.Value / 100m) : null,
+        closingNote = s.ClosingNote,
+        businessDate = s.BusinessDate,
+        openedAt = s.OpenedAt,
+        closedAt = s.ClosedAt,
+        cashMovements = s.CashMovements.Select(ToCashMovementDto).ToList(),
     };
 
     private static string GetStringOrEmpty(JsonElement el, string prop)

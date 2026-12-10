@@ -12,6 +12,22 @@ import BillingPanel, {
   type PaymentMethod,
 } from '../components/BillingPanel'
 import CheckoutDialog, { type CheckoutLine } from '../components/CheckoutDialog'
+import HeldBillsDialog from '../components/HeldBillsDialog'
+import ShiftDialog from '../components/ShiftDialog'
+import {
+  assessHeldBillAgainstCatalogue,
+  createHeldBillsServiceForMode,
+  createHoldRequestId,
+  heldBillToCartItems,
+  mapHeldBillError,
+  type HeldBillDto,
+  type HeldBillsService,
+} from '../services/heldBillsService'
+import {
+  createShiftsServiceForMode,
+  type ShiftDto,
+  type ShiftsService,
+} from '../services/shiftsService'
 import {
   aggregateCartByProduct,
   computePosTotalsPaise,
@@ -64,6 +80,12 @@ interface PersistedBill {
   paymentMethod: PaymentMethod
   discountPercent: number
   customerId: string
+  activeHeldBill?: {
+    id: string
+    holdNumber: string
+    version: number
+    note: string
+  } | null
 }
 
 const loadBill = (): PersistedBill | null => {
@@ -80,12 +102,26 @@ const loadBill = (): PersistedBill | null => {
 
 export interface PosBillingProps {
   initialService?: PosCheckoutService
+  initialHeldService?: HeldBillsService
+  initialHeldBills?: HeldBillDto[]
+  initialShiftsService?: ShiftsService
+  initialActiveShift?: ShiftDto | null
+  initialShiftHistory?: ShiftDto[]
   initialProducts?: Product[]
   initialApiError?: string | null
 }
 
 const PosBilling = (props: PosBillingProps) => {
-  const { initialService, initialProducts, initialApiError = null } = props
+  const {
+    initialService,
+    initialHeldService,
+    initialHeldBills = [],
+    initialShiftsService,
+    initialActiveShift = null,
+    initialShiftHistory = [],
+    initialProducts,
+    initialApiError = null,
+  } = props
   const restored = useMemo(() => loadBill(), [])
 
   const [cart, setCart] = useState<CartItem[]>(restored?.cart ?? [])
@@ -96,12 +132,31 @@ const PosBilling = (props: PosBillingProps) => {
     restored?.discountPercent ?? 0
   )
   const [customerId, setCustomerId] = useState(restored?.customerId ?? 'walk-in')
+  const [activeHeldBill, setActiveHeldBill] = useState<{
+    id: string
+    holdNumber: string
+    version: number
+    note: string
+  } | null>(restored?.activeHeldBill ?? null)
+  const [holdNote, setHoldNote] = useState(restored?.activeHeldBill?.note ?? '')
+  const [holdRequestId, setHoldRequestId] = useState(() => createHoldRequestId())
+
   const [selectedProduct, setSelectedProduct] = useState<Product | null>(null)
   const [checkoutOpen, setCheckoutOpen] = useState(false)
   const [checkoutSubmitting, setCheckoutSubmitting] = useState(false)
   const [checkoutError, setCheckoutError] = useState<string | null>(null)
   const [committedSale, setCommittedSale] = useState<PosSaleDto | null>(null)
   const [idempotencyKey, setIdempotencyKey] = useState<string>(() => createSaleRequestId())
+
+  const [heldDialogOpen, setHeldDialogOpen] = useState(false)
+  const [heldBills, setHeldBills] = useState<HeldBillDto[]>(initialHeldBills)
+  const [heldLoading, setHeldLoading] = useState(false)
+  const [heldDialogError, setHeldDialogError] = useState<string | null>(null)
+  const [heldBusyId, setHeldBusyId] = useState<string | null>(null)
+  const [holdSubmitting, setHoldSubmitting] = useState(false)
+  const [holdError, setHoldError] = useState<string | null>(null)
+  const [repriceSubmitting, setRepriceSubmitting] = useState(false)
+
   const [flash, setFlash] = useState<string | null>(null)
   const flashTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
 
@@ -109,24 +164,82 @@ const PosBilling = (props: PosBillingProps) => {
   const [service, setService] = useState<PosCheckoutService>(
     () => initialService ?? createUnavailablePosCheckoutService()
   )
+  const [heldService, setHeldService] = useState<HeldBillsService>(
+    () =>
+      initialHeldService ??
+      createHeldBillsServiceForMode(
+        (initialService ?? createUnavailablePosCheckoutService()).mode,
+        initialApiError
+      )
+  )
+  const [shiftsService, setShiftsService] = useState<ShiftsService>(
+    () =>
+      initialShiftsService ??
+      createShiftsServiceForMode(
+        (initialService ?? createUnavailablePosCheckoutService()).mode,
+        initialApiError
+      )
+  )
+  const [activeShift, setActiveShift] = useState<ShiftDto | null>(initialActiveShift)
+  const [shiftHistory, setShiftHistory] = useState<ShiftDto[]>(initialShiftHistory)
+  const [shiftDialogOpen, setShiftDialogOpen] = useState(false)
   const [apiError, setApiError] = useState<string | null>(initialApiError)
   const [productsLoading, setProductsLoading] = useState(!initialService)
+
+  const refreshShiftState = useCallback(async (svc: ShiftsService) => {
+    if (!svc.isDesktopAvailable) {
+      setActiveShift(null)
+      setShiftHistory([])
+      return
+    }
+    try {
+      const [active, list] = await Promise.all([
+        svc.getActiveShift(),
+        svc.listShifts(50),
+      ])
+      setActiveShift(active)
+      setShiftHistory(list)
+    } catch {
+      /* Preserve current view on transient refresh issue */
+    }
+  }, [])
 
   const loadSession = useCallback(async () => {
     setProductsLoading(true)
     try {
       const session = await resolvePosSession()
       setService(session.service)
+      const resolvedHeld = createHeldBillsServiceForMode(session.mode, session.apiError)
+      setHeldService(resolvedHeld)
+      const resolvedShifts = createShiftsServiceForMode(session.mode, session.apiError)
+      setShiftsService(resolvedShifts)
       setProducts(session.products)
       setApiError(session.apiError ?? null)
+      if (resolvedHeld.isDesktopAvailable) {
+        try {
+          const list = await resolvedHeld.listHeldBills('', 50)
+          setHeldBills(list)
+          setHeldDialogError(null)
+        } catch {
+          setHeldBills([])
+        }
+      } else {
+        setHeldBills([])
+      }
+      await refreshShiftState(resolvedShifts)
     } catch (err) {
       setService(createUnavailablePosCheckoutService())
+      setHeldService(createHeldBillsServiceForMode('desktop-unavailable'))
+      setShiftsService(createShiftsServiceForMode('desktop-unavailable'))
       setProducts([])
+      setHeldBills([])
+      setActiveShift(null)
+      setShiftHistory([])
       setApiError(err instanceof Error ? err.message : 'Unable to reach Desktop SQLite API')
     } finally {
       setProductsLoading(false)
     }
-  }, [])
+  }, [refreshShiftState])
 
   useEffect(() => {
     if (initialService) return
@@ -169,13 +282,14 @@ const PosBilling = (props: PosBillingProps) => {
       paymentMethod,
       discountPercent,
       customerId,
+      activeHeldBill,
     }
     try {
       sessionStorage.setItem(CART_STORAGE_KEY, JSON.stringify(payload))
     } catch {
       /* ignore quota */
     }
-  }, [cart, paymentMethod, discountPercent, customerId])
+  }, [cart, paymentMethod, discountPercent, customerId, activeHeldBill])
 
   const qtyByProduct = useMemo(() => aggregateCartByProduct(cart), [cart])
 
@@ -223,20 +337,93 @@ const PosBilling = (props: PosBillingProps) => {
     setDiscountPercent(0)
     setCustomerId('walk-in')
     setPaymentMethod('cash')
+    setActiveHeldBill(null)
+    setHoldNote('')
+    setHoldError(null)
+    setHoldRequestId(createHoldRequestId())
   }, [])
 
   const totals = useMemo(() => {
     const pricedLines = cart.map((item) => {
       const product = products.find((p) => p.id === item.productId)
       return {
-        price: product?.price ?? 0,
+        price: item.heldUnitPrice ?? product?.price ?? 0,
         quantity: item.weightKg,
-        pricingBaseQty: product?.pricingBaseQty,
-        sellMode: product?.sellMode,
+        pricingBaseQty: item.heldPricingBaseQty ?? product?.pricingBaseQty,
+        sellMode: item.heldSellMode ?? product?.sellMode,
       }
     })
     return computePosTotalsPaise(pricedLines, discountPercent)
   }, [cart, products, discountPercent])
+
+  const heldPriceDiffs = useMemo(() => {
+    if (!activeHeldBill) return []
+    const syntheticLines = cart.flatMap((item, idx) => {
+      const product = products.find((p) => p.id === item.productId)
+      if (!product || item.heldUnitPrice === undefined) return []
+      return [
+        {
+          id: item.heldLineId ?? item.lineId,
+          lineIndex: idx,
+          productId: item.productId,
+          productName: product.name,
+          sku: product.plu ?? '',
+          unit: product.unit,
+          sellMode: item.heldSellMode ?? product.sellMode ?? 'weight',
+          quantity: item.weightKg,
+          unitPrice: item.heldUnitPrice,
+          pricingBaseQty: item.heldPricingBaseQty ?? product.pricingBaseQty ?? 1,
+          lineTotal: (totals.lineTotalsPaise[idx] ?? 0) / 100,
+          productExists: true,
+          productActive: true,
+          currentUnitPrice: product.price,
+          currentPricingBaseQty: product.pricingBaseQty ?? 1,
+          priceChanged: false,
+          currentSellableStock: product.sellableStock ?? product.currentStock ?? 0,
+          stockInsufficient: false,
+        },
+      ]
+    })
+    if (syntheticLines.length === 0) return []
+    const fakeBill: HeldBillDto = {
+      id: activeHeldBill.id,
+      holdNumber: activeHeldBill.holdNumber,
+      idempotencyKey: '',
+      customerId,
+      customerName: '',
+      discountPercent,
+      paymentMethod,
+      note: holdNote,
+      status: 'held',
+      version: activeHeldBill.version,
+      convertedSaleId: null,
+      subtotal: totals.subtotal,
+      discount: totals.discount,
+      taxTotal: totals.tax,
+      grandTotal: totals.grandTotal,
+      hasPriceChanges: false,
+      hasStockIssues: false,
+      hasInactiveProducts: false,
+      businessDate: '',
+      createdAt: '',
+      updatedAt: '',
+      lines: syntheticLines,
+    }
+    return assessHeldBillAgainstCatalogue(fakeBill, products).priceDiffs
+  }, [
+    activeHeldBill,
+    cart,
+    customerId,
+    discountPercent,
+    holdNote,
+    paymentMethod,
+    products,
+    totals.discount,
+    totals.grandTotal,
+    totals.lineTotalsPaise,
+    totals.subtotal,
+    totals.tax,
+  ])
 
   const checkoutLines: CheckoutLine[] = useMemo(() => {
     return cart.flatMap((item, idx) => {
@@ -248,6 +435,233 @@ const PosBilling = (props: PosBillingProps) => {
 
   const customerName =
     CUSTOMERS.find((c) => c.id === customerId)?.name ?? 'Walk-in customer'
+
+  const refreshHeldList = useCallback(
+    async (search = '') => {
+      if (!heldService.isDesktopAvailable) return
+      setHeldLoading(true)
+      setHeldDialogError(null)
+      try {
+        const list = await heldService.listHeldBills(search, 50)
+        setHeldBills(list)
+      } catch (err) {
+        setHeldDialogError(mapHeldBillError(err).message)
+      } finally {
+        setHeldLoading(false)
+      }
+    },
+    [heldService]
+  )
+
+  const handleOpenHeldBills = useCallback(() => {
+    setHeldDialogError(null)
+    setHeldDialogOpen(true)
+    if (heldService.isDesktopAvailable) {
+      void refreshHeldList('')
+    }
+  }, [heldService.isDesktopAvailable, refreshHeldList])
+
+  const saveCurrentCartAsHeld = useCallback(
+    async (repriceToCurrent = false): Promise<HeldBillDto | null> => {
+      if (cart.length === 0 || !heldService.isDesktopAvailable) return null
+      const res = await heldService.holdBill({
+        ...(activeHeldBill
+          ? { id: activeHeldBill.id, expectedVersion: activeHeldBill.version }
+          : {}),
+        idempotencyKey: holdRequestId,
+        customerId,
+        customerName,
+        discountPercent,
+        paymentMethod,
+        note: holdNote,
+        repriceToCurrent,
+        lines: cart.map((line) => ({
+          productId: line.productId,
+          quantity: line.weightKg,
+          ...(line.heldLineId ? { sourceCartLineId: line.heldLineId } : {}),
+        })),
+      })
+      return res.heldBill
+    },
+    [
+      activeHeldBill,
+      cart,
+      customerId,
+      customerName,
+      discountPercent,
+      heldService,
+      holdNote,
+      holdRequestId,
+      paymentMethod,
+    ]
+  )
+
+  const handleHoldBill = useCallback(async () => {
+    if (cart.length === 0 || !heldService.isDesktopAvailable || holdSubmitting) return
+    setHoldSubmitting(true)
+    setHoldError(null)
+    try {
+      const saved = await saveCurrentCartAsHeld(false)
+      if (!saved) return
+      clearBill()
+      await refreshHeldList('')
+      showFlash(`Bill parked as ${saved.holdNumber} (v${saved.version})`)
+    } catch (err) {
+      const mapped = mapHeldBillError(err)
+      setHoldError(mapped.message)
+      if (mapped.kind === 'conflict-version' || mapped.kind === 'not-active') {
+        void refreshHeldList('')
+      }
+    } finally {
+      setHoldSubmitting(false)
+    }
+  }, [
+    cart.length,
+    clearBill,
+    heldService.isDesktopAvailable,
+    holdSubmitting,
+    refreshHeldList,
+    saveCurrentCartAsHeld,
+    showFlash,
+  ])
+
+  const handleRepriceToCurrent = useCallback(async () => {
+    if (!activeHeldBill || !heldService.isDesktopAvailable || repriceSubmitting) return
+    setRepriceSubmitting(true)
+    setHoldError(null)
+    try {
+      const res = await heldService.holdBill({
+        id: activeHeldBill.id,
+        expectedVersion: activeHeldBill.version,
+        idempotencyKey: createHoldRequestId(),
+        customerId,
+        customerName,
+        discountPercent,
+        paymentMethod,
+        note: holdNote,
+        repriceToCurrent: true,
+        lines: cart.map((line) => ({
+          productId: line.productId,
+          quantity: line.weightKg,
+          ...(line.heldLineId ? { sourceCartLineId: line.heldLineId } : {}),
+        })),
+      })
+      const updated = res.heldBill
+      setCart(heldBillToCartItems(updated))
+      setActiveHeldBill({
+        id: updated.id,
+        holdNumber: updated.holdNumber,
+        version: updated.version,
+        note: updated.note,
+      })
+      setHoldRequestId(createHoldRequestId())
+      await refreshHeldList('')
+      showFlash(`Repriced ${updated.holdNumber} to current catalogue prices`)
+    } catch (err) {
+      const mapped = mapHeldBillError(err)
+      setHoldError(mapped.message)
+      if (mapped.kind === 'conflict-version' || mapped.kind === 'not-active') {
+        void refreshHeldList('')
+      }
+    } finally {
+      setRepriceSubmitting(false)
+    }
+  }, [
+    activeHeldBill,
+    cart,
+    customerId,
+    customerName,
+    discountPercent,
+    heldService,
+    holdNote,
+    paymentMethod,
+    refreshHeldList,
+    repriceSubmitting,
+    showFlash,
+  ])
+
+  const applyResumedBill = useCallback(
+    async (bill: HeldBillDto) => {
+      const fresh = await heldService.getHeldBill(bill.id)
+      if (fresh.status !== 'held') {
+        throw new Error(`HELD_BILL_NOT_ACTIVE:Held bill ${fresh.holdNumber} is already ${fresh.status}.`)
+      }
+      setCart(heldBillToCartItems(fresh))
+      setCustomerId(fresh.customerId || 'walk-in')
+      setDiscountPercent(fresh.discountPercent)
+      setPaymentMethod(fresh.paymentMethod)
+      setHoldNote(fresh.note || '')
+      setActiveHeldBill({
+        id: fresh.id,
+        holdNumber: fresh.holdNumber,
+        version: fresh.version,
+        note: fresh.note || '',
+      })
+      setHoldError(null)
+      setHoldRequestId(createHoldRequestId())
+      setHeldDialogOpen(false)
+      showFlash(`Resumed ${fresh.holdNumber} (v${fresh.version})`)
+    },
+    [heldService, showFlash]
+  )
+
+  const handleResumeDirect = useCallback(
+    async (bill: HeldBillDto) => {
+      setHeldBusyId(bill.id)
+      setHeldDialogError(null)
+      try {
+        await applyResumedBill(bill)
+      } catch (err) {
+        setHeldDialogError(mapHeldBillError(err).message)
+        void refreshHeldList('')
+      } finally {
+        setHeldBusyId(null)
+      }
+    },
+    [applyResumedBill, refreshHeldList]
+  )
+
+  const handleHoldCurrentAndResume = useCallback(
+    async (bill: HeldBillDto) => {
+      setHeldBusyId(bill.id)
+      setHeldDialogError(null)
+      try {
+        const parked = await saveCurrentCartAsHeld(false)
+        await applyResumedBill(bill)
+        await refreshHeldList('')
+        if (parked) {
+          showFlash(`Parked ${parked.holdNumber} and resumed ${bill.holdNumber}`)
+        }
+      } catch (err) {
+        setHeldDialogError(mapHeldBillError(err).message)
+        void refreshHeldList('')
+      } finally {
+        setHeldBusyId(null)
+      }
+    },
+    [applyResumedBill, refreshHeldList, saveCurrentCartAsHeld, showFlash]
+  )
+
+  const handleDiscardHeldBill = useCallback(
+    async (bill: HeldBillDto) => {
+      setHeldBusyId(bill.id)
+      setHeldDialogError(null)
+      try {
+        await heldService.discardHeldBill(bill.id, bill.version)
+        if (activeHeldBill?.id === bill.id) {
+          clearBill()
+        }
+        await refreshHeldList('')
+        showFlash(`Discarded ${bill.holdNumber}`)
+      } catch (err) {
+        setHeldDialogError(mapHeldBillError(err).message)
+        void refreshHeldList('')
+      } finally {
+        setHeldBusyId(null)
+      }
+    },
+    [activeHeldBill, clearBill, heldService, refreshHeldList, showFlash]
+  )
 
   const handleCheckoutOpen = useCallback(() => {
     if (cart.length === 0 || !service.supportsCheckout) return
@@ -277,9 +691,16 @@ const PosBilling = (props: PosBillingProps) => {
           discountPercent,
           paymentMethod,
           receivedAmount,
+          ...(activeHeldBill
+            ? {
+                heldBillId: activeHeldBill.id,
+                expectedHeldBillVersion: activeHeldBill.version,
+              }
+            : {}),
           items: cart.map((line) => ({
             productId: line.productId,
             quantity: line.weightKg,
+            ...(line.heldLineId ? { sourceCartLineId: line.heldLineId } : {}),
           })),
         })
 
@@ -301,10 +722,13 @@ const PosBilling = (props: PosBillingProps) => {
           )
         }
 
+        const checkedOutHold = activeHeldBill
         setCommittedSale(result.sale)
         clearBill()
         showFlash(
-          `Sale ${result.sale.invoiceNumber} committed · stock deducted via FEFO`
+          checkedOutHold
+            ? `Sale ${result.sale.invoiceNumber} committed · ${checkedOutHold.holdNumber} completed`
+            : `Sale ${result.sale.invoiceNumber} committed · stock deducted via FEFO`
         )
 
         if (!initialService) {
@@ -313,6 +737,12 @@ const PosBilling = (props: PosBillingProps) => {
             setProducts(refreshed)
           } catch {
             /* Keep updatedStocks snapshot if background refresh fails */
+          }
+          if (heldService.isDesktopAvailable) {
+            void refreshHeldList('')
+          }
+          if (shiftsService.isDesktopAvailable) {
+            void refreshShiftState(shiftsService)
           }
         }
       } catch (err) {
@@ -324,15 +754,20 @@ const PosBilling = (props: PosBillingProps) => {
       }
     },
     [
+      activeHeldBill,
       cart,
       clearBill,
       customerId,
       customerName,
       discountPercent,
+      heldService.isDesktopAvailable,
       idempotencyKey,
       initialService,
       paymentMethod,
+      refreshHeldList,
+      refreshShiftState,
       service,
+      shiftsService,
       showFlash,
     ]
   )
@@ -354,16 +789,38 @@ const PosBilling = (props: PosBillingProps) => {
           <Badge variant={modeMeta.variant}>{modeMeta.badge}</Badge>
           <span className="pos-status-bar__detail">{modeMeta.detail}</span>
         </div>
-        {service.mode === 'desktop-unavailable' && !initialService && (
-          <Button
-            type="button"
-            variant="secondary"
-            size="sm"
-            onClick={() => void loadSession()}
-          >
-            Reconnect desktop
-          </Button>
-        )}
+        <div className="pos-status-bar__right">
+          {service.supportsCheckout && (
+            <>
+              <Badge variant={activeShift ? 'secondary' : 'neutral'}>
+                {activeShift ? `Shift ${activeShift.shiftNumber} open` : 'No open shift'}
+              </Badge>
+              <Button
+                type="button"
+                variant="secondary"
+                size="sm"
+                onClick={() => {
+                  if (shiftsService.isDesktopAvailable) {
+                    void refreshShiftState(shiftsService)
+                  }
+                  setShiftDialogOpen(true)
+                }}
+              >
+                Shifts &amp; cash
+              </Button>
+            </>
+          )}
+          {service.mode === 'desktop-unavailable' && !initialService && (
+            <Button
+              type="button"
+              variant="secondary"
+              size="sm"
+              onClick={() => void loadSession()}
+            >
+              Reconnect desktop
+            </Button>
+          )}
+        </div>
       </div>
 
       {service.mode === 'desktop-unavailable' && apiError && (
@@ -406,8 +863,48 @@ const PosBilling = (props: PosBillingProps) => {
           grandTotal={totals.grandTotal}
           hostUnavailable={!service.supportsCheckout}
           stockErrorsByProduct={stockValidation.errorsByProduct}
+          activeHoldNumber={activeHeldBill?.holdNumber ?? null}
+          activeHoldVersion={activeHeldBill?.version ?? null}
+          heldCount={heldBills.length}
+          holdNote={holdNote}
+          onHoldNoteChange={setHoldNote}
+          onHoldBill={() => void handleHoldBill()}
+          onOpenHeldBills={handleOpenHeldBills}
+          holdSubmitting={holdSubmitting}
+          holdError={holdError}
+          priceDiffs={heldPriceDiffs}
+          onRepriceToCurrent={() => void handleRepriceToCurrent()}
+          repriceSubmitting={repriceSubmitting}
         />
       </div>
+
+      <HeldBillsDialog
+        open={heldDialogOpen}
+        heldBills={heldBills}
+        loading={heldLoading}
+        error={heldDialogError}
+        hostUnavailable={!heldService.isDesktopAvailable}
+        currentCartCount={cart.length}
+        busyId={heldBusyId}
+        onClose={() => setHeldDialogOpen(false)}
+        onRefresh={(q) => void refreshHeldList(q ?? '')}
+        onResumeDirect={handleResumeDirect}
+        onHoldCurrentAndResume={handleHoldCurrentAndResume}
+        onDiscard={handleDiscardHeldBill}
+      />
+
+      <ShiftDialog
+        open={shiftDialogOpen}
+        activeShift={activeShift}
+        shifts={shiftHistory}
+        service={shiftsService}
+        hostUnavailable={!shiftsService.isDesktopAvailable}
+        onClose={() => setShiftDialogOpen(false)}
+        onShiftUpdated={(active, list) => {
+          setActiveShift(active)
+          setShiftHistory(list)
+        }}
+      />
 
       {selectedProduct && (
         <WeighInterface

@@ -695,3 +695,81 @@
 - **Remaining Limitations:**
   - Live interactive desktop + browser run (`SmartWeighing.Desktop.exe` + Chrome `http://localhost:5173`) has not yet been manually tested for `OrdersPage`.
   - **Held Bills**, **Void Invoice**, **Shifts**, **Purchase Returns**, **Wastage route deduplication**, **Reports**, **Dashboard live metrics**, and **Settings / Users & Roles** remain pending.
+
+---
+
+## 29. Held Bills Vertical Slice (`2026-12-10`)
+
+- **Scope & Blueprint Basis (§4 POS P1 `Held bills`, §6.2 L162, §9 L266 & L274, §11 L346, §17 PR03):** Implemented durable SQLite **Held Bills** with price-snapshot preservation, explicit catalogue repricing, optimistic concurrency control, atomic completion on checkout, zero stock deduction/reservation on hold/discard, and POS / Billing UI integration across Desktop WebView2 and connected localhost (`127.0.0.1:5174`).
+- **Database Migration & Schema Changes (`006_pos_held_bills` in `SaleStore.cs`):**
+  - Added `carts` table (`id`, unique `hold_number` `HLD-0001+`, unique `idempotency_key`, `customer_id`, `customer_name`, `discount_percent_bps`, `payment_method`, `note`, `status` IN `'held' | 'completed' | 'discarded'`, `version` integer optimistic concurrency counter, `converted_sale_id` FK -> `sales(id)`, `business_date`, `created_at`, `updated_at`) + index `ix_carts_status_updated`.
+  - Added `cart_lines` table (`id`, `cart_id` ON DELETE CASCADE, `line_index`, `product_id` FK -> `products(id)`, `product_name`, `sku`, `unit`, `sell_mode`, `quantity_micros`, held snapshot `unit_price_paise`, `pricing_base_qty_micros`, `line_total_paise`) + index `ix_cart_lines_cart`.
+- **Files Changed:**
+  - `SmartWeighing/SmartWeighing.Desktop/Data/SaleStore.cs`: Recorded migration `006_pos_held_bills`; added `HoldBill`, `ListHeldBills`, `GetHeldBill`, `DiscardHeldBill`, live catalogue comparison (`ProductExists`, `ProductActive`, `CurrentUnitPricePaise`, `CurrentPricingBaseQtyMicros`, `PriceChanged`, `CurrentSellableMicros`, `StockInsufficient`), optimistic `ExpectedVersion` checks (`CONFLICT_VERSION`), idempotency handling (`CONFLICT_REQUEST_ID`), preserved held-line price snapshots on update/checkout unless `RepriceToCurrent = true`, and atomic `held -> completed` transition (`converted_sale_id`) inside `FinalizeSale`.
+  - `SmartWeighing/SmartWeighing.Desktop/Data/PosBridgeDispatcher.cs`: Added `pos.holdBill`, `pos.listHeldBills`, `pos.getHeldBill`, `pos.discardHeldBill`, and parsed optional `heldBillId`, `expectedHeldBillVersion`, and line `sourceCartLineId` in `ParseFinalizeSaleInput`.
+  - `SmartWeighing/SmartWeighing.Desktop/Data/LocalPurchaseApiServer.cs`: Added `GET/POST /api/pos/held-bills`, `GET/PUT /api/pos/held-bills/{id}`, and `POST /api/pos/held-bills/{id}/discard`, plus `404` (`HELD_BILL_NOT_FOUND`) and `409` (`CONFLICT_VERSION`, `HELD_BILL_NOT_ACTIVE`) status mapping.
+  - `SmartWeighing/smartweighing-ui/src/shell/services/heldBillsService.ts` *(new)*, `posCheckoutService.ts`, `components/BillingPanel.tsx`, `components/HeldBillsDialog.tsx` *(new)*, `pages/pos-billing.tsx`, `pages/pos-billing.css`: Added Desktop WebView2 / HTTP loopback / `desktop-unavailable` client (zero `localStorage` fallback), `Hold bill` / `Update HLD-xxxx` and `Held bills (N)` controls, held-bill details/resume/discard drawer, active-cart collision guard (`Hold current cart & resume` vs `Replace current cart`), stale-price & low-stock warnings, explicit `Reprice to current price` action, and updated `SmartWeighing.Desktop/wwwroot`.
+  - `SmartWeighing/SmartWeighing.Desktop.Tests/SaleStoreTests.cs`, `LocalPurchaseApiTests.cs`, `Program.cs`, & `SmartWeighing/smartweighing-ui/src/shell/services/heldBillsService.test.ts` *(new)*: Added 3 C# integration/API tests and 4 Vitest/SSR tests.
+- **Verification Results (post-final-code-edit):**
+  - `npm test` (`vitest run`): **61 passed, 0 failed** across 10 test files (including 4 tests in `heldBillsService.test.ts` and 5 in `posCheckoutService.test.ts`).
+  - `npm run lint` (`oxlint`): **0 errors** (`12` pre-existing warnings; `0` new warnings).
+  - `npm run build:desktop`: **PASSED** (`528 ms`, synced `dist` -> `SmartWeighing.Desktop/wwwroot`).
+  - `dotnet build "SmartWeighing.Desktop.Tests.csproj" -c Release --no-restore`: **PASSED** (`0 Error(s)`, `1 Warning(s)` pre-existing `NU1903`).
+  - `SmartWeighing.Desktop.Tests.exe` (sandboxed): `47 passed, 1 failed` (`HttpListener_RoundTripsAndHandlesPortConflictGracefully` failed solely on sandbox socket/port-binding restriction: `The handle is invalid`).
+  - `SmartWeighing.Desktop.Tests.exe` (`BypassSandbox: true`, host): **48 passed, 0 failed** (`HeldBills_PersistAcrossReopenIdempotencyUpdateDiscardAndZeroStockMutation`, `HeldBills_PreservesPriceSnapshotSupportsExplicitRepriceAndPreventsConcurrentOrDoubleCheckout`, and `HttpApi_HeldBillsCrudRepriceConcurrencyAndAtomicCheckout` all passed).
+- **Remaining Limitations & Unresolved Decisions:**
+  - Live interactive desktop + browser smoke testing in running `SmartWeighing.Desktop.exe` + Chrome `http://localhost:5173` has not yet been performed for Held Bills.
+  - Per user rule for this slice, held bills do not auto-expire and do not live in a separate `OrdersPage` tab (`HeldBills` drawer lives inside `POS / Billing`); cross-user/cashier isolation awaits `users`/`roles` (Administration P0).
+  - **Shifts / Cash Register (`shifts`, `cash_movements`)**, **Void Invoice**, **Purchase Returns**, **Reports**, **Dashboard live metrics**, and **Settings / Users & Roles** remain pending.
+
+---
+
+## 30. Shifts & Cash Reconciliation Vertical Slice (`2026-12-10`)
+
+- **Scope & Blueprint Basis (§4 POS P1 `shift reconciliation` & Reports P0 `daily cash`, §9 L275, §10 L302 & L314, §11 L345 & L366):** Implemented SQLite-persisted register **Shifts & Cash Reconciliation** across `SaleStore`, `PosBridgeDispatcher`, `LocalPurchaseApiServer`, `shiftsService.ts`, `ShiftDialog`, and `POS / Billing` status bar (`pos-billing.tsx` & `pos-billing.css`), preserving existing checkout and sales-return functionality.
+- **Database Migration & Schema Changes (`007_pos_shifts_cash` in `SaleStore.cs`):**
+  - Added `shifts` table (`id`, unique `shift_number` `SHF-0001+`, unique `open_idempotency_key`, unique nullable `close_idempotency_key`, `opened_by`, `opening_cash_paise`, `opening_note`, `status` IN `'open' | 'closed'`, `version`, preserved tender/cash totals `cash_sales_paise`, `upi_sales_paise`, `card_sales_paise`, `cash_refunds_paise`, `upi_refunds_paise`, `card_refunds_paise`, `cash_in_paise`, `cash_out_paise`, `expected_cash_paise`, `counted_cash_paise`, `discrepancy_paise`, `closing_note`, `business_date`, `opened_at`, `closed_at`) plus `ux_shifts_single_open` (`UNIQUE INDEX ... WHERE status = 'open'`) enforcing single active shift in V1 single-terminal mode.
+  - Added `cash_movements` table (`id`, `shift_id` ON DELETE CASCADE, unique `idempotency_key`, `movement_type` IN `'cash_in' | 'cash_out'`, `amount_paise > 0`, `reason`, `created_at`) + index `ix_cash_movements_shift`.
+  - Safely added nullable `shift_id` FK (`REFERENCES shifts(id)`) + index onto `sales` and `returns` via `EnsureColumnExists` so sales and returns committed while a shift is open link atomically inside `_db.Write`.
+- **Files Changed:**
+  - `SmartWeighing/SmartWeighing.Desktop/Data/SaleStore.cs`: Recorded migration `007_pos_shifts_cash`; implemented `OpenShift`, `GetActiveShift`, `GetShift`, `ListShifts`, `RecordCashMovement`, and `CloseShift`; updated `FinalizeSale` and `PostReturn` to attach `ReadOpenShiftId` when a shift is open; computed exact integer-paise cash reconciliation (`Expected = Opening + CashSales + CashIn − CashRefunds − CashOut`, `Discrepancy = Counted − Expected`) while keeping UPI/Card sales and refunds separate from drawer cash.
+  - `SmartWeighing/SmartWeighing.Desktop/Data/PosBridgeDispatcher.cs`: Added `pos.getActiveShift`, `pos.listShifts`, `pos.getShift`, `pos.openShift`, `pos.recordCashMovement`, and `pos.closeShift`.
+  - `SmartWeighing/SmartWeighing.Desktop/Data/LocalPurchaseApiServer.cs`: Added `GET /api/pos/shifts`, `GET /api/pos/shifts/active`, `GET /api/pos/shifts/{id}`, `POST /api/pos/shifts/open`, `POST /api/pos/shifts/{id}/cash-movements`, and `POST /api/pos/shifts/{id}/close`, mapping `SHIFT_NOT_FOUND` -> `404` and `SHIFT_ALREADY_OPEN` / `SHIFT_ALREADY_CLOSED` / `CONFLICT_VERSION` / `CONFLICT_REQUEST_ID` -> `409`.
+  - `SmartWeighing/smartweighing-ui/src/shell/services/shiftsService.ts` *(new)*, `components/ShiftDialog.tsx` *(new)*, `pages/pos-billing.tsx`, `pages/pos-billing.css`: Added Desktop WebView2, loopback HTTP, and `desktop-unavailable` service clients (zero `localStorage` fallback), live Shift status badge + `Shifts & cash` modal in POS / Billing, Open Shift form, Cash In / Cash Out log, Close & Reconcile discrepancy preview, and closed shift history + detail breakdown; rebuilt `SmartWeighing.Desktop/wwwroot`.
+  - `SmartWeighing/SmartWeighing.Desktop.Tests/SaleStoreTests.cs`, `LocalPurchaseApiTests.cs`, `Program.cs`, & `SmartWeighing/smartweighing-ui/src/shell/services/shiftsService.test.ts` *(new)*: Added 2 C# end-to-end/API tests and 4 Vitest/SSR tests.
+- **Verification Results (post-final-code-edit):**
+  - `npm test` (`vitest run`): **65 passed, 0 failed** across 11 test files (including 4 new tests in `shiftsService.test.ts`).
+  - `npm run lint` (`oxlint`): **0 errors** (`12` pre-existing warnings; `0` new warnings).
+  - `npm run build:desktop`: **PASSED** (`601 ms`, synced `dist` -> `SmartWeighing.Desktop/wwwroot`).
+  - `dotnet build "SmartWeighing.Desktop.Tests.csproj" -c Release --no-restore`: **PASSED** (`0 Error(s)`, `1 Warning(s)` pre-existing `NU1903`).
+  - `SmartWeighing.Desktop.Tests.exe` (sandboxed): `49 passed, 1 failed` (`HttpListener_RoundTripsAndHandlesPortConflictGracefully` failed solely on sandbox socket/port-binding restriction: `The handle is invalid`).
+  - `SmartWeighing.Desktop.Tests.exe` (`BypassSandbox: true`, host): **50 passed, 0 failed**.
+- **Remaining Limitations & Decisions Pending Product Owner Input:**
+  - Live interactive desktop + browser smoke testing in running `SmartWeighing.Desktop.exe` + Chrome `http://localhost:5173` has not yet been performed for Shifts.
+  - **Open-shift checkout enforcement (`§11.1`):** Currently sales and returns attach to the active shift when open and remain allowed when no shift is open so existing checkout/returns stay preserved; requiring a mandatory open shift before POS checkout awaits explicit product-owner approval (or Roles implementation).
+  - **Variance approval & `cash_out` overdraft (`§9 L275`, `§5`):** Manager sign-off / role gating on non-zero closing discrepancy and any hard cap on `cash_out` exceeding current drawer cash await **Users & Roles** (`Administration P0`).
+
+---
+
+## 31. Section 31.1 — Authentication Schema, Password Security, Owner Bootstrap & Audit Store (2026-12-10)
+
+- **Scope & Blueprint Basis (§4 Administration P0, §5 Roles & Permissions, §11 Schema, §14 Security, §17 SEC01/BK01):** Implemented the backend authentication, role/permission, Owner bootstrap + recovery, lockout, attribution migration, and append-only audit event persistence layer in `SmartWeighing.Desktop/Data/AuthStore.cs` (`008_users_roles_audit`), with zero frontend authentication, no WebView2/HTTP session guards yet, and no changes to unrelated modules.
+- **Database Migration & Schema Changes (`008_users_roles_audit` in `AuthStore.cs`):**
+  - Created `users` (`id`, `username` `UNIQUE COLLATE NOCASE`, `display_name`, `password_hash`, nullable `pin_hash`, nullable `recovery_key_hash`, `is_active`, `failed_attempts`, `locked_until_utc`, `last_login_at_utc`, `password_changed_at_utc`, `created_at`, `updated_at`), `roles`, `permissions`, `role_permissions`, `user_roles`, and `audit_events`.
+  - Seeded the 6 Blueprint system roles (`owner` -> `Owner/Admin`, `manager` -> `Manager`, `cashier` -> `Cashier`, `weighing_operator` -> `Weighing operator`, `inventory_clerk` -> `Inventory clerk`, `auditor` -> `Auditor`) plus 22 canonical permissions and `role_permissions` mappings.
+  - Added SQLite triggers `trg_audit_events_no_update` and `trg_audit_events_no_delete` (`BEFORE UPDATE` / `BEFORE DELETE ... RAISE(ABORT, 'AUDIT_EVENTS_APPEND_ONLY')`) so `audit_events` is append-only at the database layer.
+  - Safely added nullable attribution columns when operational tables exist (`sales`, `returns`, `carts`, `purchases`, `stock_movements`: `actor_user_id`, `actor_name`, `approved_by_user_id` / `terminal_id` on `sales`/`returns`; `cash_movements`: `actor_user_id`, `actor_name`; `shifts`: `opened_by_user_id`, `closed_by_user_id`, `variance_approved_by_user_id`), preserving all historical rows with zero data loss.
+- **Files Changed:**
+  - `SmartWeighing/SmartWeighing.Desktop/Data/AuthStore.cs` *(new)*: Implemented portable PBKDF2-SHA256 hashing (`pbkdf2-sha256$<iters>$<saltB64>$<hashB64>` with 16-byte random salt, minimum `310,000` iterations, constant-time `CryptographicOperations.FixedTimeEquals`, zero machine-bound DPAPI secrets), `NeedsOwnerBootstrap`, `BootstrapOwner` (no hardcoded password; returns one-time `GWPOS-` recovery key once while persisting only its PBKDF2-SHA256 hash), `VerifyOwnerRecoveryKey`, `ResetOwnerPasswordWithRecoveryKey` (rotates one-time recovery key on use), `AuthenticateWithPassword`, `VerifyPin`, persistent `failed_attempts`/`locked_until_utc` lockout across DB reopen/restart, `CreateUser`, `SetUserActive`, `SetUserRoles` (blocking deactivation or demotion of the last active `'owner'` with `LAST_OWNER_PROTECTED`), `ResetPassword`, `GetUserPermissions`, `HasPermission`, `ListRoles`, `AppendAuditEvent`, and `ListAuditEvents`.
+  - `SmartWeighing/SmartWeighing.Desktop.Tests/AuthStoreTests.cs` *(new)* & `SmartWeighing/SmartWeighing.Desktop.Tests/Program.cs`: Added and registered 8 focused tests covering empty DB migration `008_users_roles_audit`, existing populated DB migration preserving all operational rows + adding nullable attribution columns, PBKDF2-SHA256 verification and iteration enforcement, persistent lockout across DB reopen + expiry unlock, Owner bootstrap without hardcoded passwords + recovery key verification/rotation, last active Owner protection, 6-role least-privilege resolution + inactive-user permission clearing, and append-only `audit_events` enforcement.
+- **Verification Results (post-final-code-edit):**
+  - `dotnet build IFC-\SmartWeighing\SmartWeighing.Desktop\SmartWeighing.Desktop.csproj -c Release --no-restore`: **PASSED** (`0 Error(s)`, `1 Warning(s)` pre-existing `NU1903`).
+  - `dotnet build IFC-\SmartWeighing\SmartWeighing.Desktop.Tests\SmartWeighing.Desktop.Tests.csproj -c Release --no-restore`: **PASSED** (`0 Error(s)`, `1 Warning(s)` pre-existing `NU1903`).
+  - `SmartWeighing.Desktop.Tests.exe` (sandboxed): `57 passed, 1 failed` (`HttpListener_RoundTripsAndHandlesPortConflictGracefully` failed solely on sandbox socket/port-binding restriction: `The handle is invalid`).
+  - `SmartWeighing.Desktop.Tests.exe` (`BypassSandbox: true`, host): **58 passed, 0 failed** (all 50 existing regression tests + all 8 new `AuthStoreTests`).
+- **Remaining Limitations (By Design for Next Slices):**
+  - **Bridge & HTTP authorization not yet wired (Section 31.2):** `AuthStore` is not yet hooked into `MainWindow`, WebView2 dispatchers, `LocalPurchaseApiServer`, session tokens, or operational attribution population (`actor_user_id` / `approved_by_user_id`).
+  - **Frontend login, bootstrap UI, and user management screens not yet implemented (Section 31.3).**
+  - **Startup wiring note:** When `App`/desktop host wires `AuthStore`, ensure `AuthStore.EnsureSchema()` runs after `ProductStore`, `PurchaseStore`, and `SaleStore` (or invokes `AuthStore.EnsureAttributionColumns`) so attribution columns exist on freshly created operational tables as well as upgraded DBs.
+  - **No live desktop UI verification** applies to this backend-only slice.
+

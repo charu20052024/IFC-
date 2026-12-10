@@ -1140,4 +1140,291 @@ public sealed class LocalPurchaseApiTests : IDisposable
             AssertEqual(movBefore, movAfter, "HTTP/bridge invoice reads never mutate stock");
         }
     }
+
+    public void HttpApi_HeldBillsCrudRepriceConcurrencyAndAtomicCheckout()
+    {
+        var fixedToday = new DateOnly(2026, 12, 9);
+        var (db, products, purchases, sales, server) = CreatePosFixture(fixedToday);
+        using (db)
+        using (server)
+        {
+            var mangoObj = products.Save(new JsonObject
+            {
+                ["nameEn"] = "Mango",
+                ["shortLabel"] = "MANGO",
+                ["category"] = "Fruits",
+                ["sellMode"] = "weight",
+                ["unit"] = "kg",
+                ["sellingPrice"] = 100.0,
+                ["isActive"] = true,
+                ["skuAuto"] = true,
+                ["pluAuto"] = true,
+            });
+            var mangoId = mangoObj["id"]!.GetValue<string>();
+            purchases.PostOpeningStock(new OpeningStockInput(
+                "open-mango", mangoId, 4_000_000L, 5000L, "Opening", "", ""));
+
+            // POST /api/pos/held-bills -> 201
+            var createBody = JsonSerializer.Serialize(new
+            {
+                heldBill = new
+                {
+                    idempotencyKey = "api-hold-1",
+                    customerId = "c1",
+                    customerName = "Meera Nair",
+                    discountPercent = 0,
+                    paymentMethod = "upi",
+                    note = "Lane 2",
+                    lines = new[] { new { productId = mangoId, quantity = 1.5m } },
+                },
+            });
+            var postRes = server.HandleRequest(MakeReq("POST", "/api/pos/held-bills", body: createBody));
+            AssertEqual(201, postRes.StatusCode, "POST /api/pos/held-bills returns 201");
+            string billId;
+            string lineId;
+            using (var cDoc = JsonDocument.Parse(postRes.Body))
+            {
+                var hb = cDoc.RootElement.GetProperty("heldBill");
+                billId = hb.GetProperty("id").GetString()!;
+                lineId = hb.GetProperty("lines")[0].GetProperty("id").GetString()!;
+                AssertEqual("HLD-0001", hb.GetProperty("holdNumber").GetString(), "Hold number HLD-0001 returned");
+                AssertEqual(1L, hb.GetProperty("version").GetInt64(), "Version 1 returned");
+            }
+
+            // Change Mango catalogue price to Rs 120 -> GET reports priceChanged = true, snapshot still Rs 100.
+            mangoObj["sellingPrice"] = 120.0;
+            products.Save(mangoObj);
+
+            var listRes = server.HandleRequest(MakeReq("GET", "/api/pos/held-bills"));
+            AssertEqual(200, listRes.StatusCode, "GET /api/pos/held-bills returns 200");
+            using (var lDoc = JsonDocument.Parse(listRes.Body))
+            {
+                var hb = lDoc.RootElement.GetProperty("heldBills")[0];
+                AssertTrue(hb.GetProperty("hasPriceChanges").GetBoolean(), "List exposes hasPriceChanges=true");
+                AssertEqual(100m, hb.GetProperty("lines")[0].GetProperty("unitPrice").GetDecimal(), "Snapshot stays Rs 100");
+                AssertEqual(120m, hb.GetProperty("lines")[0].GetProperty("currentUnitPrice").GetDecimal(), "Live catalogue Rs 120 surfaced");
+            }
+
+            // PUT reprice with stale version -> 409; valid version -> 200 v2 Rs 120.
+            var stalePutBody = JsonSerializer.Serialize(new
+            {
+                heldBill = new
+                {
+                    id = billId,
+                    expectedVersion = 99,
+                    idempotencyKey = "api-hold-reprice-stale",
+                    customerId = "c1",
+                    customerName = "Meera Nair",
+                    discountPercent = 0,
+                    paymentMethod = "upi",
+                    note = "Lane 2",
+                    repriceToCurrent = true,
+                    lines = new[] { new { productId = mangoId, quantity = 1.5m, sourceCartLineId = lineId } },
+                },
+            });
+            AssertEqual(409, server.HandleRequest(MakeReq("PUT", $"/api/pos/held-bills/{billId}", body: stalePutBody)).StatusCode, "Stale version PUT returns 409");
+
+            var repriceBody = JsonSerializer.Serialize(new
+            {
+                heldBill = new
+                {
+                    id = billId,
+                    expectedVersion = 1,
+                    idempotencyKey = "api-hold-reprice-ok",
+                    customerId = "c1",
+                    customerName = "Meera Nair",
+                    discountPercent = 0,
+                    paymentMethod = "upi",
+                    note = "Repriced",
+                    repriceToCurrent = true,
+                    lines = new[] { new { productId = mangoId, quantity = 1.5m, sourceCartLineId = lineId } },
+                },
+            });
+            var putRes = server.HandleRequest(MakeReq("PUT", $"/api/pos/held-bills/{billId}", body: repriceBody));
+            AssertEqual(200, putRes.StatusCode, "Valid reprice PUT returns 200");
+            using (var pDoc = JsonDocument.Parse(putRes.Body))
+            {
+                var hb = pDoc.RootElement.GetProperty("heldBill");
+                AssertEqual(2L, hb.GetProperty("version").GetInt64(), "Version bumped to 2");
+                AssertEqual(120m, hb.GetProperty("lines")[0].GetProperty("unitPrice").GetDecimal(), "Repriced unitPrice updated to 120");
+                lineId = hb.GetProperty("lines")[0].GetProperty("id").GetString()!;
+            }
+
+            // Atomic checkout via POST /api/pos/checkout with heldBillId + expectedHeldBillVersion=2
+            var checkoutBody = JsonSerializer.Serialize(new
+            {
+                checkout = new
+                {
+                    idempotencyKey = "api-sale-from-hold",
+                    customerId = "c1",
+                    customerName = "Meera Nair",
+                    discountPercent = 0,
+                    paymentMethod = "upi",
+                    receivedAmount = 0,
+                    heldBillId = billId,
+                    expectedHeldBillVersion = 2,
+                    items = new[] { new { productId = mangoId, quantity = 1.5m, sourceCartLineId = lineId } },
+                },
+            });
+            var coRes = server.HandleRequest(MakeReq("POST", "/api/pos/checkout", body: checkoutBody));
+            AssertEqual(201, coRes.StatusCode, "Checkout completing held bill returns 201");
+            using (var coDoc = JsonDocument.Parse(coRes.Body))
+            {
+                AssertEqual(180m, coDoc.RootElement.GetProperty("sale").GetProperty("grandTotal").GetDecimal(), "Repriced Rs 120 * 1.5 = Rs 180");
+            }
+
+            // Double checkout & discard on completed bill must return 409 HELD_BILL_NOT_ACTIVE; missing -> 404
+            AssertEqual(409, server.HandleRequest(MakeReq("POST", $"/api/pos/held-bills/{billId}/discard", body: "{}")).StatusCode, "Discard after completion returns 409");
+            AssertEqual(404, server.HandleRequest(MakeReq("GET", "/api/pos/held-bills/missing-hold")).StatusCode, "Missing held bill returns 404");
+
+            // Dispatcher bridge parity check
+            using var dHoldReq = JsonDocument.Parse(JsonSerializer.Serialize(new
+            {
+                requestId = "dh-1",
+                heldBill = new
+                {
+                    idempotencyKey = "disp-hold-1",
+                    customerId = "walk-in",
+                    customerName = "Walk-in customer",
+                    discountPercent = 0,
+                    paymentMethod = "cash",
+                    note = "Dispatcher bill",
+                    lines = new[] { new { productId = mangoId, quantity = 0.5m } },
+                },
+            }));
+            var dHoldJson = JsonSerializer.Serialize(PosBridgeDispatcher.Dispatch("pos.holdBill", dHoldReq.RootElement, products, sales));
+            using var dHoldDoc = JsonDocument.Parse(dHoldJson);
+            var dId = dHoldDoc.RootElement.GetProperty("heldBill").GetProperty("id").GetString()!;
+
+            using var dListReq = JsonDocument.Parse("{\"requestId\":\"dh-2\"}");
+            var dListJson = JsonSerializer.Serialize(PosBridgeDispatcher.Dispatch("pos.listHeldBills", dListReq.RootElement, products, sales));
+            using var dListDoc = JsonDocument.Parse(dListJson);
+            AssertEqual(1, dListDoc.RootElement.GetProperty("heldBills").GetArrayLength(), "Bridge pos.listHeldBills returns active held bill");
+
+            using var dDiscReq = JsonDocument.Parse(JsonSerializer.Serialize(new { requestId = "dh-3", id = dId, expectedVersion = 1 }));
+            var dDiscJson = JsonSerializer.Serialize(PosBridgeDispatcher.Dispatch("pos.discardHeldBill", dDiscReq.RootElement, products, sales));
+            using var dDiscDoc = JsonDocument.Parse(dDiscJson);
+            AssertEqual("discarded", dDiscDoc.RootElement.GetProperty("heldBill").GetProperty("status").GetString(), "Bridge pos.discardHeldBill discards held bill");
+        }
+    }
+
+    public void HttpApi_ShiftsOpenMovementsCashVsCardTrackingCloseAndBridgeParity()
+    {
+        var fixedToday = new DateOnly(2026, 12, 10);
+        var (db, products, purchases, sales, server) = CreatePosFixture(fixedToday);
+        using (db)
+        using (server)
+        {
+            var beanId = SaveSampleProductId(products, "French Beans", active: true);
+            purchases.PostOpeningStock(new OpeningStockInput("open-beans", beanId, 5_000_000L, 4000L, "Opening", "", ""));
+
+            // GET /api/pos/shifts/active initially null -> 200
+            var initialActive = server.HandleRequest(MakeReq("GET", "/api/pos/shifts/active"));
+            AssertEqual(200, initialActive.StatusCode, "GET /api/pos/shifts/active succeeds");
+            AssertTrue(JsonDocument.Parse(initialActive.Body).RootElement.GetProperty("shift").ValueKind == JsonValueKind.Null, "No active shift initially");
+
+            // POST /api/pos/shifts/open -> 201 (Rs 300 float)
+            var openBody = JsonSerializer.Serialize(new
+            {
+                shift = new
+                {
+                    idempotencyKey = "api-shf-open-1",
+                    openingCash = 300.0m,
+                    openedBy = "Counter 01",
+                    openingNote = "Start",
+                },
+            });
+            var openRes = server.HandleRequest(MakeReq("POST", "/api/pos/shifts/open", body: openBody));
+            AssertEqual(201, openRes.StatusCode, "POST /api/pos/shifts/open returns 201");
+            string shiftId;
+            using (var oDoc = JsonDocument.Parse(openRes.Body))
+            {
+                shiftId = oDoc.RootElement.GetProperty("shift").GetProperty("id").GetString()!;
+                AssertEqual("SHF-0001", oDoc.RootElement.GetProperty("shift").GetProperty("shiftNumber").GetString(), "SHF-0001 opened");
+            }
+
+            // Second open rejected -> 409
+            var dupOpenRes = server.HandleRequest(MakeReq("POST", "/api/pos/shifts/open", body: JsonSerializer.Serialize(new
+            {
+                shift = new { idempotencyKey = "api-shf-open-2", openingCash = 100.0m },
+            })));
+            AssertEqual(409, dupOpenRes.StatusCode, "Duplicate open shift returns 409");
+
+            // Record cash sale (Rs 120) and card sale (Rs 60) through HTTP checkout.
+            server.HandleRequest(MakeReq("POST", "/api/pos/checkout", body: JsonSerializer.Serialize(new
+            {
+                checkout = new
+                {
+                    idempotencyKey = "api-shf-s1",
+                    customerId = "walk-in",
+                    customerName = "Walk-in customer",
+                    discountPercent = 0,
+                    paymentMethod = "cash",
+                    receivedAmount = 200m,
+                    items = new[] { new { productId = beanId, quantity = 2.0m } },
+                },
+            })));
+            server.HandleRequest(MakeReq("POST", "/api/pos/checkout", body: JsonSerializer.Serialize(new
+            {
+                checkout = new
+                {
+                    idempotencyKey = "api-shf-s2",
+                    customerId = "walk-in",
+                    customerName = "Walk-in customer",
+                    discountPercent = 0,
+                    paymentMethod = "card",
+                    receivedAmount = 0m,
+                    items = new[] { new { productId = beanId, quantity = 1.0m } },
+                },
+            })));
+
+            // Cash movement: cash_in Rs 50 -> 201
+            var movRes = server.HandleRequest(MakeReq("POST", $"/api/pos/shifts/{shiftId}/cash-movements", body: JsonSerializer.Serialize(new
+            {
+                movement = new
+                {
+                    idempotencyKey = "api-cmov-1",
+                    shiftId,
+                    movementType = "cash_in",
+                    amount = 50.0m,
+                    reason = "Change coins",
+                },
+            })));
+            AssertEqual(201, movRes.StatusCode, "POST cash movement returns 201");
+            var movVersion = JsonDocument.Parse(movRes.Body).RootElement.GetProperty("shift").GetProperty("version").GetInt64();
+
+            // Close shift with counted cash Rs 480 (expected = 300 + 120 + 50 = 470, discrepancy = +10) -> 200
+            var closeRes = server.HandleRequest(MakeReq("POST", $"/api/pos/shifts/{shiftId}/close", body: JsonSerializer.Serialize(new
+            {
+                close = new
+                {
+                    idempotencyKey = "api-shf-close-1",
+                    shiftId,
+                    expectedVersion = movVersion,
+                    countedCash = 480.0m,
+                    closingNote = "Counted drawer",
+                },
+            })));
+            AssertEqual(200, closeRes.StatusCode, "POST /api/pos/shifts/{id}/close returns 200");
+            using (var clDoc = JsonDocument.Parse(closeRes.Body))
+            {
+                var sh = clDoc.RootElement.GetProperty("shift");
+                AssertEqual(470m, sh.GetProperty("expectedCash").GetDecimal(), "Expected cash = Rs 470 (card sale excluded)");
+                AssertEqual(60m, sh.GetProperty("cardSales").GetDecimal(), "Card sale tracked separately as Rs 60");
+                AssertEqual(10m, sh.GetProperty("discrepancy").GetDecimal(), "Discrepancy = +Rs 10");
+            }
+
+            // Double close -> 409, unknown shift -> 404
+            AssertEqual(409, server.HandleRequest(MakeReq("POST", $"/api/pos/shifts/{shiftId}/close", body: JsonSerializer.Serialize(new
+            {
+                close = new { idempotencyKey = "api-shf-close-2", shiftId, expectedVersion = 1, countedCash = 480m },
+            }))).StatusCode, "Double close returns 409");
+            AssertEqual(404, server.HandleRequest(MakeReq("GET", "/api/pos/shifts/missing-shift")).StatusCode, "Missing shift returns 404");
+
+            // Bridge dispatcher list & get check
+            using var bListReq = JsonDocument.Parse("{\"requestId\":\"bs-1\"}");
+            var bListJson = JsonSerializer.Serialize(PosBridgeDispatcher.Dispatch("pos.listShifts", bListReq.RootElement, products, sales));
+            AssertEqual(1, JsonDocument.Parse(bListJson).RootElement.GetProperty("shifts").GetArrayLength(), "Bridge pos.listShifts returns 1 closed shift");
+        }
+    }
 }

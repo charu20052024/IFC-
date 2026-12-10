@@ -413,7 +413,258 @@ public sealed class LocalPurchaseApiServer : IDisposable
             return PostPosReturn(body, headers);
         }
 
+        if (path == "/api/pos/held-bills")
+        {
+            return method switch
+            {
+                "GET" => ListPosHeldBills(query, headers),
+                "POST" => SavePosHeldBill(body, null, headers),
+                _ => MethodNotAllowed(headers),
+            };
+        }
+
+        const string heldPrefix = "/api/pos/held-bills/";
+        if (path.StartsWith(heldPrefix, StringComparison.Ordinal))
+        {
+            var rest = path[heldPrefix.Length..];
+            if (rest.EndsWith("/discard", StringComparison.Ordinal))
+            {
+                var idPart = Uri.UnescapeDataString(rest[..^"/discard".Length]);
+                if (string.IsNullOrWhiteSpace(idPart) || idPart.Contains('/'))
+                    return JsonError(404, "HELD_BILL_NOT_FOUND", headers);
+                if (method != "POST") return MethodNotAllowed(headers);
+                return DiscardPosHeldBill(idPart, body, headers);
+            }
+
+            var billKey = Uri.UnescapeDataString(rest);
+            if (string.IsNullOrWhiteSpace(billKey) || billKey.Contains('/'))
+                return JsonError(404, "HELD_BILL_NOT_FOUND", headers);
+            return method switch
+            {
+                "GET" => GetPosHeldBill(billKey, headers),
+                "PUT" => SavePosHeldBill(body, billKey, headers),
+                _ => MethodNotAllowed(headers),
+            };
+        }
+
+        if (path == "/api/pos/shifts")
+        {
+            if (method != "GET") return MethodNotAllowed(headers);
+            return ListPosShifts(query, headers);
+        }
+
+        if (path == "/api/pos/shifts/active")
+        {
+            if (method != "GET") return MethodNotAllowed(headers);
+            return GetPosActiveShift(headers);
+        }
+
+        if (path == "/api/pos/shifts/open")
+        {
+            if (method != "POST") return MethodNotAllowed(headers);
+            return OpenPosShift(body, headers);
+        }
+
+        const string shiftPrefix = "/api/pos/shifts/";
+        if (path.StartsWith(shiftPrefix, StringComparison.Ordinal))
+        {
+            var rest = path[shiftPrefix.Length..];
+            if (rest.EndsWith("/cash-movements", StringComparison.Ordinal))
+            {
+                var idPart = Uri.UnescapeDataString(rest[..^"/cash-movements".Length]);
+                if (string.IsNullOrWhiteSpace(idPart) || idPart.Contains('/'))
+                    return JsonError(404, "SHIFT_NOT_FOUND", headers);
+                if (method != "POST") return MethodNotAllowed(headers);
+                return PostPosCashMovement(idPart, body, headers);
+            }
+
+            if (rest.EndsWith("/close", StringComparison.Ordinal))
+            {
+                var idPart = Uri.UnescapeDataString(rest[..^"/close".Length]);
+                if (string.IsNullOrWhiteSpace(idPart) || idPart.Contains('/'))
+                    return JsonError(404, "SHIFT_NOT_FOUND", headers);
+                if (method != "POST") return MethodNotAllowed(headers);
+                return ClosePosShift(idPart, body, headers);
+            }
+
+            var shiftKey = Uri.UnescapeDataString(rest);
+            if (string.IsNullOrWhiteSpace(shiftKey) || shiftKey.Contains('/'))
+                return JsonError(404, "SHIFT_NOT_FOUND", headers);
+            if (method != "GET") return MethodNotAllowed(headers);
+            return GetPosShift(shiftKey, headers);
+        }
+
         return JsonError(404, "NOT_FOUND", headers);
+    }
+
+    private LocalApiResponse ListPosShifts(
+        IReadOnlyDictionary<string, string> query,
+        Dictionary<string, string> headers)
+    {
+        if (_getSales is null)
+            return JsonError(503, "POS_UNAVAILABLE:POS shifts service is not configured.", headers);
+
+        var limit = 50;
+        if (query.TryGetValue("limit", out var rawLim) &&
+            int.TryParse(rawLim, out var parsedLim) &&
+            parsedLim is > 0 and <= 200)
+        {
+            limit = parsedLim;
+        }
+
+        var shifts = _getSales().ListShifts(limit)
+            .Select(PosBridgeDispatcher.ToShiftDto)
+            .ToList();
+        return JsonOk(200, new { shifts }, headers);
+    }
+
+    private LocalApiResponse GetPosActiveShift(Dictionary<string, string> headers)
+    {
+        if (_getSales is null)
+            return JsonError(503, "POS_UNAVAILABLE:POS shifts service is not configured.", headers);
+
+        var active = _getSales().GetActiveShift();
+        return JsonOk(200, new { shift = active is null ? null : PosBridgeDispatcher.ToShiftDto(active) }, headers);
+    }
+
+    private LocalApiResponse GetPosShift(string shiftIdOrNumber, Dictionary<string, string> headers)
+    {
+        if (_getSales is null)
+            return JsonError(503, "POS_UNAVAILABLE:POS shifts service is not configured.", headers);
+
+        var shift = _getSales().GetShift(shiftIdOrNumber);
+        if (shift is null)
+            return JsonError(404, "SHIFT_NOT_FOUND", headers);
+
+        return JsonOk(200, new { shift = PosBridgeDispatcher.ToShiftDto(shift) }, headers);
+    }
+
+    private LocalApiResponse OpenPosShift(string body, Dictionary<string, string> headers)
+    {
+        if (_getSales is null)
+            return JsonError(503, "POS_UNAVAILABLE:POS shifts service is not configured.", headers);
+
+        var root = ParseJsonObject(body);
+        var inputEl = root.TryGetProperty("shift", out var nested) &&
+                      nested.ValueKind == JsonValueKind.Object
+            ? nested
+            : root;
+
+        var parsed = PosBridgeDispatcher.ParseOpenShiftInput(inputEl);
+        var result = _getSales().OpenShift(parsed);
+        return JsonOk(result.AlreadyCommitted ? 200 : 201, PosBridgeDispatcher.ToShiftResultDto(result), headers);
+    }
+
+    private LocalApiResponse PostPosCashMovement(string shiftId, string body, Dictionary<string, string> headers)
+    {
+        if (_getSales is null)
+            return JsonError(503, "POS_UNAVAILABLE:POS shifts service is not configured.", headers);
+
+        var root = ParseJsonObject(body);
+        var inputEl = root.TryGetProperty("movement", out var nested) &&
+                      nested.ValueKind == JsonValueKind.Object
+            ? nested
+            : root;
+
+        var parsed = PosBridgeDispatcher.ParseCashMovementInput(inputEl, shiftId);
+        var result = _getSales().RecordCashMovement(parsed);
+        return JsonOk(result.AlreadyCommitted ? 200 : 201, PosBridgeDispatcher.ToCashMovementResultDto(result), headers);
+    }
+
+    private LocalApiResponse ClosePosShift(string shiftId, string body, Dictionary<string, string> headers)
+    {
+        if (_getSales is null)
+            return JsonError(503, "POS_UNAVAILABLE:POS shifts service is not configured.", headers);
+
+        var root = ParseJsonObject(body);
+        var inputEl = root.TryGetProperty("close", out var nested) &&
+                      nested.ValueKind == JsonValueKind.Object
+            ? nested
+            : root;
+
+        var parsed = PosBridgeDispatcher.ParseCloseShiftInput(inputEl, shiftId);
+        var result = _getSales().CloseShift(parsed);
+        return JsonOk(200, PosBridgeDispatcher.ToShiftResultDto(result), headers);
+    }
+
+    private LocalApiResponse ListPosHeldBills(
+        IReadOnlyDictionary<string, string> query,
+        Dictionary<string, string> headers)
+    {
+        if (_getSales is null)
+            return JsonError(503, "POS_UNAVAILABLE:POS held bills service is not configured.", headers);
+
+        query.TryGetValue("search", out var search);
+        var limit = 50;
+        if (query.TryGetValue("limit", out var rawLim) &&
+            int.TryParse(rawLim, out var parsedLim) &&
+            parsedLim is > 0 and <= 200)
+        {
+            limit = parsedLim;
+        }
+
+        var heldBills = _getSales().ListHeldBills(search, limit)
+            .Select(PosBridgeDispatcher.ToHeldBillDto)
+            .ToList();
+        return JsonOk(200, new { heldBills }, headers);
+    }
+
+    private LocalApiResponse GetPosHeldBill(string heldBillIdOrNumber, Dictionary<string, string> headers)
+    {
+        if (_getSales is null)
+            return JsonError(503, "POS_UNAVAILABLE:POS held bills service is not configured.", headers);
+
+        var bill = _getSales().GetHeldBill(heldBillIdOrNumber);
+        if (bill is null)
+            return JsonError(404, "HELD_BILL_NOT_FOUND", headers);
+
+        return JsonOk(200, new { heldBill = PosBridgeDispatcher.ToHeldBillDto(bill) }, headers);
+    }
+
+    private LocalApiResponse SavePosHeldBill(
+        string body,
+        string? routeIdOverride,
+        Dictionary<string, string> headers)
+    {
+        if (_getSales is null)
+            return JsonError(503, "POS_UNAVAILABLE:POS held bills service is not configured.", headers);
+
+        var root = ParseJsonObject(body);
+        var inputEl = root.TryGetProperty("heldBill", out var nested) &&
+                      nested.ValueKind == JsonValueKind.Object
+            ? nested
+            : root;
+
+        var parsed = PosBridgeDispatcher.ParseHoldBillInput(inputEl, routeIdOverride);
+        var result = _getSales().HoldBill(parsed);
+        var status = result.AlreadyCommitted || routeIdOverride is not null ? 200 : 201;
+        return JsonOk(status, PosBridgeDispatcher.ToHoldBillResultDto(result), headers);
+    }
+
+    private LocalApiResponse DiscardPosHeldBill(
+        string heldBillId,
+        string body,
+        Dictionary<string, string> headers)
+    {
+        if (_getSales is null)
+            return JsonError(503, "POS_UNAVAILABLE:POS held bills service is not configured.", headers);
+
+        long? expectedVersion = null;
+        if (!string.IsNullOrWhiteSpace(body))
+        {
+            var root = ParseJsonObject(body);
+            if (root.TryGetProperty("expectedVersion", out var vEl) &&
+                vEl.ValueKind != JsonValueKind.Null &&
+                vEl.ValueKind != JsonValueKind.Undefined)
+            {
+                if (vEl.ValueKind != JsonValueKind.Number || !vEl.TryGetInt64(out var parsedVer) || parsedVer < 1)
+                    throw new InvalidOperationException("CONFLICT_VERSION:Expected version must be a positive integer");
+                expectedVersion = parsedVer;
+            }
+        }
+
+        var discarded = _getSales().DiscardHeldBill(heldBillId, expectedVersion);
+        return JsonOk(200, new { heldBill = PosBridgeDispatcher.ToHeldBillDto(discarded) }, headers);
     }
 
     private LocalApiResponse ListPosSales(
@@ -985,10 +1236,17 @@ public sealed class LocalPurchaseApiServer : IDisposable
 
     private static int MapDomainErrorStatus(string message)
     {
-        if (message == "RECEIPT_NOT_FOUND" || message == "SALE_NOT_FOUND")
+        if (message == "RECEIPT_NOT_FOUND" ||
+            message == "SALE_NOT_FOUND" ||
+            message == "HELD_BILL_NOT_FOUND" ||
+            message == "SHIFT_NOT_FOUND")
             return 404;
         if (message.StartsWith("INVALID_STATUS:", StringComparison.Ordinal) ||
             message.StartsWith("CONFLICT_REQUEST_ID:", StringComparison.Ordinal) ||
+            message.StartsWith("CONFLICT_VERSION:", StringComparison.Ordinal) ||
+            message.StartsWith("HELD_BILL_NOT_ACTIVE:", StringComparison.Ordinal) ||
+            message.StartsWith("SHIFT_ALREADY_OPEN:", StringComparison.Ordinal) ||
+            message.StartsWith("SHIFT_ALREADY_CLOSED:", StringComparison.Ordinal) ||
             message.StartsWith("INSUFFICIENT_STOCK:", StringComparison.Ordinal) ||
             message.StartsWith("PRODUCT_INACTIVE:", StringComparison.Ordinal) ||
             message.StartsWith("OVER_RETURN:", StringComparison.Ordinal) ||

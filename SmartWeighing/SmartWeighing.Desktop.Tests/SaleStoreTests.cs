@@ -618,6 +618,349 @@ public sealed class SaleStoreTests : IDisposable
         }
     }
 
+    public void HeldBills_PersistAcrossReopenIdempotencyUpdateDiscardAndZeroStockMutation()
+    {
+        string holdId;
+        var tomatoId = string.Empty;
+
+        using (var db1 = new SqliteDatabase(_dbPath))
+        {
+            var products1 = new ProductStore(db1, todayProvider: () => FixedToday);
+            var purchases1 = new PurchaseStore(db1);
+            var sales1 = new SaleStore(db1, todayProvider: () => FixedToday);
+
+            tomatoId = CreateProduct(products1, "Tomato", sellingPrice: 60m);
+            SeedStockLot(purchases1, "hld-open-1", tomatoId, 5.0m, 30m);
+
+            var holdReq = new HoldBillInput(
+                IdempotencyKey: "hold-key-1",
+                CustomerId: "c1",
+                CustomerName: "Priya Sharma",
+                DiscountPercentBps: 500,
+                PaymentMethod: "upi",
+                Note: "Counter queue 1",
+                Lines: [new HeldBillLineInput(tomatoId, 2_000_000L)]);
+
+            var created = sales1.HoldBill(holdReq);
+            AssertTrue(!created.AlreadyCommitted, "First HoldBill creates new held cart");
+            AssertEqual("HLD-0001", created.HeldBill.HoldNumber, "Hold number HLD-0001 generated");
+            AssertEqual(1L, created.HeldBill.Version, "Initial version is 1");
+            AssertEqual("held", created.HeldBill.Status, "Status is held");
+            holdId = created.HeldBill.Id;
+
+            // Duplicate idempotency retry returns exact held bill cleanly.
+            var retry = sales1.HoldBill(holdReq);
+            AssertTrue(retry.AlreadyCommitted, "Idempotent retry returns AlreadyCommitted=true");
+            AssertEqual(holdId, retry.HeldBill.Id, "Same held bill ID on retry");
+            AssertThrowsCode(() => sales1.HoldBill(holdReq with { Note = "Different note" }), "CONFLICT_REQUEST_ID:");
+
+            // Hold never writes sales or stock_movements.
+            AssertEqual(5.0m, products1.Get(tomatoId)!["sellableStock"]!.GetValue<decimal>(), "Hold does not reserve or deduct stock");
+            AssertEqual(0, db1.Read(c =>
+            {
+                using var cmd = c.CreateCommand();
+                cmd.CommandText = "SELECT COUNT(*) FROM sales;";
+                return Convert.ToInt32(cmd.ExecuteScalar());
+            }), "Hold writes 0 sales rows");
+        }
+
+        // Reopen database from disk to verify persistence across restarts, update, and discard.
+        using (var db2 = new SqliteDatabase(_dbPath))
+        {
+            var products2 = new ProductStore(db2, todayProvider: () => FixedToday);
+            var sales2 = new SaleStore(db2, todayProvider: () => FixedToday);
+
+            var listed = sales2.ListHeldBills();
+            AssertEqual(1, listed.Count, "Held bill survives DB reopen");
+            AssertEqual("HLD-0001", listed[0].HoldNumber, "Recovered HLD-0001 after reopen");
+
+            // Update existing held bill with matching ExpectedVersion.
+            var updated = sales2.HoldBill(new HoldBillInput(
+                IdempotencyKey: "hold-upd-1",
+                CustomerId: "c1",
+                CustomerName: "Priya Sharma",
+                DiscountPercentBps: 1000,
+                PaymentMethod: "cash",
+                Note: "Updated qty",
+                Lines: [new HeldBillLineInput(tomatoId, 3_000_000L, listed[0].Lines[0].Id)],
+                Id: holdId,
+                ExpectedVersion: 1));
+            AssertEqual(2L, updated.HeldBill.Version, "Version increments to 2 on update");
+            AssertEqual(3.0m, (decimal)updated.HeldBill.Lines[0].QuantityMicros / PurchaseStore.QtyMicrosPerUnit, "Updated line quantity persisted");
+
+            // Stale version update rejected without mutating v2.
+            AssertThrowsCode(() => sales2.HoldBill(new HoldBillInput(
+                IdempotencyKey: "hold-stale-1",
+                CustomerId: "c1",
+                CustomerName: "Priya Sharma",
+                DiscountPercentBps: 0,
+                PaymentMethod: "cash",
+                Note: "Stale",
+                Lines: [new HeldBillLineInput(tomatoId, 1_000_000L)],
+                Id: holdId,
+                ExpectedVersion: 1)), "CONFLICT_VERSION:");
+
+            // Stale version discard rejected, matching version discards cleanly with zero stock change.
+            AssertThrowsCode(() => sales2.DiscardHeldBill(holdId, expectedVersion: 1), "CONFLICT_VERSION:");
+            var discarded = sales2.DiscardHeldBill(holdId, expectedVersion: 2);
+            AssertEqual("discarded", discarded.Status, "Discard sets status=discarded");
+            AssertEqual(0, sales2.ListHeldBills().Count, "Discarded bill leaves active held list");
+            AssertEqual(5.0m, products2.Get(tomatoId)!["sellableStock"]!.GetValue<decimal>(), "Discard leaves stock untouched");
+        }
+    }
+
+    public void HeldBills_PreservesPriceSnapshotSupportsExplicitRepriceAndPreventsConcurrentOrDoubleCheckout()
+    {
+        var (db, products, purchases, sales) = CreateFixture();
+        using (db)
+        {
+            var tomatoId = CreateProduct(products, "Tomato", sellingPrice: 60m);
+            SeedStockLot(purchases, "snap-lot-1", tomatoId, 5.0m, 30m);
+
+            var billA = sales.HoldBill(new HoldBillInput(
+                IdempotencyKey: "snap-h1",
+                CustomerId: "walk-in",
+                CustomerName: "Walk-in customer",
+                DiscountPercentBps: 0,
+                PaymentMethod: "cash",
+                Note: "Snapshot A",
+                Lines: [new HeldBillLineInput(tomatoId, 2_000_000L)])).HeldBill;
+
+            var billB = sales.HoldBill(new HoldBillInput(
+                IdempotencyKey: "snap-h2",
+                CustomerId: "walk-in",
+                CustomerName: "Walk-in customer",
+                DiscountPercentBps: 0,
+                PaymentMethod: "upi",
+                Note: "Snapshot B (reprice later)",
+                Lines: [new HeldBillLineInput(tomatoId, 1_000_000L)])).HeldBill;
+
+            // Change Tomato catalogue sellingPrice from Rs 60 to Rs 85 after both bills are held.
+            var existingProd = products.Get(tomatoId)!;
+            existingProd["sellingPrice"] = 85m;
+            products.Save(existingProd);
+
+            // Resume Bill A: status stays 'held', snapshot Rs 60 preserved while current price Rs 85 flagged.
+            var resumedA = sales.GetHeldBill(billA.Id)!;
+            AssertEqual("held", resumedA.Status, "GetHeldBill keeps status='held'");
+            AssertTrue(resumedA.HasPriceChanges, "Flags HasPriceChanges=true when catalogue changed");
+            AssertEqual(6000L, resumedA.Lines[0].UnitPricePaise, "Preserves original Rs 60 snapshot");
+            AssertEqual(8500L, resumedA.Lines[0].CurrentUnitPricePaise, "Exposes current Rs 85 catalogue price");
+
+            // Editing Bill A WITHOUT RepriceToCurrent preserves Rs 60 snapshot (never silently reprices!).
+            var editedA = sales.HoldBill(new HoldBillInput(
+                IdempotencyKey: "snap-h1-edit",
+                CustomerId: "walk-in",
+                CustomerName: "Walk-in customer",
+                DiscountPercentBps: 0,
+                PaymentMethod: "cash",
+                Note: "Keep original rate",
+                Lines: [new HeldBillLineInput(tomatoId, 2_000_000L, resumedA.Lines[0].Id)],
+                Id: billA.Id,
+                ExpectedVersion: 1,
+                RepriceToCurrent: false)).HeldBill;
+            AssertEqual(6000L, editedA.Lines[0].UnitPricePaise, "Non-reprice update keeps Rs 60 snapshot");
+
+            // Checking out Bill A with ExpectedHeldBillVersion=2 honors Rs 60/kg -> Rs 120 grand total and completes Bill A atomically.
+            var saleA = sales.FinalizeSale(new FinalizeSaleInput(
+                IdempotencyKey: "sale-from-a",
+                CustomerId: "walk-in",
+                CustomerName: "Walk-in customer",
+                DiscountPercentBps: 0,
+                PaymentMethod: "cash",
+                ReceivedPaise: 15000L,
+                Items: [new PosCheckoutLineInput(tomatoId, 2_000_000L, editedA.Lines[0].Id)],
+                HeldBillId: billA.Id,
+                ExpectedHeldBillVersion: 2));
+            AssertEqual(12000L, saleA.Sale.GrandTotalPaise, "Held snapshot Rs 60 honored at checkout without silent reprice");
+
+            var completedA = sales.GetHeldBill(billA.Id)!;
+            AssertEqual("completed", completedA.Status, "Bill A transitioned atomically to completed");
+            AssertEqual(saleA.Sale.Id, completedA.ConvertedSaleId, "ConvertedSaleId linked to sale");
+
+            // Double checkout from a second window (different idempotency key) must fail safely.
+            AssertThrowsCode(() => sales.FinalizeSale(new FinalizeSaleInput(
+                IdempotencyKey: "sale-from-a-second-window",
+                CustomerId: "walk-in",
+                CustomerName: "Walk-in customer",
+                DiscountPercentBps: 0,
+                PaymentMethod: "cash",
+                ReceivedPaise: 15000L,
+                Items: [new PosCheckoutLineInput(tomatoId, 2_000_000L, editedA.Lines[0].Id)],
+                HeldBillId: billA.Id,
+                ExpectedHeldBillVersion: 2)), "HELD_BILL_NOT_ACTIVE:");
+
+            // Exact idempotency retry succeeds without double deduction.
+            var retryA = sales.FinalizeSale(new FinalizeSaleInput(
+                IdempotencyKey: "sale-from-a",
+                CustomerId: "walk-in",
+                CustomerName: "Walk-in customer",
+                DiscountPercentBps: 0,
+                PaymentMethod: "cash",
+                ReceivedPaise: 15000L,
+                Items: [new PosCheckoutLineInput(tomatoId, 2_000_000L, editedA.Lines[0].Id)],
+                HeldBillId: billA.Id,
+                ExpectedHeldBillVersion: 2));
+            AssertTrue(retryA.AlreadyCommitted, "Exact retry returns AlreadyCommitted=true");
+            AssertEqual(3.0m, products.Get(tomatoId)!["sellableStock"]!.GetValue<decimal>(), "Stock deducted once (5 - 2 = 3)");
+
+            // Explicit reprice on Bill B updates snapshot to Rs 85 and rejects stale version checkout.
+            var repricedB = sales.HoldBill(new HoldBillInput(
+                IdempotencyKey: "snap-h2-reprice",
+                CustomerId: "walk-in",
+                CustomerName: "Walk-in customer",
+                DiscountPercentBps: 0,
+                PaymentMethod: "upi",
+                Note: "Explicitly repriced",
+                Lines: [new HeldBillLineInput(tomatoId, 1_000_000L, billB.Lines[0].Id)],
+                Id: billB.Id,
+                ExpectedVersion: 1,
+                RepriceToCurrent: true)).HeldBill;
+            AssertEqual(8500L, repricedB.Lines[0].UnitPricePaise, "Explicit reprice records Rs 85 snapshot");
+            AssertTrue(!repricedB.HasPriceChanges, "PriceChanged flag clears after reprice");
+            AssertEqual(2L, repricedB.Version, "Version increments to 2 on reprice");
+
+            // Stale window still holding v1 cannot check out Bill B.
+            AssertThrowsCode(() => sales.FinalizeSale(new FinalizeSaleInput(
+                IdempotencyKey: "sale-b-stale-win",
+                CustomerId: "walk-in",
+                CustomerName: "Walk-in customer",
+                DiscountPercentBps: 0,
+                PaymentMethod: "upi",
+                ReceivedPaise: 0,
+                Items: [new PosCheckoutLineInput(tomatoId, 1_000_000L, billB.Lines[0].Id)],
+                HeldBillId: billB.Id,
+                ExpectedHeldBillVersion: 1)), "CONFLICT_VERSION:");
+
+            // Deplete stock so Bill C held for 4 kg becomes insufficient -> GetHeldBill warns and FinalizeSale rolls back keeping bill held.
+            var billC = sales.HoldBill(new HoldBillInput(
+                IdempotencyKey: "snap-h3",
+                CustomerId: "walk-in",
+                CustomerName: "Walk-in customer",
+                DiscountPercentBps: 0,
+                PaymentMethod: "upi",
+                Note: "4 kg bill",
+                Lines: [new HeldBillLineInput(tomatoId, 3_500_000L)])).HeldBill; // 3.5 kg when only 3.0 kg available
+            AssertTrue(billC.HasStockIssues && billC.Lines[0].StockInsufficient, "Held bill flags insufficient sellable stock");
+
+            AssertThrowsCode(() => sales.FinalizeSale(new FinalizeSaleInput(
+                IdempotencyKey: "sale-c-over",
+                CustomerId: "walk-in",
+                CustomerName: "Walk-in customer",
+                DiscountPercentBps: 0,
+                PaymentMethod: "upi",
+                ReceivedPaise: 0,
+                Items: [new PosCheckoutLineInput(tomatoId, 3_500_000L, billC.Lines[0].Id)],
+                HeldBillId: billC.Id,
+                ExpectedHeldBillVersion: 1)), "INSUFFICIENT_STOCK:");
+
+            AssertEqual("held", sales.GetHeldBill(billC.Id)!.Status, "Failed checkout rolls back leaving Bill C 'held'");
+            AssertEqual(3.0m, products.Get(tomatoId)!["sellableStock"]!.GetValue<decimal>(), "Stock unchanged after failed checkout");
+        }
+    }
+
+    public void Shifts_TracksCashAndNonCashSalesRefundsMovementsReconciliationDiscrepanciesAndReopenPersistence()
+    {
+        string tomatoId;
+        string shift1Id;
+
+        using (var db1 = new SqliteDatabase(_dbPath))
+        {
+            var products1 = new ProductStore(db1, todayProvider: () => FixedToday);
+            var purchases1 = new PurchaseStore(db1);
+            var sales1 = new SaleStore(db1, todayProvider: () => FixedToday);
+
+            tomatoId = CreateProduct(products1, "Tomato", sellingPrice: 100m);
+            SeedStockLot(purchases1, "shf-open-stock", tomatoId, 10.0m, 40m);
+
+            // Open Shift 1 with Rs 500.00 float.
+            var openReq = new OpenShiftInput("shf-open-1", 50_000L, "Asha", "Morning float");
+            var opened = sales1.OpenShift(openReq);
+            AssertTrue(!opened.AlreadyCommitted, "First open commits SHF-0001");
+            AssertEqual("SHF-0001", opened.Shift.ShiftNumber, "First shift number is SHF-0001");
+            AssertEqual(50_000L, opened.Shift.ExpectedCashPaise, "Initial expected cash equals opening cash");
+            shift1Id = opened.Shift.Id;
+
+            // Duplicate idempotency retry succeeds without creating a second shift.
+            var openRetry = sales1.OpenShift(openReq);
+            AssertTrue(openRetry.AlreadyCommitted, "OpenShift retry is idempotent");
+            AssertThrowsCode(() => sales1.OpenShift(openReq with { OpeningCashPaise = 60_000L }), "CONFLICT_REQUEST_ID:");
+
+            // Conflicting second open shift rejected while SHF-0001 is open.
+            AssertThrowsCode(() => sales1.OpenShift(new OpenShiftInput("shf-open-conflict", 10_000L)), "SHIFT_ALREADY_OPEN:");
+
+            // Record cash sale (Rs 200), UPI sale (Rs 150), Card sale (Rs 100).
+            var cashSale = sales1.FinalizeSale(new FinalizeSaleInput(
+                "shf-s-cash", "walk-in", "Walk-in", 0, "cash", 50_000L,
+                [new PosCheckoutLineInput(tomatoId, 2_000_000L)])).Sale;
+            var upiSale = sales1.FinalizeSale(new FinalizeSaleInput(
+                "shf-s-upi", "walk-in", "Walk-in", 0, "upi", 0,
+                [new PosCheckoutLineInput(tomatoId, 1_500_000L)])).Sale;
+            _ = sales1.FinalizeSale(new FinalizeSaleInput(
+                "shf-s-card", "walk-in", "Walk-in", 0, "card", 0,
+                [new PosCheckoutLineInput(tomatoId, 1_000_000L)])).Sale;
+
+            // Cash refund Rs 50 + UPI refund Rs 50 -> only cash refund reduces expected drawer cash.
+            sales1.PostReturn(new PostSaleReturnInput(
+                "shf-ret-cash", cashSale.Id, "cash",
+                [new SaleReturnLineInput(cashSale.Lines[0].Id, 500_000L, "resellable", "Cash return")]));
+            sales1.PostReturn(new PostSaleReturnInput(
+                "shf-ret-upi", upiSale.Id, "upi",
+                [new SaleReturnLineInput(upiSale.Lines[0].Id, 500_000L, "damaged", "UPI return")]));
+
+            // Cash-in +Rs 100, Cash-out -Rs 40 (with idempotency retry check).
+            var cinReq = new CashMovementInput("cmov-in-1", shift1Id, "cash_in", 10_000L, "Extra change notes");
+            var cin = sales1.RecordCashMovement(cinReq);
+            AssertTrue(!cin.AlreadyCommitted, "Cash in records");
+            AssertTrue(sales1.RecordCashMovement(cinReq).AlreadyCommitted, "Cash in retry idempotent");
+            sales1.RecordCashMovement(new CashMovementInput("cmov-out-1", shift1Id, "cash_out", 4_000L, "Tea petty cash"));
+
+            var liveShift = sales1.GetActiveShift()!;
+            // Expected cash = 500 + 200 (cash sale) + 100 (cash in) - 50 (cash refund) - 40 (cash out) = Rs 710.00 (71000 paise).
+            AssertEqual(20_000L, liveShift.CashSalesPaise, "Cash sales = Rs 200");
+            AssertEqual(15_000L, liveShift.UpiSalesPaise, "UPI sales = Rs 150 tracked separately");
+            AssertEqual(10_000L, liveShift.CardSalesPaise, "Card sales = Rs 100 tracked separately");
+            AssertEqual(5_000L, liveShift.CashRefundsPaise, "Cash refund = Rs 50");
+            AssertEqual(5_000L, liveShift.UpiRefundsPaise, "UPI refund = Rs 50 excluded from drawer");
+            AssertEqual(10_000L, liveShift.CashInPaise, "Cash in = Rs 100");
+            AssertEqual(4_000L, liveShift.CashOutPaise, "Cash out = Rs 40");
+            AssertEqual(71_000L, liveShift.ExpectedCashPaise, "Expected cash excludes UPI/Card and reflects all cash movements");
+
+            // Stale version close rejected without closing.
+            AssertThrowsCode(() => sales1.CloseShift(new CloseShiftInput("shf-close-stale", shift1Id, 71_000L, ExpectedVersion: 1)), "CONFLICT_VERSION:");
+
+            // Close with negative discrepancy (short Rs 15 -> counted Rs 695.00, discrepancy = -1500 paise).
+            var closeReq = new CloseShiftInput("shf-close-1", shift1Id, 69_500L, ExpectedVersion: liveShift.Version, ClosingNote: "Short Rs 15");
+            var closed = sales1.CloseShift(closeReq);
+            AssertEqual("closed", closed.Shift.Status, "Shift 1 closed");
+            AssertEqual(71_000L, closed.Shift.ExpectedCashPaise, "Preserved expected cash = Rs 710");
+            AssertEqual(69_500L, closed.Shift.CountedCashPaise, "Preserved counted cash = Rs 695");
+            AssertEqual(-1_500L, closed.Shift.DiscrepancyPaise, "Negative discrepancy = -Rs 15");
+
+            // Close retry is idempotent; second close with new key fails SHIFT_ALREADY_CLOSED; movement on closed fails.
+            AssertTrue(sales1.CloseShift(closeReq).AlreadyCommitted, "Exact close retry returns AlreadyCommitted");
+            AssertThrowsCode(() => sales1.CloseShift(new CloseShiftInput("shf-close-2", shift1Id, 69_500L)), "SHIFT_ALREADY_CLOSED:");
+            AssertThrowsCode(() => sales1.RecordCashMovement(new CashMovementInput("cmov-after-close", shift1Id, "cash_in", 1_000L, "Late")), "SHIFT_ALREADY_CLOSED:");
+        }
+
+        // Reopen database from disk -> verify SHF-0001 persisted, open SHF-0002 with positive discrepancy (+Rs 25).
+        using (var db2 = new SqliteDatabase(_dbPath))
+        {
+            var sales2 = new SaleStore(db2, todayProvider: () => FixedToday);
+            AssertTrue(sales2.GetActiveShift() is null, "No active shift after reopen");
+
+            var shift2 = sales2.OpenShift(new OpenShiftInput("shf-open-2", 20_000L, "Bala", "Evening")).Shift;
+            var closed2 = sales2.CloseShift(new CloseShiftInput("shf-close-s2", shift2.Id, 22_500L, ExpectedVersion: shift2.Version, ClosingNote: "Over Rs 25")).Shift;
+            AssertEqual(2_500L, closed2.DiscrepancyPaise, "Positive discrepancy = +Rs 25");
+
+            var history = sales2.ListShifts();
+            AssertEqual(2, history.Count, "Both shifts persisted across DB reopen");
+            AssertEqual("SHF-0002", history[0].ShiftNumber, "Newest closed shift first");
+            AssertEqual("SHF-0001", history[1].ShiftNumber, "First shift history retained");
+            AssertEqual(-1_500L, history[1].DiscrepancyPaise, "Preserved Shift 1 discrepancy after reopen");
+        }
+    }
+
     private static void AssertThrowsCode(Action act, string expectedPrefix)
     {
         try

@@ -3,14 +3,19 @@
    One-page current bill: items, totals, payment, checkout.
    ========================================================================== */
 
-import { Button, Input, Select } from '../../design-system/components'
+import { Badge, Button, Input, Select } from '../../design-system/components'
 import { formatCurrency } from '../formatCurrency'
+import type { HeldBillPriceDiff } from '../services/heldBillsService'
 import type { Product } from './productTypes'
 
 export interface CartItem {
   lineId: string
   productId: string
   weightKg: number
+  heldLineId?: string
+  heldUnitPrice?: number
+  heldPricingBaseQty?: number
+  heldSellMode?: 'weight' | 'count' | 'prepack'
 }
 
 export interface CustomerOption {
@@ -40,14 +45,35 @@ export interface BillingPanelProps {
   grandTotal: number
   hostUnavailable?: boolean
   stockErrorsByProduct?: Record<string, string>
+  activeHoldNumber?: string | null
+  activeHoldVersion?: number | null
+  heldCount?: number
+  holdNote?: string
+  onHoldNoteChange?: (note: string) => void
+  onHoldBill?: () => void
+  onOpenHeldBills?: () => void
+  holdSubmitting?: boolean
+  holdError?: string | null
+  priceDiffs?: readonly HeldBillPriceDiff[]
+  onRepriceToCurrent?: () => void
+  repriceSubmitting?: boolean
 }
 
-const lineAmount = (product: Product, weightKg: number): number => {
+const getEffectiveUnitRate = (product: Product, item: CartItem): number =>
+  item.heldUnitPrice ?? product.price
+
+const getEffectivePricingBase = (product: Product, item: CartItem): number =>
+  item.heldPricingBaseQty ?? product.pricingBaseQty ?? 1
+
+const lineAmount = (product: Product, item: CartItem): number => {
+  const effectivePrice = getEffectiveUnitRate(product, item)
+  const effectiveBase = getEffectivePricingBase(product, item)
+  const effectiveMode = item.heldSellMode ?? product.sellMode
   const unitPrice =
-    product.sellMode !== 'prepack' && product.pricingBaseQty && product.pricingBaseQty > 0
-      ? product.price / product.pricingBaseQty
-      : product.price
-  return Math.round((unitPrice * weightKg + Number.EPSILON) * 100) / 100
+    effectiveMode !== 'prepack' && effectiveBase > 0
+      ? effectivePrice / effectiveBase
+      : effectivePrice
+  return Math.round((unitPrice * item.weightKg + Number.EPSILON) * 100) / 100
 }
 
 const BillingPanel = ({
@@ -70,13 +96,32 @@ const BillingPanel = ({
   grandTotal,
   hostUnavailable = false,
   stockErrorsByProduct = {},
+  activeHoldNumber = null,
+  activeHoldVersion = null,
+  heldCount = 0,
+  holdNote = '',
+  onHoldNoteChange,
+  onHoldBill,
+  onOpenHeldBills,
+  holdSubmitting = false,
+  holdError = null,
+  priceDiffs = [],
+  onRepriceToCurrent,
+  repriceSubmitting = false,
 }: BillingPanelProps) => {
   const hasStockError = Object.keys(stockErrorsByProduct).length > 0
   return (
     <section className="billing-panel" aria-label="Current bill">
       <div className="billing-panel__header">
         <div className="billing-panel__header-text">
-          <h2 className="billing-panel__title">Current bill</h2>
+          <div className="billing-panel__title-row">
+            <h2 className="billing-panel__title">Current bill</h2>
+            {activeHoldNumber && (
+              <Badge variant="primary">
+                {activeHoldNumber} · v{activeHoldVersion ?? 1}
+              </Badge>
+            )}
+          </div>
           <p
             className={`billing-panel__bill-info ${
               cart.length > 0 ? 'billing-panel__bill-info--active' : ''
@@ -88,15 +133,76 @@ const BillingPanel = ({
             {cart.length} {cart.length === 1 ? 'item' : 'items'}
           </p>
         </div>
-        <Button
-          variant="ghost"
-          size="sm"
-          disabled={cart.length === 0}
-          onClick={onClearBill}
-        >
-          Clear
-        </Button>
+        <div className="billing-panel__header-actions">
+          {onOpenHeldBills && (
+            <Button
+              type="button"
+              variant="secondary"
+              size="sm"
+              onClick={onOpenHeldBills}
+            >
+              Held bills ({heldCount})
+            </Button>
+          )}
+          {onHoldBill && (
+            <Button
+              type="button"
+              variant="secondary"
+              size="sm"
+              disabled={cart.length === 0 || hostUnavailable || holdSubmitting}
+              onClick={onHoldBill}
+            >
+              {holdSubmitting
+                ? 'Holding…'
+                : activeHoldNumber
+                  ? `Update ${activeHoldNumber}`
+                  : 'Hold bill'}
+            </Button>
+          )}
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            disabled={cart.length === 0 && !activeHoldNumber}
+            onClick={onClearBill}
+          >
+            Clear
+          </Button>
+        </div>
       </div>
+
+      {holdError && (
+        <div className="billing-panel__alert billing-panel__alert--error" role="alert">
+          {holdError}
+        </div>
+      )}
+
+      {priceDiffs.length > 0 && (
+        <div className="billing-panel__alert billing-panel__alert--warn" role="alert">
+          <div className="billing-panel__alert-text">
+            <strong>Catalogue prices changed while held.</strong> Using held snapshot
+            rates:{' '}
+            {priceDiffs
+              .map(
+                (d) =>
+                  `${d.productName} (held ${formatCurrency(d.heldUnitPrice)} vs now ${formatCurrency(d.currentUnitPrice)})`
+              )
+              .join(', ')}
+            .
+          </div>
+          {onRepriceToCurrent && (
+            <Button
+              type="button"
+              variant="secondary"
+              size="sm"
+              disabled={hostUnavailable || repriceSubmitting}
+              onClick={onRepriceToCurrent}
+            >
+              {repriceSubmitting ? 'Repricing…' : 'Reprice to current price'}
+            </Button>
+          )}
+        </div>
+      )}
 
       <div className="billing-panel__list">
         {cart.length === 0 ? (
@@ -149,7 +255,11 @@ const BillingPanel = ({
                   </li>
                 )
               }
-              const amount = lineAmount(product, item.weightKg)
+              const amount = lineAmount(product, item)
+              const effectiveRate = getEffectiveUnitRate(product, item)
+              const rateChanged =
+                item.heldUnitPrice !== undefined &&
+                Math.round(item.heldUnitPrice * 100) !== Math.round(product.price * 100)
               const lineStockError = stockErrorsByProduct[product.id]
               const sellable = product.sellableStock ?? product.currentStock ?? 0
               return (
@@ -157,7 +267,7 @@ const BillingPanel = ({
                   <div className="bill-row__main">
                     <span className="bill-row__name">{product.name}</span>
                     <span className="bill-row__rate">
-                      {formatCurrency(product.price)}/{product.unit}
+                      {formatCurrency(effectiveRate)}/{product.unit}
                     </span>
                     <span className="bill-row__amount">
                       {formatCurrency(amount)}
@@ -208,6 +318,12 @@ const BillingPanel = ({
                       Sellable: {sellable.toFixed(3)} {product.unit}
                     </span>
                   </div>
+                  {rateChanged && (
+                    <p className="bill-row__price-diff">
+                      Held snapshot {formatCurrency(item.heldUnitPrice!)}/{product.unit} · Catalogue now{' '}
+                      {formatCurrency(product.price)}/{product.unit}
+                    </p>
+                  )}
                   {lineStockError && (
                     <p className="bill-row__stock-error" role="alert">
                       {lineStockError}
@@ -279,6 +395,17 @@ const BillingPanel = ({
               />
             </label>
           </div>
+          {onHoldNoteChange && (
+            <Input
+              label="Hold note (optional)"
+              placeholder="Counter note or customer reference…"
+              value={holdNote}
+              disabled={hostUnavailable}
+              onChange={(e: React.ChangeEvent<HTMLInputElement>) =>
+                onHoldNoteChange(e.target.value)
+              }
+            />
+          )}
 
           <fieldset className="payment-method">
             <legend className="payment-method__label">Payment</legend>

@@ -26,6 +26,7 @@ export type PosStorageMode = 'desktop-webview' | 'browser-http' | 'desktop-unava
 export interface PosCheckoutLineRequest {
   productId: string
   quantity: number
+  sourceCartLineId?: string
 }
 
 export interface PosCheckoutRequest {
@@ -36,6 +37,8 @@ export interface PosCheckoutRequest {
   paymentMethod: PaymentMethod
   receivedAmount: number
   items: PosCheckoutLineRequest[]
+  heldBillId?: string
+  expectedHeldBillVersion?: number
 }
 
 export interface PosSaleLineDto {
@@ -277,6 +280,9 @@ export function formatPosBridgeError(rawMessage: string): string {
       code === 'INSUFFICIENT_STOCK' ||
       code === 'PRODUCT_INACTIVE' ||
       code === 'CONFLICT_REQUEST_ID' ||
+      code === 'CONFLICT_VERSION' ||
+      code === 'HELD_BILL_NOT_ACTIVE' ||
+      code === 'HELD_BILL_NOT_FOUND' ||
       code === 'PAYMENT_MISMATCH' ||
       code === 'INVALID_QUANTITY' ||
       code === 'INVALID_DISCOUNT' ||

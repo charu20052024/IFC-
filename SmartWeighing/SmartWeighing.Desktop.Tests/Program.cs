@@ -33,6 +33,9 @@ var tests = new (string Name, Action Run)[]
     (nameof(SaleStoreTests.PostReturn_SpoiledDamagedExpiredRecordWasteWithoutStockIncrease_AndBlocksResellableExpiredLot), () => RunSale(t => t.PostReturn_SpoiledDamagedExpiredRecordWasteWithoutStockIncrease_AndBlocksResellableExpiredLot())),
     (nameof(SaleStoreTests.PostReturn_EnforcesIdempotencyConflictRollbackAndValidation), () => RunSale(t => t.PostReturn_EnforcesIdempotencyConflictRollbackAndValidation())),
     (nameof(SaleStoreTests.ListSalesAndGetContext_FilterBySearchDatePaymentAndReturnCompleteSnapshotWithoutStockMutation), () => RunSale(t => t.ListSalesAndGetContext_FilterBySearchDatePaymentAndReturnCompleteSnapshotWithoutStockMutation())),
+    (nameof(SaleStoreTests.HeldBills_PersistAcrossReopenIdempotencyUpdateDiscardAndZeroStockMutation), () => RunSale(t => t.HeldBills_PersistAcrossReopenIdempotencyUpdateDiscardAndZeroStockMutation())),
+    (nameof(SaleStoreTests.HeldBills_PreservesPriceSnapshotSupportsExplicitRepriceAndPreventsConcurrentOrDoubleCheckout), () => RunSale(t => t.HeldBills_PreservesPriceSnapshotSupportsExplicitRepriceAndPreventsConcurrentOrDoubleCheckout())),
+    (nameof(SaleStoreTests.Shifts_TracksCashAndNonCashSalesRefundsMovementsReconciliationDiscrepanciesAndReopenPersistence), () => RunSale(t => t.Shifts_TracksCashAndNonCashSalesRefundsMovementsReconciliationDiscrepanciesAndReopenPersistence())),
     (nameof(WebViewMessageParserTests.TryParse_AcceptsStringifiedJsonFromWebviewTs), () => new WebViewMessageParserTests().TryParse_AcceptsStringifiedJsonFromWebviewTs()),
     (nameof(WebViewMessageParserTests.TryParse_AcceptsObjectFormAndCaseInsensitiveKeys), () => new WebViewMessageParserTests().TryParse_AcceptsObjectFormAndCaseInsensitiveKeys()),
     (nameof(WebViewMessageParserTests.TryParse_RejectsMissingOrInvalidType_WhilePreservingRequestId), () => new WebViewMessageParserTests().TryParse_RejectsMissingOrInvalidType_WhilePreservingRequestId()),
@@ -47,6 +50,16 @@ var tests = new (string Name, Action Run)[]
     (nameof(LocalPurchaseApiTests.HttpApi_InventoryBalancesWastageAndAdjustmentsUpdateStocksSafely), () => RunApi(t => t.HttpApi_InventoryBalancesWastageAndAdjustmentsUpdateStocksSafely())),
     (nameof(LocalPurchaseApiTests.HttpApi_PosSalesReturnsListContextPostRetryConflictAndErrors), () => RunApi(t => t.HttpApi_PosSalesReturnsListContextPostRetryConflictAndErrors())),
     (nameof(LocalPurchaseApiTests.HttpApi_OrdersFiltersStatusDetailAndBridgeParity_DoNotMutateStock), () => RunApi(t => t.HttpApi_OrdersFiltersStatusDetailAndBridgeParity_DoNotMutateStock())),
+    (nameof(LocalPurchaseApiTests.HttpApi_HeldBillsCrudRepriceConcurrencyAndAtomicCheckout), () => RunApi(t => t.HttpApi_HeldBillsCrudRepriceConcurrencyAndAtomicCheckout())),
+    (nameof(LocalPurchaseApiTests.HttpApi_ShiftsOpenMovementsCashVsCardTrackingCloseAndBridgeParity), () => RunApi(t => t.HttpApi_ShiftsOpenMovementsCashVsCardTrackingCloseAndBridgeParity())),
+    (nameof(AuthStoreTests.EmptyDatabaseMigration_CreatesSchemaSeedsSixRolesAndRecordsMigration008), () => RunAuth(t => t.EmptyDatabaseMigration_CreatesSchemaSeedsSixRolesAndRecordsMigration008())),
+    (nameof(AuthStoreTests.ExistingPopulatedDatabaseMigration_PreservesOperationalRecordsAndAddsNullableAttributionColumns), () => RunAuth(t => t.ExistingPopulatedDatabaseMigration_PreservesOperationalRecordsAndAddsNullableAttributionColumns())),
+    (nameof(AuthStoreTests.PasswordHashing_UsesPbkdf2Sha256WithMin310kIterationsRandomSaltAndConstantTimeVerify), () => RunAuth(t => t.PasswordHashing_UsesPbkdf2Sha256WithMin310kIterationsRandomSaltAndConstantTimeVerify())),
+    (nameof(AuthStoreTests.Lockout_PersistsFailedAttemptsAcrossDatabaseReopenAndUnlocksAfterDuration), () => RunAuth(t => t.Lockout_PersistsFailedAttemptsAcrossDatabaseReopenAndUnlocksAfterDuration())),
+    (nameof(AuthStoreTests.OwnerBootstrapAndRecoveryKey_StoresOnlyHashedKeyVerifiesAndRotatesOnReset), () => RunAuth(t => t.OwnerBootstrapAndRecoveryKey_StoresOnlyHashedKeyVerifiesAndRotatesOnReset())),
+    (nameof(AuthStoreTests.LastActiveOwnerProtection_BlocksDeactivationOrDemotionUntilSecondActiveOwnerExists), () => RunAuth(t => t.LastActiveOwnerProtection_BlocksDeactivationOrDemotionUntilSecondActiveOwnerExists())),
+    (nameof(AuthStoreTests.RolesAndPermissions_ResolvesLeastPrivilegeAndClearsEffectivePermissionsWhenInactive), () => RunAuth(t => t.RolesAndPermissions_ResolvesLeastPrivilegeAndClearsEffectivePermissionsWhenInactive())),
+    (nameof(AuthStoreTests.AuditEvents_PersistsHistoryAndEnforcesAppendOnlyTriggers), () => RunAuth(t => t.AuditEvents_PersistsHistoryAndEnforcesAppendOnlyTriggers())),
 };
 
 static void RunSale(Action<SaleStoreTests> run)
@@ -76,6 +89,12 @@ static void RunApi(Action<LocalPurchaseApiTests> run)
 static void RunOpeningBridge(Action<OpeningStockBridgeTests> run)
 {
     using var suite = new OpeningStockBridgeTests();
+    run(suite);
+}
+
+static void RunAuth(Action<AuthStoreTests> run)
+{
+    using var suite = new AuthStoreTests();
     run(suite);
 }
 

@@ -5,7 +5,10 @@ using Microsoft.Data.Sqlite;
 
 namespace SmartWeighing.Desktop.Data;
 
-public sealed record PosCheckoutLineInput(string ProductId, long QuantityMicros);
+public sealed record PosCheckoutLineInput(
+    string ProductId,
+    long QuantityMicros,
+    string? SourceCartLineId = null);
 
 public sealed record FinalizeSaleInput(
     string IdempotencyKey,
@@ -14,7 +17,139 @@ public sealed record FinalizeSaleInput(
     long DiscountPercentBps,
     string PaymentMethod,
     long ReceivedPaise,
-    IReadOnlyList<PosCheckoutLineInput> Items);
+    IReadOnlyList<PosCheckoutLineInput> Items,
+    string? HeldBillId = null,
+    long? ExpectedHeldBillVersion = null);
+
+public sealed record HeldBillLineInput(
+    string ProductId,
+    long QuantityMicros,
+    string? SourceCartLineId = null);
+
+public sealed record HoldBillInput(
+    string IdempotencyKey,
+    string CustomerId,
+    string CustomerName,
+    long DiscountPercentBps,
+    string PaymentMethod,
+    string Note,
+    IReadOnlyList<HeldBillLineInput> Lines,
+    string? Id = null,
+    long? ExpectedVersion = null,
+    bool RepriceToCurrent = false);
+
+public sealed record HeldBillLineRecord(
+    string Id,
+    int LineIndex,
+    string ProductId,
+    string ProductName,
+    string Sku,
+    string Unit,
+    string SellMode,
+    long QuantityMicros,
+    long UnitPricePaise,
+    long PricingBaseQtyMicros,
+    long LineTotalPaise,
+    bool ProductExists,
+    bool ProductActive,
+    long CurrentUnitPricePaise,
+    long CurrentPricingBaseQtyMicros,
+    bool PriceChanged,
+    long CurrentSellableMicros,
+    bool StockInsufficient);
+
+public sealed record HeldBillRecord(
+    string Id,
+    string HoldNumber,
+    string IdempotencyKey,
+    string CustomerId,
+    string CustomerName,
+    long DiscountPercentBps,
+    string PaymentMethod,
+    string Note,
+    string Status,
+    long Version,
+    string? ConvertedSaleId,
+    long SubtotalPaise,
+    long DiscountPaise,
+    long TaxTotalPaise,
+    long GrandTotalPaise,
+    bool HasPriceChanges,
+    bool HasStockIssues,
+    bool HasInactiveProducts,
+    string BusinessDate,
+    string CreatedAt,
+    string UpdatedAt,
+    IReadOnlyList<HeldBillLineRecord> Lines);
+
+public sealed record HoldBillResult(
+    HeldBillRecord HeldBill,
+    bool AlreadyCommitted);
+
+public sealed record OpenShiftInput(
+    string IdempotencyKey,
+    long OpeningCashPaise,
+    string OpenedBy = "Counter 01",
+    string OpeningNote = "");
+
+public sealed record CashMovementInput(
+    string IdempotencyKey,
+    string ShiftId,
+    string MovementType,
+    long AmountPaise,
+    string Reason);
+
+public sealed record CloseShiftInput(
+    string IdempotencyKey,
+    string ShiftId,
+    long CountedCashPaise,
+    long? ExpectedVersion = null,
+    string ClosingNote = "");
+
+public sealed record CashMovementRecord(
+    string Id,
+    string ShiftId,
+    string IdempotencyKey,
+    string MovementType,
+    long AmountPaise,
+    string Reason,
+    string CreatedAt);
+
+public sealed record ShiftRecord(
+    string Id,
+    string ShiftNumber,
+    string OpenIdempotencyKey,
+    string? CloseIdempotencyKey,
+    string OpenedBy,
+    long OpeningCashPaise,
+    string OpeningNote,
+    string Status,
+    long Version,
+    long CashSalesPaise,
+    long UpiSalesPaise,
+    long CardSalesPaise,
+    long CashRefundsPaise,
+    long UpiRefundsPaise,
+    long CardRefundsPaise,
+    long CashInPaise,
+    long CashOutPaise,
+    long ExpectedCashPaise,
+    long? CountedCashPaise,
+    long? DiscrepancyPaise,
+    string ClosingNote,
+    string BusinessDate,
+    string OpenedAt,
+    string? ClosedAt,
+    IReadOnlyList<CashMovementRecord> CashMovements);
+
+public sealed record ShiftResult(
+    ShiftRecord Shift,
+    bool AlreadyCommitted);
+
+public sealed record CashMovementResult(
+    CashMovementRecord Movement,
+    ShiftRecord Shift,
+    bool AlreadyCommitted);
 
 public sealed record SaleLineRecord(
     string Id,
@@ -171,6 +306,8 @@ public sealed class SaleStore
             EnsureSchema(_db.Connection);
             _db.RecordMigration("004_pos_sales_fefo");
             _db.RecordMigration("005_pos_sales_returns");
+            _db.RecordMigration("006_pos_held_bills");
+            _db.RecordMigration("007_pos_shifts_cash");
         }
     }
 
@@ -263,8 +400,115 @@ public sealed class SaleStore
             );
             CREATE INDEX IF NOT EXISTS ix_return_lines_return ON return_lines(return_id);
             CREATE INDEX IF NOT EXISTS ix_return_lines_sale_line ON return_lines(sale_line_id);
+
+            CREATE TABLE IF NOT EXISTS carts (
+              id                   TEXT PRIMARY KEY,
+              hold_number          TEXT NOT NULL UNIQUE,
+              idempotency_key      TEXT NOT NULL UNIQUE,
+              customer_id          TEXT NOT NULL DEFAULT 'walk-in',
+              customer_name        TEXT NOT NULL DEFAULT 'Walk-in customer',
+              discount_percent_bps INTEGER NOT NULL DEFAULT 0 CHECK (discount_percent_bps >= 0 AND discount_percent_bps <= 10000),
+              payment_method       TEXT NOT NULL CHECK (payment_method IN ('cash', 'upi', 'card')),
+              note                 TEXT NOT NULL DEFAULT '',
+              status               TEXT NOT NULL CHECK (status IN ('held', 'completed', 'discarded')),
+              version              INTEGER NOT NULL DEFAULT 1 CHECK (version >= 1),
+              converted_sale_id    TEXT REFERENCES sales(id),
+              business_date        TEXT NOT NULL,
+              created_at           TEXT NOT NULL,
+              updated_at           TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS ix_carts_status_updated ON carts(status, updated_at);
+
+            CREATE TABLE IF NOT EXISTS cart_lines (
+              id                      TEXT PRIMARY KEY,
+              cart_id                 TEXT NOT NULL REFERENCES carts(id) ON DELETE CASCADE,
+              line_index              INTEGER NOT NULL CHECK (line_index >= 0),
+              product_id              TEXT NOT NULL REFERENCES products(id),
+              product_name            TEXT NOT NULL,
+              sku                     TEXT NOT NULL,
+              unit                    TEXT NOT NULL,
+              sell_mode               TEXT NOT NULL DEFAULT 'weight',
+              quantity_micros         INTEGER NOT NULL CHECK (quantity_micros > 0),
+              unit_price_paise        INTEGER NOT NULL CHECK (unit_price_paise >= 0),
+              pricing_base_qty_micros INTEGER NOT NULL DEFAULT 1000000 CHECK (pricing_base_qty_micros > 0),
+              line_total_paise        INTEGER NOT NULL CHECK (line_total_paise >= 0),
+              UNIQUE (cart_id, line_index)
+            );
+            CREATE INDEX IF NOT EXISTS ix_cart_lines_cart ON cart_lines(cart_id);
+
+            CREATE TABLE IF NOT EXISTS shifts (
+              id                    TEXT PRIMARY KEY,
+              shift_number          TEXT NOT NULL UNIQUE,
+              open_idempotency_key  TEXT NOT NULL UNIQUE,
+              close_idempotency_key TEXT UNIQUE,
+              opened_by             TEXT NOT NULL DEFAULT 'Counter 01',
+              opening_cash_paise    INTEGER NOT NULL CHECK (opening_cash_paise >= 0),
+              opening_note          TEXT NOT NULL DEFAULT '',
+              status                TEXT NOT NULL CHECK (status IN ('open', 'closed')),
+              version               INTEGER NOT NULL DEFAULT 1 CHECK (version >= 1),
+              cash_sales_paise      INTEGER NOT NULL DEFAULT 0 CHECK (cash_sales_paise >= 0),
+              upi_sales_paise       INTEGER NOT NULL DEFAULT 0 CHECK (upi_sales_paise >= 0),
+              card_sales_paise      INTEGER NOT NULL DEFAULT 0 CHECK (card_sales_paise >= 0),
+              cash_refunds_paise    INTEGER NOT NULL DEFAULT 0 CHECK (cash_refunds_paise >= 0),
+              upi_refunds_paise     INTEGER NOT NULL DEFAULT 0 CHECK (upi_refunds_paise >= 0),
+              card_refunds_paise    INTEGER NOT NULL DEFAULT 0 CHECK (card_refunds_paise >= 0),
+              cash_in_paise         INTEGER NOT NULL DEFAULT 0 CHECK (cash_in_paise >= 0),
+              cash_out_paise        INTEGER NOT NULL DEFAULT 0 CHECK (cash_out_paise >= 0),
+              expected_cash_paise   INTEGER NOT NULL DEFAULT 0,
+              counted_cash_paise    INTEGER,
+              discrepancy_paise     INTEGER,
+              closing_note          TEXT NOT NULL DEFAULT '',
+              business_date         TEXT NOT NULL,
+              opened_at             TEXT NOT NULL,
+              closed_at             TEXT
+            );
+            CREATE UNIQUE INDEX IF NOT EXISTS ux_shifts_single_open ON shifts(status) WHERE status = 'open';
+            CREATE INDEX IF NOT EXISTS ix_shifts_opened_at ON shifts(opened_at);
+
+            CREATE TABLE IF NOT EXISTS cash_movements (
+              id              TEXT PRIMARY KEY,
+              shift_id        TEXT NOT NULL REFERENCES shifts(id) ON DELETE CASCADE,
+              idempotency_key TEXT NOT NULL UNIQUE,
+              movement_type   TEXT NOT NULL CHECK (movement_type IN ('cash_in', 'cash_out')),
+              amount_paise    INTEGER NOT NULL CHECK (amount_paise > 0),
+              reason          TEXT NOT NULL,
+              created_at      TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS ix_cash_movements_shift ON cash_movements(shift_id, created_at);
             """;
         cmd.ExecuteNonQuery();
+
+        EnsureColumnExists(conn, "sales", "shift_id", "TEXT REFERENCES shifts(id)");
+        EnsureColumnExists(conn, "returns", "shift_id", "TEXT REFERENCES shifts(id)");
+
+        using var idxCmd = conn.CreateCommand();
+        idxCmd.CommandText =
+            """
+            CREATE INDEX IF NOT EXISTS ix_sales_shift ON sales(shift_id);
+            CREATE INDEX IF NOT EXISTS ix_returns_shift ON returns(shift_id);
+            """;
+        idxCmd.ExecuteNonQuery();
+    }
+
+    private static void EnsureColumnExists(
+        SqliteConnection conn,
+        string tableName,
+        string columnName,
+        string columnTypeSql)
+    {
+        using var check = conn.CreateCommand();
+        check.CommandText = $"PRAGMA table_info({tableName});";
+        using var r = check.ExecuteReader();
+        while (r.Read())
+        {
+            if (string.Equals(r.GetString(1), columnName, StringComparison.OrdinalIgnoreCase))
+                return;
+        }
+        r.Close();
+
+        using var alter = conn.CreateCommand();
+        alter.CommandText = $"ALTER TABLE {tableName} ADD COLUMN {columnName} {columnTypeSql};";
+        alter.ExecuteNonQuery();
     }
 
     public FinalizeSaleResult FinalizeSale(FinalizeSaleInput input)
@@ -304,8 +548,10 @@ public sealed class SaleStore
                 throw new InvalidOperationException($"INVALID_PRODUCT:Line {i + 1}: product ID is required");
             if (line.QuantityMicros <= 0)
                 throw new InvalidOperationException($"INVALID_QUANTITY:Line {i + 1}: quantity must be greater than 0");
-            normalizedItems.Add(new PosCheckoutLineInput(pid, line.QuantityMicros));
+            normalizedItems.Add(new PosCheckoutLineInput(pid, line.QuantityMicros, line.SourceCartLineId?.Trim()));
         }
+
+        var heldBillKey = string.IsNullOrWhiteSpace(input.HeldBillId) ? null : input.HeldBillId.Trim();
 
         return _db.Write((conn, tx) =>
         {
@@ -320,11 +566,42 @@ public sealed class SaleStore
                 return new FinalizeSaleResult(existing, AlreadyCommitted: true);
             }
 
+            RawHeldBill? heldCart = null;
+            Dictionary<string, RawHeldBillLine>? heldByLineId = null;
+            Dictionary<string, Queue<RawHeldBillLine>>? heldQueueByProduct = null;
+            if (heldBillKey is not null)
+            {
+                heldCart = ReadRawHeldBill(conn, tx, heldBillKey)
+                    ?? throw new InvalidOperationException("HELD_BILL_NOT_FOUND");
+                if (!string.Equals(heldCart.Status, "held", StringComparison.Ordinal))
+                {
+                    throw new InvalidOperationException(
+                        $"HELD_BILL_NOT_ACTIVE:Held bill {heldCart.HoldNumber} is already {heldCart.Status}.");
+                }
+                if (!input.ExpectedHeldBillVersion.HasValue || heldCart.Version != input.ExpectedHeldBillVersion.Value)
+                {
+                    throw new InvalidOperationException(
+                        $"CONFLICT_VERSION:Held bill {heldCart.HoldNumber} was modified elsewhere (version {heldCart.Version}). Reload before checkout.");
+                }
+
+                heldByLineId = heldCart.Lines.ToDictionary(l => l.Id, StringComparer.Ordinal);
+                heldQueueByProduct = new Dictionary<string, Queue<RawHeldBillLine>>(StringComparer.Ordinal);
+                foreach (var hl in heldCart.Lines)
+                {
+                    if (!heldQueueByProduct.TryGetValue(hl.ProductId, out var q))
+                    {
+                        q = new Queue<RawHeldBillLine>();
+                        heldQueueByProduct[hl.ProductId] = q;
+                    }
+                    q.Enqueue(hl);
+                }
+            }
+
             var today = _todayProvider();
             var businessDate = today.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
             var now = DateTimeOffset.UtcNow.ToString("O");
 
-            // Resolve authoritative product prices/status from SQLite and calculate exact paise totals.
+            // Resolve authoritative product status/unit from SQLite and preserve held-line price snapshots when checking out a held bill.
             var resolvedLines = new List<(
                 string LineId,
                 int LineIndex,
@@ -334,6 +611,7 @@ public sealed class SaleStore
 
             long subtotalPaise = 0;
             var requestedByProduct = new Dictionary<string, (ProductCheckoutMeta Product, long TotalMicros)>(StringComparer.Ordinal);
+            var consumedHeldIds = new HashSet<string>(StringComparer.Ordinal);
 
             for (var i = 0; i < normalizedItems.Count; i++)
             {
@@ -342,17 +620,51 @@ public sealed class SaleStore
                 if (!meta.IsActive)
                     throw new InvalidOperationException($"PRODUCT_INACTIVE:{meta.Name} is inactive and cannot be sold.");
 
+                RawHeldBillLine? matchedSnapshot = null;
+                if (heldByLineId is not null)
+                {
+                    if (!string.IsNullOrEmpty(req.SourceCartLineId) &&
+                        heldByLineId.TryGetValue(req.SourceCartLineId, out var byId) &&
+                        string.Equals(byId.ProductId, meta.Id, StringComparison.Ordinal) &&
+                        consumedHeldIds.Add(byId.Id))
+                    {
+                        matchedSnapshot = byId;
+                    }
+                    else if (string.IsNullOrEmpty(req.SourceCartLineId) &&
+                             heldQueueByProduct is not null &&
+                             heldQueueByProduct.TryGetValue(meta.Id, out var q))
+                    {
+                        while (q.Count > 0)
+                        {
+                            var cand = q.Dequeue();
+                            if (consumedHeldIds.Add(cand.Id))
+                            {
+                                matchedSnapshot = cand;
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                var effectiveMeta = matchedSnapshot is not null
+                    ? meta with
+                    {
+                        UnitPricePaise = matchedSnapshot.UnitPricePaise,
+                        PricingBaseQtyMicros = matchedSnapshot.PricingBaseQtyMicros,
+                    }
+                    : meta;
+
                 var lineTotalPaise = PurchaseStore.RoundDivHalfAwayFromZero(
-                    (BigInteger)req.QuantityMicros * meta.UnitPricePaise,
-                    meta.PricingBaseQtyMicros);
+                    (BigInteger)req.QuantityMicros * effectiveMeta.UnitPricePaise,
+                    effectiveMeta.PricingBaseQtyMicros);
 
                 subtotalPaise = checked(subtotalPaise + lineTotalPaise);
-                resolvedLines.Add(("sline-" + Guid.NewGuid().ToString("N")[..12], i, meta, req.QuantityMicros, lineTotalPaise));
+                resolvedLines.Add(("sline-" + Guid.NewGuid().ToString("N")[..12], i, effectiveMeta, req.QuantityMicros, lineTotalPaise));
 
-                if (requestedByProduct.TryGetValue(meta.Id, out var acc))
-                    requestedByProduct[meta.Id] = (meta, checked(acc.TotalMicros + req.QuantityMicros));
+                if (requestedByProduct.TryGetValue(effectiveMeta.Id, out var acc))
+                    requestedByProduct[effectiveMeta.Id] = (effectiveMeta, checked(acc.TotalMicros + req.QuantityMicros));
                 else
-                    requestedByProduct[meta.Id] = (meta, req.QuantityMicros);
+                    requestedByProduct[effectiveMeta.Id] = (effectiveMeta, req.QuantityMicros);
             }
 
             var discountPaise = PurchaseStore.RoundDivHalfAwayFromZero(
@@ -396,6 +708,7 @@ public sealed class SaleStore
 
             var saleId = "sale-" + Guid.NewGuid().ToString("N")[..12];
             var invoiceNumber = NextInvoiceNumber(conn, tx);
+            var openShiftId = ReadOpenShiftId(conn, tx);
 
             using (var insSale = conn.CreateCommand())
             {
@@ -407,13 +720,13 @@ public sealed class SaleStore
                       customer_id, customer_name, discount_percent_bps,
                       subtotal_paise, discount_paise, tax_total_paise, grand_total_paise,
                       payment_method, received_paise, change_paise,
-                      status, business_date, created_at
+                      status, business_date, created_at, shift_id
                     ) VALUES (
                       $id, $inv, $key,
                       $cid, $cname, $discBps,
                       $sub, $disc, $tax, $grand,
                       $method, $recv, $chg,
-                      'completed', $bdate, $created
+                      'completed', $bdate, $created, $shiftId
                     );
                     """;
                 insSale.Parameters.AddWithValue("$id", saleId);
@@ -431,6 +744,7 @@ public sealed class SaleStore
                 insSale.Parameters.AddWithValue("$chg", changePaise);
                 insSale.Parameters.AddWithValue("$bdate", businessDate);
                 insSale.Parameters.AddWithValue("$created", now);
+                insSale.Parameters.AddWithValue("$shiftId", (object?)openShiftId ?? DBNull.Value);
                 insSale.ExecuteNonQuery();
             }
 
@@ -583,6 +897,30 @@ public sealed class SaleStore
                         qtyMicros,
                         lotRead.SellableMicros,
                         lotRead.ExpiredMicros));
+                }
+            }
+
+            if (heldCart is not null)
+            {
+                using var completeCart = conn.CreateCommand();
+                completeCart.Transaction = tx;
+                completeCart.CommandText =
+                    """
+                    UPDATE carts
+                    SET status = 'completed',
+                        version = version + 1,
+                        converted_sale_id = $sid,
+                        updated_at = $now
+                    WHERE id = $cid AND status = 'held' AND version = $ver;
+                    """;
+                completeCart.Parameters.AddWithValue("$sid", saleId);
+                completeCart.Parameters.AddWithValue("$now", now);
+                completeCart.Parameters.AddWithValue("$cid", heldCart.Id);
+                completeCart.Parameters.AddWithValue("$ver", heldCart.Version);
+                if (completeCart.ExecuteNonQuery() != 1)
+                {
+                    throw new InvalidOperationException(
+                        $"CONFLICT_VERSION:Held bill {heldCart.HoldNumber} changed concurrently during checkout.");
                 }
             }
 
@@ -836,6 +1174,7 @@ public sealed class SaleStore
             if (totalRefundPaise > context.RemainingRefundablePaise)
                 throw new InvalidOperationException("OVER_RETURN:Total refund exceeds remaining refundable invoice balance.");
 
+            var openShiftId = ReadOpenShiftId(conn, tx);
             using (var insRet = conn.CreateCommand())
             {
                 insRet.Transaction = tx;
@@ -843,10 +1182,10 @@ public sealed class SaleStore
                     """
                     INSERT INTO returns (
                       id, return_number, sale_id, idempotency_key,
-                      refund_method, total_refund_paise, business_date, created_at
+                      refund_method, total_refund_paise, business_date, created_at, shift_id
                     ) VALUES (
                       $id, $rnum, $sid, $key,
-                      $method, $total, $bdate, $created
+                      $method, $total, $bdate, $created, $shiftId
                     );
                     """;
                 insRet.Parameters.AddWithValue("$id", returnId);
@@ -857,6 +1196,7 @@ public sealed class SaleStore
                 insRet.Parameters.AddWithValue("$total", totalRefundPaise);
                 insRet.Parameters.AddWithValue("$bdate", businessDate);
                 insRet.Parameters.AddWithValue("$created", now);
+                insRet.Parameters.AddWithValue("$shiftId", (object?)openShiftId ?? DBNull.Value);
                 insRet.ExecuteNonQuery();
             }
 
@@ -1002,6 +1342,7 @@ public sealed class SaleStore
         string Name,
         string Sku,
         string Unit,
+        string SellMode,
         bool IsActive,
         long UnitPricePaise,
         long PricingBaseQtyMicros);
@@ -1019,11 +1360,11 @@ public sealed class SaleStore
 
     private static ProductCheckoutMeta ReadProductCheckoutMeta(
         SqliteConnection conn,
-        SqliteTransaction tx,
+        SqliteTransaction? tx,
         string productId)
     {
         using var cmd = conn.CreateCommand();
-        cmd.Transaction = tx;
+        if (tx is not null) cmd.Transaction = tx;
         cmd.CommandText = "SELECT id, name_en, sku, is_active, selling_price, data FROM products WHERE id = $id;";
         cmd.Parameters.AddWithValue("$id", productId);
         using var r = cmd.ExecuteReader();
@@ -1038,6 +1379,7 @@ public sealed class SaleStore
         var dataJson = r.GetString(5);
 
         var unit = "kg";
+        var sellMode = "weight";
         var effectivePrice = colPrice;
         var pricingBaseQty = 1m;
         var isPrepack = false;
@@ -1051,8 +1393,10 @@ public sealed class SaleStore
                 if (obj["isActive"] is JsonValue actVal && actVal.TryGetValue<bool>(out var activeFlag))
                     isActive = activeFlag;
 
-                var sellMode = obj["sellMode"]?.GetValue<string>() ?? "weight";
-                isPrepack = string.Equals(sellMode, "prepack", StringComparison.OrdinalIgnoreCase);
+                sellMode = (obj["sellMode"]?.GetValue<string>() ?? "weight").Trim().ToLowerInvariant();
+                if (sellMode is not ("weight" or "count" or "prepack"))
+                    sellMode = "weight";
+                isPrepack = sellMode == "prepack";
 
                 if (obj["sellingPrice"] is JsonValue sp && TryReadDecimal(sp, out var parsedSp))
                     effectivePrice = parsedSp;
@@ -1090,6 +1434,7 @@ public sealed class SaleStore
             name,
             sku,
             unit,
+            sellMode,
             isActive,
             PurchaseStore.RupeesToPaise(effectivePrice),
             baseQtyMicros);
@@ -1114,7 +1459,7 @@ public sealed class SaleStore
 
     private static FefoLotRead ReadProductLotsFefo(
         SqliteConnection conn,
-        SqliteTransaction tx,
+        SqliteTransaction? tx,
         string productId,
         DateOnly today)
     {
@@ -1123,7 +1468,7 @@ public sealed class SaleStore
         long expiredMicros = 0;
 
         using var cmd = conn.CreateCommand();
-        cmd.Transaction = tx;
+        if (tx is not null) cmd.Transaction = tx;
         cmd.CommandText =
             """
             SELECT batch_number, expiry_date, quantity_micros, avg_unit_cost_paise
@@ -1737,5 +2082,1269 @@ public sealed class SaleStore
             }
         }
         return true;
+    }
+
+    // -------------------------------------------------------------------------
+    // Held bills (carts / cart_lines) — zero stock reservation or deduction
+    // -------------------------------------------------------------------------
+
+    public HoldBillResult HoldBill(HoldBillInput input)
+    {
+        ArgumentNullException.ThrowIfNull(input);
+
+        var idempotencyKey = input.IdempotencyKey?.Trim() ?? string.Empty;
+        if (string.IsNullOrEmpty(idempotencyKey))
+            throw new InvalidOperationException("INVALID_REQUEST_ID:Hold bill request ID is required");
+
+        if (input.Lines is null || input.Lines.Count == 0)
+            throw new InvalidOperationException("EMPTY_CART:Add at least one item before holding a bill");
+
+        var paymentMethod = (input.PaymentMethod ?? string.Empty).Trim().ToLowerInvariant();
+        if (paymentMethod is not ("cash" or "upi" or "card"))
+            throw new InvalidOperationException("INVALID_PAYMENT:Payment method must be cash, upi, or card");
+
+        if (input.DiscountPercentBps < 0 || input.DiscountPercentBps > 10_000)
+            throw new InvalidOperationException("INVALID_DISCOUNT:Discount percentage must be between 0 and 100");
+
+        var existingId = string.IsNullOrWhiteSpace(input.Id) ? null : input.Id.Trim();
+        var customerId = string.IsNullOrWhiteSpace(input.CustomerId)
+            ? "walk-in"
+            : input.CustomerId.Trim();
+        var customerName = string.IsNullOrWhiteSpace(input.CustomerName)
+            ? "Walk-in customer"
+            : input.CustomerName.Trim();
+        var note = input.Note?.Trim() ?? string.Empty;
+
+        var normalizedLines = new List<HeldBillLineInput>(input.Lines.Count);
+        for (var i = 0; i < input.Lines.Count; i++)
+        {
+            var l = input.Lines[i];
+            var pid = l.ProductId?.Trim() ?? string.Empty;
+            if (string.IsNullOrEmpty(pid))
+                throw new InvalidOperationException($"INVALID_PRODUCT:Line {i + 1}: product ID is required");
+            if (l.QuantityMicros <= 0)
+                throw new InvalidOperationException($"INVALID_QUANTITY:Line {i + 1}: quantity must be greater than 0");
+            normalizedLines.Add(new HeldBillLineInput(pid, l.QuantityMicros, l.SourceCartLineId?.Trim()));
+        }
+
+        return _db.Write((conn, tx) =>
+        {
+            var today = _todayProvider();
+            var businessDate = today.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+            var now = DateTimeOffset.UtcNow.ToString("O");
+
+            var existingByKey = ReadRawHeldBillByIdempotencyKey(conn, tx, idempotencyKey);
+            if (existingByKey is not null)
+            {
+                if ((existingId is null || string.Equals(existingByKey.Id, existingId, StringComparison.Ordinal)) &&
+                    MatchesHeldBillPayload(existingByKey, customerId, input.DiscountPercentBps, paymentMethod, note, normalizedLines))
+                {
+                    return new HoldBillResult(EnrichHeldBill(conn, tx, existingByKey, today), AlreadyCommitted: true);
+                }
+
+                throw new InvalidOperationException(
+                    "CONFLICT_REQUEST_ID:Hold bill request ID was already used for a different cart.");
+            }
+
+            if (existingId is null)
+            {
+                var cartId = "cart-" + Guid.NewGuid().ToString("N")[..12];
+                var holdNumber = NextHoldNumber(conn, tx);
+
+                using (var ins = conn.CreateCommand())
+                {
+                    ins.Transaction = tx;
+                    ins.CommandText =
+                        """
+                        INSERT INTO carts (
+                          id, hold_number, idempotency_key,
+                          customer_id, customer_name, discount_percent_bps,
+                          payment_method, note, status, version,
+                          converted_sale_id, business_date, created_at, updated_at
+                        ) VALUES (
+                          $id, $hnum, $key,
+                          $cid, $cname, $discBps,
+                          $pm, $note, 'held', 1,
+                          NULL, $bdate, $created, $updated
+                        );
+                        """;
+                    ins.Parameters.AddWithValue("$id", cartId);
+                    ins.Parameters.AddWithValue("$hnum", holdNumber);
+                    ins.Parameters.AddWithValue("$key", idempotencyKey);
+                    ins.Parameters.AddWithValue("$cid", customerId);
+                    ins.Parameters.AddWithValue("$cname", customerName);
+                    ins.Parameters.AddWithValue("$discBps", input.DiscountPercentBps);
+                    ins.Parameters.AddWithValue("$pm", paymentMethod);
+                    ins.Parameters.AddWithValue("$note", note);
+                    ins.Parameters.AddWithValue("$bdate", businessDate);
+                    ins.Parameters.AddWithValue("$created", now);
+                    ins.Parameters.AddWithValue("$updated", now);
+                    ins.ExecuteNonQuery();
+                }
+
+                for (var i = 0; i < normalizedLines.Count; i++)
+                {
+                    var req = normalizedLines[i];
+                    var meta = ReadProductCheckoutMeta(conn, tx, req.ProductId);
+                    if (!meta.IsActive)
+                        throw new InvalidOperationException($"PRODUCT_INACTIVE:{meta.Name} is inactive and cannot be held.");
+
+                    var lineTotalPaise = PurchaseStore.RoundDivHalfAwayFromZero(
+                        (BigInteger)req.QuantityMicros * meta.UnitPricePaise,
+                        meta.PricingBaseQtyMicros);
+
+                    InsertCartLine(
+                        conn,
+                        tx,
+                        "cline-" + Guid.NewGuid().ToString("N")[..12],
+                        cartId,
+                        i,
+                        meta.Id,
+                        meta.Name,
+                        meta.Sku,
+                        meta.Unit,
+                        meta.SellMode,
+                        req.QuantityMicros,
+                        meta.UnitPricePaise,
+                        meta.PricingBaseQtyMicros,
+                        lineTotalPaise);
+                }
+
+                var created = ReadRawHeldBill(conn, tx, cartId)!;
+                return new HoldBillResult(EnrichHeldBill(conn, tx, created, today), AlreadyCommitted: false);
+            }
+
+            // Update or explicit reprice of an existing held bill.
+            var existing = ReadRawHeldBill(conn, tx, existingId)
+                ?? throw new InvalidOperationException("HELD_BILL_NOT_FOUND");
+            if (!string.Equals(existing.Status, "held", StringComparison.Ordinal))
+            {
+                throw new InvalidOperationException(
+                    $"HELD_BILL_NOT_ACTIVE:Held bill {existing.HoldNumber} is already {existing.Status}.");
+            }
+            if (!input.ExpectedVersion.HasValue || existing.Version != input.ExpectedVersion.Value)
+            {
+                throw new InvalidOperationException(
+                    $"CONFLICT_VERSION:Held bill {existing.HoldNumber} was modified elsewhere (version {existing.Version}). Reload before updating.");
+            }
+
+            var prevByLineId = existing.Lines.ToDictionary(l => l.Id, StringComparer.Ordinal);
+            var prevByProduct = new Dictionary<string, Queue<RawHeldBillLine>>(StringComparer.Ordinal);
+            foreach (var oldLine in existing.Lines)
+            {
+                if (!prevByProduct.TryGetValue(oldLine.ProductId, out var q))
+                {
+                    q = new Queue<RawHeldBillLine>();
+                    prevByProduct[oldLine.ProductId] = q;
+                }
+                q.Enqueue(oldLine);
+            }
+            var consumedPrevIds = new HashSet<string>(StringComparer.Ordinal);
+
+            var pendingLines = new List<(
+                string Id,
+                int LineIndex,
+                string ProductId,
+                string ProductName,
+                string Sku,
+                string Unit,
+                string SellMode,
+                long QtyMicros,
+                long UnitPricePaise,
+                long BaseQtyMicros,
+                long LineTotalPaise)>(normalizedLines.Count);
+
+            for (var i = 0; i < normalizedLines.Count; i++)
+            {
+                var req = normalizedLines[i];
+                var meta = ReadProductCheckoutMeta(conn, tx, req.ProductId);
+                if (!meta.IsActive)
+                    throw new InvalidOperationException($"PRODUCT_INACTIVE:{meta.Name} is inactive and cannot be held.");
+
+                RawHeldBillLine? preserved = null;
+                if (!input.RepriceToCurrent)
+                {
+                    if (!string.IsNullOrEmpty(req.SourceCartLineId) &&
+                        prevByLineId.TryGetValue(req.SourceCartLineId, out var byId) &&
+                        string.Equals(byId.ProductId, meta.Id, StringComparison.Ordinal) &&
+                        consumedPrevIds.Add(byId.Id))
+                    {
+                        preserved = byId;
+                    }
+                    else if (prevByProduct.TryGetValue(meta.Id, out var q))
+                    {
+                        while (q.Count > 0)
+                        {
+                            var cand = q.Dequeue();
+                            if (consumedPrevIds.Add(cand.Id))
+                            {
+                                preserved = cand;
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                var snapPrice = preserved?.UnitPricePaise ?? meta.UnitPricePaise;
+                var snapBase = preserved?.PricingBaseQtyMicros ?? meta.PricingBaseQtyMicros;
+                var snapMode = preserved?.SellMode ?? meta.SellMode;
+                var lineTotal = PurchaseStore.RoundDivHalfAwayFromZero(
+                    (BigInteger)req.QuantityMicros * snapPrice,
+                    snapBase);
+
+                pendingLines.Add((
+                    preserved?.Id ?? "cline-" + Guid.NewGuid().ToString("N")[..12],
+                    i,
+                    meta.Id,
+                    meta.Name,
+                    meta.Sku,
+                    meta.Unit,
+                    snapMode,
+                    req.QuantityMicros,
+                    snapPrice,
+                    snapBase,
+                    lineTotal));
+            }
+
+            using (var upd = conn.CreateCommand())
+            {
+                upd.Transaction = tx;
+                upd.CommandText =
+                    """
+                    UPDATE carts
+                    SET idempotency_key = $key,
+                        customer_id = $cid,
+                        customer_name = $cname,
+                        discount_percent_bps = $discBps,
+                        payment_method = $pm,
+                        note = $note,
+                        version = version + 1,
+                        updated_at = $updated
+                    WHERE id = $id AND status = 'held' AND version = $ver;
+                    """;
+                upd.Parameters.AddWithValue("$key", idempotencyKey);
+                upd.Parameters.AddWithValue("$cid", customerId);
+                upd.Parameters.AddWithValue("$cname", customerName);
+                upd.Parameters.AddWithValue("$discBps", input.DiscountPercentBps);
+                upd.Parameters.AddWithValue("$pm", paymentMethod);
+                upd.Parameters.AddWithValue("$note", note);
+                upd.Parameters.AddWithValue("$updated", now);
+                upd.Parameters.AddWithValue("$id", existing.Id);
+                upd.Parameters.AddWithValue("$ver", existing.Version);
+                if (upd.ExecuteNonQuery() != 1)
+                {
+                    throw new InvalidOperationException(
+                        $"CONFLICT_VERSION:Held bill {existing.HoldNumber} changed concurrently.");
+                }
+            }
+
+            using (var del = conn.CreateCommand())
+            {
+                del.Transaction = tx;
+                del.CommandText = "DELETE FROM cart_lines WHERE cart_id = $cid;";
+                del.Parameters.AddWithValue("$cid", existing.Id);
+                del.ExecuteNonQuery();
+            }
+
+            foreach (var pl in pendingLines)
+            {
+                InsertCartLine(
+                    conn, tx,
+                    pl.Id, existing.Id, pl.LineIndex,
+                    pl.ProductId, pl.ProductName, pl.Sku, pl.Unit, pl.SellMode,
+                    pl.QtyMicros, pl.UnitPricePaise, pl.BaseQtyMicros, pl.LineTotalPaise);
+            }
+
+            var updated = ReadRawHeldBill(conn, tx, existing.Id)!;
+            return new HoldBillResult(EnrichHeldBill(conn, tx, updated, today), AlreadyCommitted: false);
+        });
+    }
+
+    public IReadOnlyList<HeldBillRecord> ListHeldBills(string? search = null, int limit = 50)
+    {
+        var cappedLimit = Math.Clamp(limit, 1, 200);
+        var trimmed = search?.Trim() ?? string.Empty;
+
+        return _db.Read(conn =>
+        {
+            var today = _todayProvider();
+            var ids = new List<string>();
+            using (var cmd = conn.CreateCommand())
+            {
+                var filterSql = string.Empty;
+                if (!string.IsNullOrEmpty(trimmed))
+                {
+                    filterSql =
+                        "AND (hold_number LIKE $q ESCAPE '\\' OR customer_name LIKE $q ESCAPE '\\' OR note LIKE $q ESCAPE '\\')";
+                    var escaped = trimmed
+                        .Replace("\\", "\\\\", StringComparison.Ordinal)
+                        .Replace("%", "\\%", StringComparison.Ordinal)
+                        .Replace("_", "\\_", StringComparison.Ordinal);
+                    cmd.Parameters.AddWithValue("$q", $"%{escaped}%");
+                }
+
+                cmd.CommandText =
+                    $"""
+                    SELECT id
+                    FROM carts
+                    WHERE status = 'held'
+                    {filterSql}
+                    ORDER BY updated_at DESC, rowid DESC
+                    LIMIT $lim;
+                    """;
+                cmd.Parameters.AddWithValue("$lim", cappedLimit);
+                using var r = cmd.ExecuteReader();
+                while (r.Read()) ids.Add(r.GetString(0));
+            }
+
+            var list = new List<HeldBillRecord>(ids.Count);
+            foreach (var id in ids)
+            {
+                var raw = ReadRawHeldBill(conn, null, id);
+                if (raw is not null) list.Add(EnrichHeldBill(conn, null, raw, today));
+            }
+            return list;
+        });
+    }
+
+    public HeldBillRecord? GetHeldBill(string heldBillIdOrNumber)
+    {
+        if (string.IsNullOrWhiteSpace(heldBillIdOrNumber)) return null;
+        var key = heldBillIdOrNumber.Trim();
+        return _db.Read(conn =>
+        {
+            var raw = ReadRawHeldBill(conn, null, key);
+            return raw is null ? null : EnrichHeldBill(conn, null, raw, _todayProvider());
+        });
+    }
+
+    public HeldBillRecord DiscardHeldBill(string heldBillId, long? expectedVersion = null)
+    {
+        if (string.IsNullOrWhiteSpace(heldBillId))
+            throw new InvalidOperationException("HELD_BILL_NOT_FOUND");
+        var key = heldBillId.Trim();
+
+        return _db.Write((conn, tx) =>
+        {
+            var existing = ReadRawHeldBill(conn, tx, key)
+                ?? throw new InvalidOperationException("HELD_BILL_NOT_FOUND");
+            if (!string.Equals(existing.Status, "held", StringComparison.Ordinal))
+            {
+                throw new InvalidOperationException(
+                    $"HELD_BILL_NOT_ACTIVE:Held bill {existing.HoldNumber} is already {existing.Status}.");
+            }
+            if (expectedVersion.HasValue && existing.Version != expectedVersion.Value)
+            {
+                throw new InvalidOperationException(
+                    $"CONFLICT_VERSION:Held bill {existing.HoldNumber} was modified elsewhere (version {existing.Version}). Reload before discarding.");
+            }
+
+            var now = DateTimeOffset.UtcNow.ToString("O");
+            using (var upd = conn.CreateCommand())
+            {
+                upd.Transaction = tx;
+                upd.CommandText =
+                    """
+                    UPDATE carts
+                    SET status = 'discarded',
+                        version = version + 1,
+                        updated_at = $now
+                    WHERE id = $id AND status = 'held' AND version = $ver;
+                    """;
+                upd.Parameters.AddWithValue("$now", now);
+                upd.Parameters.AddWithValue("$id", existing.Id);
+                upd.Parameters.AddWithValue("$ver", existing.Version);
+                if (upd.ExecuteNonQuery() != 1)
+                {
+                    throw new InvalidOperationException(
+                        $"CONFLICT_VERSION:Held bill {existing.HoldNumber} changed concurrently.");
+                }
+            }
+
+            var updated = ReadRawHeldBill(conn, tx, existing.Id)!;
+            return EnrichHeldBill(conn, tx, updated, _todayProvider());
+        });
+    }
+
+    private sealed record RawHeldBillLine(
+        string Id,
+        int LineIndex,
+        string ProductId,
+        string ProductName,
+        string Sku,
+        string Unit,
+        string SellMode,
+        long QuantityMicros,
+        long UnitPricePaise,
+        long PricingBaseQtyMicros,
+        long LineTotalPaise);
+
+    private sealed record RawHeldBill(
+        string Id,
+        string HoldNumber,
+        string IdempotencyKey,
+        string CustomerId,
+        string CustomerName,
+        long DiscountPercentBps,
+        string PaymentMethod,
+        string Note,
+        string Status,
+        long Version,
+        string? ConvertedSaleId,
+        string BusinessDate,
+        string CreatedAt,
+        string UpdatedAt,
+        List<RawHeldBillLine> Lines);
+
+    private static string NextHoldNumber(SqliteConnection conn, SqliteTransaction tx) =>
+        NextSequenceNumber(conn, tx, "hold_seq", "HLD");
+
+    private static void InsertCartLine(
+        SqliteConnection conn,
+        SqliteTransaction tx,
+        string id,
+        string cartId,
+        int lineIndex,
+        string productId,
+        string productName,
+        string sku,
+        string unit,
+        string sellMode,
+        long qtyMicros,
+        long unitPricePaise,
+        long baseQtyMicros,
+        long lineTotalPaise)
+    {
+        using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText =
+            """
+            INSERT INTO cart_lines (
+              id, cart_id, line_index, product_id, product_name, sku, unit, sell_mode,
+              quantity_micros, unit_price_paise, pricing_base_qty_micros, line_total_paise
+            ) VALUES (
+              $id, $cid, $idx, $pid, $pname, $sku, $unit, $mode,
+              $qty, $price, $base, $tot
+            );
+            """;
+        cmd.Parameters.AddWithValue("$id", id);
+        cmd.Parameters.AddWithValue("$cid", cartId);
+        cmd.Parameters.AddWithValue("$idx", lineIndex);
+        cmd.Parameters.AddWithValue("$pid", productId);
+        cmd.Parameters.AddWithValue("$pname", productName);
+        cmd.Parameters.AddWithValue("$sku", sku);
+        cmd.Parameters.AddWithValue("$unit", unit);
+        cmd.Parameters.AddWithValue("$mode", sellMode);
+        cmd.Parameters.AddWithValue("$qty", qtyMicros);
+        cmd.Parameters.AddWithValue("$price", unitPricePaise);
+        cmd.Parameters.AddWithValue("$base", baseQtyMicros);
+        cmd.Parameters.AddWithValue("$tot", lineTotalPaise);
+        cmd.ExecuteNonQuery();
+    }
+
+    private static RawHeldBill? ReadRawHeldBillByIdempotencyKey(
+        SqliteConnection conn,
+        SqliteTransaction tx,
+        string idempotencyKey)
+    {
+        using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = "SELECT id FROM carts WHERE idempotency_key = $key LIMIT 1;";
+        cmd.Parameters.AddWithValue("$key", idempotencyKey);
+        var id = cmd.ExecuteScalar() as string;
+        return id is null ? null : ReadRawHeldBill(conn, tx, id);
+    }
+
+    private static RawHeldBill? ReadRawHeldBill(
+        SqliteConnection conn,
+        SqliteTransaction? tx,
+        string idOrNumber)
+    {
+        using var cmd = conn.CreateCommand();
+        if (tx is not null) cmd.Transaction = tx;
+        cmd.CommandText =
+            """
+            SELECT
+              id, hold_number, idempotency_key, customer_id, customer_name,
+              discount_percent_bps, payment_method, note, status, version,
+              converted_sale_id, business_date, created_at, updated_at
+            FROM carts
+            WHERE id = $key OR hold_number = $key COLLATE NOCASE
+            LIMIT 1;
+            """;
+        cmd.Parameters.AddWithValue("$key", idOrNumber);
+        using var r = cmd.ExecuteReader();
+        if (!r.Read()) return null;
+
+        var id = r.GetString(0);
+        var hnum = r.GetString(1);
+        var ikey = r.GetString(2);
+        var cid = r.GetString(3);
+        var cname = r.GetString(4);
+        var discBps = r.GetInt64(5);
+        var pm = r.GetString(6);
+        var note = r.GetString(7);
+        var status = r.GetString(8);
+        var version = r.GetInt64(9);
+        var convSaleId = r.IsDBNull(10) ? null : r.GetString(10);
+        var bdate = r.GetString(11);
+        var created = r.GetString(12);
+        var updated = r.GetString(13);
+        r.Close();
+
+        var lines = new List<RawHeldBillLine>();
+        using (var lcmd = conn.CreateCommand())
+        {
+            if (tx is not null) lcmd.Transaction = tx;
+            lcmd.CommandText =
+                """
+                SELECT
+                  id, line_index, product_id, product_name, sku, unit, sell_mode,
+                  quantity_micros, unit_price_paise, pricing_base_qty_micros, line_total_paise
+                FROM cart_lines
+                WHERE cart_id = $cid
+                ORDER BY line_index ASC;
+                """;
+            lcmd.Parameters.AddWithValue("$cid", id);
+            using var lr = lcmd.ExecuteReader();
+            while (lr.Read())
+            {
+                lines.Add(new RawHeldBillLine(
+                    lr.GetString(0),
+                    lr.GetInt32(1),
+                    lr.GetString(2),
+                    lr.GetString(3),
+                    lr.GetString(4),
+                    lr.GetString(5),
+                    lr.GetString(6),
+                    lr.GetInt64(7),
+                    lr.GetInt64(8),
+                    lr.GetInt64(9),
+                    lr.GetInt64(10)));
+            }
+        }
+
+        return new RawHeldBill(
+            id, hnum, ikey, cid, cname, discBps, pm, note, status, version,
+            convSaleId, bdate, created, updated, lines);
+    }
+
+    private static HeldBillRecord EnrichHeldBill(
+        SqliteConnection conn,
+        SqliteTransaction? tx,
+        RawHeldBill raw,
+        DateOnly today)
+    {
+        var metaCache = new Dictionary<string, ProductCheckoutMeta?>(StringComparer.Ordinal);
+        var lotCache = new Dictionary<string, long>(StringComparer.Ordinal);
+        var cumulativeByProduct = new Dictionary<string, long>(StringComparer.Ordinal);
+
+        foreach (var line in raw.Lines)
+        {
+            cumulativeByProduct[line.ProductId] = checked(
+                cumulativeByProduct.GetValueOrDefault(line.ProductId, 0L) + line.QuantityMicros);
+        }
+
+        var enrichedLines = new List<HeldBillLineRecord>(raw.Lines.Count);
+        long subtotalPaise = 0;
+        var hasPriceChanges = false;
+        var hasStockIssues = false;
+        var hasInactiveProducts = false;
+
+        foreach (var line in raw.Lines)
+        {
+            if (!metaCache.TryGetValue(line.ProductId, out var meta))
+            {
+                try
+                {
+                    meta = ReadProductCheckoutMeta(conn, tx, line.ProductId);
+                }
+                catch (InvalidOperationException)
+                {
+                    meta = null;
+                }
+                metaCache[line.ProductId] = meta;
+            }
+
+            var exists = meta is not null;
+            var active = meta?.IsActive ?? false;
+            var currPrice = meta?.UnitPricePaise ?? line.UnitPricePaise;
+            var currBase = meta?.PricingBaseQtyMicros ?? line.PricingBaseQtyMicros;
+
+            if (!lotCache.TryGetValue(line.ProductId, out var sellableMicros))
+            {
+                sellableMicros = exists ? ReadProductLotsFefo(conn, tx, line.ProductId, today).SellableMicros : 0L;
+                lotCache[line.ProductId] = sellableMicros;
+            }
+
+            var priceChanged = exists && (currPrice != line.UnitPricePaise || currBase != line.PricingBaseQtyMicros);
+            var reqTotal = cumulativeByProduct.GetValueOrDefault(line.ProductId, line.QuantityMicros);
+            var stockInsufficient = !exists || !active || reqTotal > sellableMicros;
+
+            if (priceChanged) hasPriceChanges = true;
+            if (!exists || !active) hasInactiveProducts = true;
+            if (stockInsufficient) hasStockIssues = true;
+
+            subtotalPaise = checked(subtotalPaise + line.LineTotalPaise);
+
+            enrichedLines.Add(new HeldBillLineRecord(
+                line.Id,
+                line.LineIndex,
+                line.ProductId,
+                line.ProductName,
+                line.Sku,
+                line.Unit,
+                line.SellMode,
+                line.QuantityMicros,
+                line.UnitPricePaise,
+                line.PricingBaseQtyMicros,
+                line.LineTotalPaise,
+                exists,
+                active,
+                currPrice,
+                currBase,
+                priceChanged,
+                sellableMicros,
+                stockInsufficient));
+        }
+
+        var discountPaise = PurchaseStore.RoundDivHalfAwayFromZero(
+            (BigInteger)subtotalPaise * raw.DiscountPercentBps,
+            10_000L);
+        if (discountPaise > subtotalPaise) discountPaise = subtotalPaise;
+        const long taxTotalPaise = 0L;
+        var grandTotalPaise = checked(subtotalPaise - discountPaise + taxTotalPaise);
+
+        return new HeldBillRecord(
+            raw.Id,
+            raw.HoldNumber,
+            raw.IdempotencyKey,
+            raw.CustomerId,
+            raw.CustomerName,
+            raw.DiscountPercentBps,
+            raw.PaymentMethod,
+            raw.Note,
+            raw.Status,
+            raw.Version,
+            raw.ConvertedSaleId,
+            subtotalPaise,
+            discountPaise,
+            taxTotalPaise,
+            grandTotalPaise,
+            hasPriceChanges,
+            hasStockIssues,
+            hasInactiveProducts,
+            raw.BusinessDate,
+            raw.CreatedAt,
+            raw.UpdatedAt,
+            enrichedLines);
+    }
+
+    private static bool MatchesHeldBillPayload(
+        RawHeldBill existing,
+        string customerId,
+        long discountPercentBps,
+        string paymentMethod,
+        string note,
+        List<HeldBillLineInput> lines)
+    {
+        if (!string.Equals(existing.CustomerId, customerId, StringComparison.Ordinal) ||
+            existing.DiscountPercentBps != discountPercentBps ||
+            !string.Equals(existing.PaymentMethod, paymentMethod, StringComparison.Ordinal) ||
+            !string.Equals(existing.Note, note, StringComparison.Ordinal) ||
+            existing.Lines.Count != lines.Count)
+        {
+            return false;
+        }
+
+        for (var i = 0; i < lines.Count; i++)
+        {
+            var e = existing.Lines[i];
+            var req = lines[i];
+            if (!string.Equals(e.ProductId, req.ProductId, StringComparison.Ordinal) ||
+                e.QuantityMicros != req.QuantityMicros)
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // -------------------------------------------------------------------------
+    // Cash register shifts & reconciliation (shifts / cash_movements)
+    // -------------------------------------------------------------------------
+
+    public ShiftResult OpenShift(OpenShiftInput input)
+    {
+        ArgumentNullException.ThrowIfNull(input);
+
+        var idempotencyKey = input.IdempotencyKey?.Trim() ?? string.Empty;
+        if (string.IsNullOrEmpty(idempotencyKey))
+            throw new InvalidOperationException("INVALID_REQUEST_ID:Open shift request ID is required");
+
+        if (input.OpeningCashPaise < 0)
+            throw new InvalidOperationException("INVALID_CASH_AMOUNT:Opening cash cannot be negative");
+
+        var openedBy = string.IsNullOrWhiteSpace(input.OpenedBy)
+            ? "Counter 01"
+            : input.OpenedBy.Trim();
+        var openingNote = input.OpeningNote?.Trim() ?? string.Empty;
+
+        return _db.Write((conn, tx) =>
+        {
+            var existingByKey = ReadShiftByOpenKey(conn, tx, idempotencyKey);
+            if (existingByKey is not null)
+            {
+                if (existingByKey.OpeningCashPaise == input.OpeningCashPaise &&
+                    string.Equals(existingByKey.OpenedBy, openedBy, StringComparison.Ordinal) &&
+                    string.Equals(existingByKey.OpeningNote, openingNote, StringComparison.Ordinal))
+                {
+                    return new ShiftResult(existingByKey, AlreadyCommitted: true);
+                }
+                throw new InvalidOperationException(
+                    "CONFLICT_REQUEST_ID:Open shift request ID was already used with different details.");
+            }
+
+            var currentOpenId = ReadOpenShiftId(conn, tx);
+            if (currentOpenId is not null)
+            {
+                var currentOpen = ReadShiftByIdOrNumber(conn, tx, currentOpenId)!;
+                throw new InvalidOperationException(
+                    $"SHIFT_ALREADY_OPEN:Shift {currentOpen.ShiftNumber} is already open. Close it before opening another shift.");
+            }
+
+            var today = _todayProvider();
+            var businessDate = today.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+            var now = DateTimeOffset.UtcNow.ToString("O");
+            var shiftId = "shf-" + Guid.NewGuid().ToString("N")[..12];
+            var shiftNumber = NextShiftNumber(conn, tx);
+
+            using (var ins = conn.CreateCommand())
+            {
+                ins.Transaction = tx;
+                ins.CommandText =
+                    """
+                    INSERT INTO shifts (
+                      id, shift_number, open_idempotency_key, close_idempotency_key,
+                      opened_by, opening_cash_paise, opening_note, status, version,
+                      expected_cash_paise, business_date, opened_at
+                    ) VALUES (
+                      $id, $snum, $okey, NULL,
+                      $by, $openCash, $onote, 'open', 1,
+                      $openCash, $bdate, $openedAt
+                    );
+                    """;
+                ins.Parameters.AddWithValue("$id", shiftId);
+                ins.Parameters.AddWithValue("$snum", shiftNumber);
+                ins.Parameters.AddWithValue("$okey", idempotencyKey);
+                ins.Parameters.AddWithValue("$by", openedBy);
+                ins.Parameters.AddWithValue("$openCash", input.OpeningCashPaise);
+                ins.Parameters.AddWithValue("$onote", openingNote);
+                ins.Parameters.AddWithValue("$bdate", businessDate);
+                ins.Parameters.AddWithValue("$openedAt", now);
+                ins.ExecuteNonQuery();
+            }
+
+            var created = ReadShiftByIdOrNumber(conn, tx, shiftId)!;
+            return new ShiftResult(created, AlreadyCommitted: false);
+        });
+    }
+
+    public ShiftRecord? GetActiveShift()
+    {
+        return _db.Read(conn =>
+        {
+            var openId = ReadOpenShiftId(conn, null);
+            return openId is null ? null : ReadShiftByIdOrNumber(conn, null, openId);
+        });
+    }
+
+    public ShiftRecord? GetShift(string shiftIdOrNumber)
+    {
+        if (string.IsNullOrWhiteSpace(shiftIdOrNumber)) return null;
+        var key = shiftIdOrNumber.Trim();
+        return _db.Read(conn => ReadShiftByIdOrNumber(conn, null, key));
+    }
+
+    public IReadOnlyList<ShiftRecord> ListShifts(int limit = 50)
+    {
+        var cappedLimit = Math.Clamp(limit, 1, 200);
+        return _db.Read(conn =>
+        {
+            var ids = new List<string>();
+            using (var cmd = conn.CreateCommand())
+            {
+                cmd.CommandText =
+                    """
+                    SELECT id
+                    FROM shifts
+                    ORDER BY CASE WHEN status = 'open' THEN 0 ELSE 1 END ASC, opened_at DESC, rowid DESC
+                    LIMIT $lim;
+                    """;
+                cmd.Parameters.AddWithValue("$lim", cappedLimit);
+                using var r = cmd.ExecuteReader();
+                while (r.Read()) ids.Add(r.GetString(0));
+            }
+
+            var list = new List<ShiftRecord>(ids.Count);
+            foreach (var id in ids)
+            {
+                var rec = ReadShiftByIdOrNumber(conn, null, id);
+                if (rec is not null) list.Add(rec);
+            }
+            return list;
+        });
+    }
+
+    public CashMovementResult RecordCashMovement(CashMovementInput input)
+    {
+        ArgumentNullException.ThrowIfNull(input);
+
+        var idempotencyKey = input.IdempotencyKey?.Trim() ?? string.Empty;
+        if (string.IsNullOrEmpty(idempotencyKey))
+            throw new InvalidOperationException("INVALID_REQUEST_ID:Cash movement request ID is required");
+
+        var shiftKey = input.ShiftId?.Trim() ?? string.Empty;
+        if (string.IsNullOrEmpty(shiftKey))
+            throw new InvalidOperationException("SHIFT_NOT_FOUND");
+
+        var movementType = (input.MovementType ?? string.Empty).Trim().ToLowerInvariant();
+        if (movementType is not ("cash_in" or "cash_out"))
+            throw new InvalidOperationException("INVALID_MOVEMENT_TYPE:Movement type must be cash_in or cash_out");
+
+        if (input.AmountPaise <= 0)
+            throw new InvalidOperationException("INVALID_CASH_AMOUNT:Cash movement amount must be greater than 0");
+
+        var reason = input.Reason?.Trim() ?? string.Empty;
+        if (string.IsNullOrEmpty(reason))
+            throw new InvalidOperationException("INVALID_REASON:Reason is required for cash movements");
+
+        return _db.Write((conn, tx) =>
+        {
+            var existingMov = ReadCashMovementByIdempotencyKey(conn, tx, idempotencyKey);
+            if (existingMov is not null)
+            {
+                var ownerShift = ReadShiftByIdOrNumber(conn, tx, existingMov.ShiftId)!;
+                var matchedShift = string.Equals(ownerShift.Id, shiftKey, StringComparison.Ordinal) ||
+                                   string.Equals(ownerShift.ShiftNumber, shiftKey, StringComparison.OrdinalIgnoreCase);
+                if (matchedShift &&
+                    string.Equals(existingMov.MovementType, movementType, StringComparison.Ordinal) &&
+                    existingMov.AmountPaise == input.AmountPaise &&
+                    string.Equals(existingMov.Reason, reason, StringComparison.Ordinal))
+                {
+                    return new CashMovementResult(existingMov, ownerShift, AlreadyCommitted: true);
+                }
+                throw new InvalidOperationException(
+                    "CONFLICT_REQUEST_ID:Cash movement request ID was already used with different details.");
+            }
+
+            var shift = ReadShiftByIdOrNumber(conn, tx, shiftKey)
+                ?? throw new InvalidOperationException("SHIFT_NOT_FOUND");
+            if (!string.Equals(shift.Status, "open", StringComparison.Ordinal))
+            {
+                throw new InvalidOperationException(
+                    $"SHIFT_ALREADY_CLOSED:Shift {shift.ShiftNumber} is closed and cannot record cash movements.");
+            }
+
+            var now = DateTimeOffset.UtcNow.ToString("O");
+            var movId = "cmov-" + Guid.NewGuid().ToString("N")[..12];
+
+            using (var ins = conn.CreateCommand())
+            {
+                ins.Transaction = tx;
+                ins.CommandText =
+                    """
+                    INSERT INTO cash_movements (
+                      id, shift_id, idempotency_key, movement_type, amount_paise, reason, created_at
+                    ) VALUES (
+                      $id, $sid, $key, $type, $amt, $reason, $created
+                    );
+                    """;
+                ins.Parameters.AddWithValue("$id", movId);
+                ins.Parameters.AddWithValue("$sid", shift.Id);
+                ins.Parameters.AddWithValue("$key", idempotencyKey);
+                ins.Parameters.AddWithValue("$type", movementType);
+                ins.Parameters.AddWithValue("$amt", input.AmountPaise);
+                ins.Parameters.AddWithValue("$reason", reason);
+                ins.Parameters.AddWithValue("$created", now);
+                ins.ExecuteNonQuery();
+            }
+
+            using (var bump = conn.CreateCommand())
+            {
+                bump.Transaction = tx;
+                bump.CommandText = "UPDATE shifts SET version = version + 1 WHERE id = $sid AND status = 'open';";
+                bump.Parameters.AddWithValue("$sid", shift.Id);
+                bump.ExecuteNonQuery();
+            }
+
+            var refreshedShift = ReadShiftByIdOrNumber(conn, tx, shift.Id)!;
+            var createdMov = refreshedShift.CashMovements.First(m => m.Id == movId);
+            return new CashMovementResult(createdMov, refreshedShift, AlreadyCommitted: false);
+        });
+    }
+
+    public ShiftResult CloseShift(CloseShiftInput input)
+    {
+        ArgumentNullException.ThrowIfNull(input);
+
+        var idempotencyKey = input.IdempotencyKey?.Trim() ?? string.Empty;
+        if (string.IsNullOrEmpty(idempotencyKey))
+            throw new InvalidOperationException("INVALID_REQUEST_ID:Close shift request ID is required");
+
+        var shiftKey = input.ShiftId?.Trim() ?? string.Empty;
+        if (string.IsNullOrEmpty(shiftKey))
+            throw new InvalidOperationException("SHIFT_NOT_FOUND");
+
+        if (input.CountedCashPaise < 0)
+            throw new InvalidOperationException("INVALID_CASH_AMOUNT:Counted closing cash cannot be negative");
+
+        var closingNote = input.ClosingNote?.Trim() ?? string.Empty;
+
+        return _db.Write((conn, tx) =>
+        {
+            var existingByCloseKey = ReadShiftByCloseKey(conn, tx, idempotencyKey);
+            if (existingByCloseKey is not null)
+            {
+                var matchedShift = string.Equals(existingByCloseKey.Id, shiftKey, StringComparison.Ordinal) ||
+                                   string.Equals(existingByCloseKey.ShiftNumber, shiftKey, StringComparison.OrdinalIgnoreCase);
+                if (matchedShift &&
+                    existingByCloseKey.CountedCashPaise == input.CountedCashPaise &&
+                    string.Equals(existingByCloseKey.ClosingNote, closingNote, StringComparison.Ordinal))
+                {
+                    return new ShiftResult(existingByCloseKey, AlreadyCommitted: true);
+                }
+                throw new InvalidOperationException(
+                    "CONFLICT_REQUEST_ID:Close shift request ID was already used with different closing details.");
+            }
+
+            var existing = ReadShiftByIdOrNumber(conn, tx, shiftKey)
+                ?? throw new InvalidOperationException("SHIFT_NOT_FOUND");
+            if (!string.Equals(existing.Status, "open", StringComparison.Ordinal))
+            {
+                throw new InvalidOperationException(
+                    $"SHIFT_ALREADY_CLOSED:Shift {existing.ShiftNumber} is already closed.");
+            }
+            if (input.ExpectedVersion.HasValue && existing.Version != input.ExpectedVersion.Value)
+            {
+                throw new InvalidOperationException(
+                    $"CONFLICT_VERSION:Shift {existing.ShiftNumber} changed (version {existing.Version}). Refresh before closing.");
+            }
+
+            var agg = ComputeOpenShiftTotals(conn, tx, existing.Id, existing.OpeningCashPaise);
+            var discrepancyPaise = checked(input.CountedCashPaise - agg.ExpectedCashPaise);
+            var now = DateTimeOffset.UtcNow.ToString("O");
+
+            using (var upd = conn.CreateCommand())
+            {
+                upd.Transaction = tx;
+                upd.CommandText =
+                    """
+                    UPDATE shifts
+                    SET status = 'closed',
+                        close_idempotency_key = $ckey,
+                        version = version + 1,
+                        cash_sales_paise = $cashSales,
+                        upi_sales_paise = $upiSales,
+                        card_sales_paise = $cardSales,
+                        cash_refunds_paise = $cashRefunds,
+                        upi_refunds_paise = $upiRefunds,
+                        card_refunds_paise = $cardRefunds,
+                        cash_in_paise = $cashIn,
+                        cash_out_paise = $cashOut,
+                        expected_cash_paise = $expected,
+                        counted_cash_paise = $counted,
+                        discrepancy_paise = $disc,
+                        closing_note = $cnote,
+                        closed_at = $closedAt
+                    WHERE id = $id AND status = 'open' AND version = $ver;
+                    """;
+                upd.Parameters.AddWithValue("$ckey", idempotencyKey);
+                upd.Parameters.AddWithValue("$cashSales", agg.CashSalesPaise);
+                upd.Parameters.AddWithValue("$upiSales", agg.UpiSalesPaise);
+                upd.Parameters.AddWithValue("$cardSales", agg.CardSalesPaise);
+                upd.Parameters.AddWithValue("$cashRefunds", agg.CashRefundsPaise);
+                upd.Parameters.AddWithValue("$upiRefunds", agg.UpiRefundsPaise);
+                upd.Parameters.AddWithValue("$cardRefunds", agg.CardRefundsPaise);
+                upd.Parameters.AddWithValue("$cashIn", agg.CashInPaise);
+                upd.Parameters.AddWithValue("$cashOut", agg.CashOutPaise);
+                upd.Parameters.AddWithValue("$expected", agg.ExpectedCashPaise);
+                upd.Parameters.AddWithValue("$counted", input.CountedCashPaise);
+                upd.Parameters.AddWithValue("$disc", discrepancyPaise);
+                upd.Parameters.AddWithValue("$cnote", closingNote);
+                upd.Parameters.AddWithValue("$closedAt", now);
+                upd.Parameters.AddWithValue("$id", existing.Id);
+                upd.Parameters.AddWithValue("$ver", existing.Version);
+                if (upd.ExecuteNonQuery() != 1)
+                {
+                    throw new InvalidOperationException(
+                        $"CONFLICT_VERSION:Shift {existing.ShiftNumber} changed concurrently while closing.");
+                }
+            }
+
+            var closed = ReadShiftByIdOrNumber(conn, tx, existing.Id)!;
+            return new ShiftResult(closed, AlreadyCommitted: false);
+        });
+    }
+
+    private sealed record ShiftTotalsAggregate(
+        long CashSalesPaise,
+        long UpiSalesPaise,
+        long CardSalesPaise,
+        long CashRefundsPaise,
+        long UpiRefundsPaise,
+        long CardRefundsPaise,
+        long CashInPaise,
+        long CashOutPaise,
+        long ExpectedCashPaise);
+
+    private static string NextShiftNumber(SqliteConnection conn, SqliteTransaction tx) =>
+        NextSequenceNumber(conn, tx, "shift_seq", "SHF");
+
+    private static string? ReadOpenShiftId(SqliteConnection conn, SqliteTransaction? tx)
+    {
+        using var cmd = conn.CreateCommand();
+        if (tx is not null) cmd.Transaction = tx;
+        cmd.CommandText = "SELECT id FROM shifts WHERE status = 'open' LIMIT 1;";
+        return cmd.ExecuteScalar() as string;
+    }
+
+    private static ShiftRecord? ReadShiftByOpenKey(SqliteConnection conn, SqliteTransaction tx, string key)
+    {
+        using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = "SELECT id FROM shifts WHERE open_idempotency_key = $k LIMIT 1;";
+        cmd.Parameters.AddWithValue("$k", key);
+        var id = cmd.ExecuteScalar() as string;
+        return id is null ? null : ReadShiftByIdOrNumber(conn, tx, id);
+    }
+
+    private static ShiftRecord? ReadShiftByCloseKey(SqliteConnection conn, SqliteTransaction tx, string key)
+    {
+        using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = "SELECT id FROM shifts WHERE close_idempotency_key = $k LIMIT 1;";
+        cmd.Parameters.AddWithValue("$k", key);
+        var id = cmd.ExecuteScalar() as string;
+        return id is null ? null : ReadShiftByIdOrNumber(conn, tx, id);
+    }
+
+    private static CashMovementRecord? ReadCashMovementByIdempotencyKey(
+        SqliteConnection conn,
+        SqliteTransaction tx,
+        string key)
+    {
+        using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText =
+            """
+            SELECT id, shift_id, idempotency_key, movement_type, amount_paise, reason, created_at
+            FROM cash_movements
+            WHERE idempotency_key = $k
+            LIMIT 1;
+            """;
+        cmd.Parameters.AddWithValue("$k", key);
+        using var r = cmd.ExecuteReader();
+        if (!r.Read()) return null;
+        return new CashMovementRecord(
+            r.GetString(0),
+            r.GetString(1),
+            r.GetString(2),
+            r.GetString(3),
+            r.GetInt64(4),
+            r.GetString(5),
+            r.GetString(6));
+    }
+
+    private static ShiftTotalsAggregate ComputeOpenShiftTotals(
+        SqliteConnection conn,
+        SqliteTransaction? tx,
+        string shiftId,
+        long openingCashPaise)
+    {
+        long cashSales = 0, upiSales = 0, cardSales = 0;
+        using (var scmd = conn.CreateCommand())
+        {
+            if (tx is not null) scmd.Transaction = tx;
+            scmd.CommandText =
+                """
+                SELECT payment_method, COALESCE(SUM(grand_total_paise), 0)
+                FROM sales
+                WHERE shift_id = $sid AND status = 'completed'
+                GROUP BY payment_method;
+                """;
+            scmd.Parameters.AddWithValue("$sid", shiftId);
+            using var sr = scmd.ExecuteReader();
+            while (sr.Read())
+            {
+                var pm = sr.GetString(0);
+                var sum = sr.GetInt64(1);
+                if (pm == "cash") cashSales = sum;
+                else if (pm == "upi") upiSales = sum;
+                else if (pm == "card") cardSales = sum;
+            }
+        }
+
+        long cashRefunds = 0, upiRefunds = 0, cardRefunds = 0;
+        using (var rcmd = conn.CreateCommand())
+        {
+            if (tx is not null) rcmd.Transaction = tx;
+            rcmd.CommandText =
+                """
+                SELECT refund_method, COALESCE(SUM(total_refund_paise), 0)
+                FROM returns
+                WHERE shift_id = $sid
+                GROUP BY refund_method;
+                """;
+            rcmd.Parameters.AddWithValue("$sid", shiftId);
+            using var rr = rcmd.ExecuteReader();
+            while (rr.Read())
+            {
+                var rm = rr.GetString(0);
+                var sum = rr.GetInt64(1);
+                if (rm == "cash") cashRefunds = sum;
+                else if (rm == "upi") upiRefunds = sum;
+                else if (rm == "card") cardRefunds = sum;
+            }
+        }
+
+        long cashIn = 0, cashOut = 0;
+        using (var mcmd = conn.CreateCommand())
+        {
+            if (tx is not null) mcmd.Transaction = tx;
+            mcmd.CommandText =
+                """
+                SELECT movement_type, COALESCE(SUM(amount_paise), 0)
+                FROM cash_movements
+                WHERE shift_id = $sid
+                GROUP BY movement_type;
+                """;
+            mcmd.Parameters.AddWithValue("$sid", shiftId);
+            using var mr = mcmd.ExecuteReader();
+            while (mr.Read())
+            {
+                var mt = mr.GetString(0);
+                var sum = mr.GetInt64(1);
+                if (mt == "cash_in") cashIn = sum;
+                else if (mt == "cash_out") cashOut = sum;
+            }
+        }
+
+        var expectedCash = checked(openingCashPaise + cashSales + cashIn - cashRefunds - cashOut);
+        return new ShiftTotalsAggregate(
+            cashSales, upiSales, cardSales,
+            cashRefunds, upiRefunds, cardRefunds,
+            cashIn, cashOut, expectedCash);
+    }
+
+    private static ShiftRecord? ReadShiftByIdOrNumber(
+        SqliteConnection conn,
+        SqliteTransaction? tx,
+        string idOrNumber)
+    {
+        using var cmd = conn.CreateCommand();
+        if (tx is not null) cmd.Transaction = tx;
+        cmd.CommandText =
+            """
+            SELECT
+              id, shift_number, open_idempotency_key, close_idempotency_key,
+              opened_by, opening_cash_paise, opening_note, status, version,
+              cash_sales_paise, upi_sales_paise, card_sales_paise,
+              cash_refunds_paise, upi_refunds_paise, card_refunds_paise,
+              cash_in_paise, cash_out_paise, expected_cash_paise,
+              counted_cash_paise, discrepancy_paise, closing_note,
+              business_date, opened_at, closed_at
+            FROM shifts
+            WHERE id = $key OR shift_number = $key COLLATE NOCASE
+            LIMIT 1;
+            """;
+        cmd.Parameters.AddWithValue("$key", idOrNumber);
+        using var r = cmd.ExecuteReader();
+        if (!r.Read()) return null;
+
+        var id = r.GetString(0);
+        var snum = r.GetString(1);
+        var okey = r.GetString(2);
+        var ckey = r.IsDBNull(3) ? null : r.GetString(3);
+        var openedBy = r.GetString(4);
+        var openCash = r.GetInt64(5);
+        var openNote = r.GetString(6);
+        var status = r.GetString(7);
+        var version = r.GetInt64(8);
+        var storedCashSales = r.GetInt64(9);
+        var storedUpiSales = r.GetInt64(10);
+        var storedCardSales = r.GetInt64(11);
+        var storedCashRef = r.GetInt64(12);
+        var storedUpiRef = r.GetInt64(13);
+        var storedCardRef = r.GetInt64(14);
+        var storedCashIn = r.GetInt64(15);
+        var storedCashOut = r.GetInt64(16);
+        var storedExpected = r.GetInt64(17);
+        long? counted = r.IsDBNull(18) ? null : r.GetInt64(18);
+        long? discrepancy = r.IsDBNull(19) ? null : r.GetInt64(19);
+        var closeNote = r.GetString(20);
+        var bdate = r.GetString(21);
+        var openedAt = r.GetString(22);
+        var closedAt = r.IsDBNull(23) ? null : r.GetString(23);
+        r.Close();
+
+        var movements = new List<CashMovementRecord>();
+        using (var mcmd = conn.CreateCommand())
+        {
+            if (tx is not null) mcmd.Transaction = tx;
+            mcmd.CommandText =
+                """
+                SELECT id, shift_id, idempotency_key, movement_type, amount_paise, reason, created_at
+                FROM cash_movements
+                WHERE shift_id = $sid
+                ORDER BY created_at DESC, rowid DESC;
+                """;
+            mcmd.Parameters.AddWithValue("$sid", id);
+            using var mr = mcmd.ExecuteReader();
+            while (mr.Read())
+            {
+                movements.Add(new CashMovementRecord(
+                    mr.GetString(0),
+                    mr.GetString(1),
+                    mr.GetString(2),
+                    mr.GetString(3),
+                    mr.GetInt64(4),
+                    mr.GetString(5),
+                    mr.GetString(6)));
+            }
+        }
+
+        long cashSales, upiSales, cardSales, cashRef, upiRef, cardRef, cashIn, cashOut, expectedCash;
+        if (string.Equals(status, "open", StringComparison.Ordinal))
+        {
+            var agg = ComputeOpenShiftTotals(conn, tx, id, openCash);
+            cashSales = agg.CashSalesPaise;
+            upiSales = agg.UpiSalesPaise;
+            cardSales = agg.CardSalesPaise;
+            cashRef = agg.CashRefundsPaise;
+            upiRef = agg.UpiRefundsPaise;
+            cardRef = agg.CardRefundsPaise;
+            cashIn = agg.CashInPaise;
+            cashOut = agg.CashOutPaise;
+            expectedCash = agg.ExpectedCashPaise;
+        }
+        else
+        {
+            cashSales = storedCashSales;
+            upiSales = storedUpiSales;
+            cardSales = storedCardSales;
+            cashRef = storedCashRef;
+            upiRef = storedUpiRef;
+            cardRef = storedCardRef;
+            cashIn = storedCashIn;
+            cashOut = storedCashOut;
+            expectedCash = storedExpected;
+        }
+
+        return new ShiftRecord(
+            id, snum, okey, ckey, openedBy, openCash, openNote, status, version,
+            cashSales, upiSales, cardSales, cashRef, upiRef, cardRef,
+            cashIn, cashOut, expectedCash, counted, discrepancy, closeNote,
+            bdate, openedAt, closedAt, movements);
     }
 }
