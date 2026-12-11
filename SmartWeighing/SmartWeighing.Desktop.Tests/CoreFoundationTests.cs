@@ -271,6 +271,28 @@ public sealed class CoreFoundationTests : IDisposable
         using var restoredCtx = DatabaseInitializer.Initialize(new DatabaseOptions(restoredPath));
         AssertEqual(1, restoredCtx.Products.List().Count, "Restored product count must match");
         AssertEqual(5m, restoredCtx.Products.List()[0]["currentStock"]?.GetValue<decimal>() ?? 0m, "Restored stock must match");
+        var migrationCount = restoredCtx.Database.Read(conn =>
+        {
+            using var migration = conn.CreateCommand();
+            migration.CommandText =
+                """
+                SELECT COUNT(*)
+                FROM schema_migrations
+                WHERE version IN (
+                  '010_product_selling_price_paise',
+                  '011_database_integrity_protections'
+                );
+                """;
+            return Convert.ToInt32(migration.ExecuteScalar());
+        });
+        AssertEqual(2, migrationCount, "Restored database has migrations 010 and 011 exactly once");
+        AssertTrue(restoredCtx.Database.Read(conn =>
+        {
+            using var trigger = conn.CreateCommand();
+            trigger.CommandText =
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'trigger' AND name = 'trg_stock_movements_no_delete';";
+            return Convert.ToInt64(trigger.ExecuteScalar()) == 1;
+        }), "Restored database includes migration 011 integrity triggers");
         var login = restoredCtx.Auth.AuthenticateWithPassword("backup_owner", "BackupPass!2026");
         AssertTrue(login.Succeeded, "Restored Owner credential must authenticate");
     }

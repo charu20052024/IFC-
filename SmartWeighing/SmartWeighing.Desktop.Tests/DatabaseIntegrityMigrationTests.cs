@@ -482,6 +482,120 @@ public sealed class DatabaseIntegrityMigrationTests : IDisposable
             "CASH_MOVEMENT_ACCOUNTING_FIELDS_IMMUTABLE");
     }
 
+    public void Migration010And011_RehearseRepresentativeHistoricalDatabase()
+    {
+        using var context = DatabaseInitializer.Initialize(
+            new DatabaseOptions(_dbPath));
+
+        var product = context.Products.Save(new System.Text.Json.Nodes.JsonObject
+        {
+            ["nameEn"] = "Rehearsal Tomato",
+            ["shortLabel"] = "TOM",
+            ["category"] = "Vegetables",
+            ["sellMode"] = "weight",
+            ["unit"] = "kg",
+            ["sellingPrice"] = 60m,
+            ["isActive"] = true,
+            ["skuAuto"] = true,
+            ["pluAuto"] = true,
+        });
+        var productId = product["id"]!.GetValue<string>();
+
+        var supplier = context.Purchases.SaveSupplier(
+            new SupplierInput(null, "REH-SUP", "Rehearsal Supplier"));
+        var receipt = context.Purchases.SaveDraft(new PurchaseDraftInput(
+            null,
+            supplier.Id,
+            "REH-INV-001",
+            "2026-12-11",
+            "2026-12-11",
+            "",
+            "",
+            "exclusive",
+            0,
+            [
+                new PurchaseLineInput(
+                    productId,
+                    1000000,
+                    1000000,
+                    4000,
+                    0)
+            ]));
+        context.Purchases.Confirm(receipt.Id);
+
+        var shift = context.Sales.OpenShift(
+            new OpenShiftInput(
+                "reh-open",
+                10000,
+                "Rehearsal",
+                "Rehearsal shift"));
+        var sale = context.Sales.FinalizeSale(
+            new FinalizeSaleInput(
+                "reh-sale",
+                "walk-in",
+                "Walk-in",
+                0,
+                "cash",
+                6000,
+                [new PosCheckoutLineInput(productId, 1000000)]));
+
+        var originalSaleLinePrice = sale.Sale.Lines[0].UnitPricePaise;
+        AssertTrue(originalSaleLinePrice == 6000, "Sale-line snapshot remains 6000 paise");
+
+        var held = context.Sales.HoldBill(new HoldBillInput(
+            "reh-held",
+            "walk-in",
+            "Walk-in",
+            0,
+            "cash",
+            "Rehearsal held bill",
+            [new HeldBillLineInput(productId, 500000)]));
+        AssertTrue(held.HeldBill.Status == "held", "Held bill remains intact");
+
+        var migrationCheck = context.Database.Read(conn =>
+        {
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText =
+                """
+                SELECT COUNT(*)
+                FROM schema_migrations
+                WHERE version IN (
+                  '010_product_selling_price_paise',
+                  '011_database_integrity_protections'
+                );
+                """;
+            return Convert.ToInt64(cmd.ExecuteScalar(), CultureInfo.InvariantCulture);
+        });
+        AssertTrue(migrationCheck == 2, "Migration 010 and 011 are each recorded once");
+
+        context.Database.Read(conn =>
+        {
+            using var integrity = conn.CreateCommand();
+            integrity.CommandText = "PRAGMA integrity_check;";
+            AssertTrue(
+                (integrity.ExecuteScalar() as string) == "ok",
+                "Rehearsal database integrity_check returns ok");
+
+            using var foreignKeys = conn.CreateCommand();
+            foreignKeys.CommandText = "PRAGMA foreign_key_check;";
+            using var rows = foreignKeys.ExecuteReader();
+            AssertTrue(!rows.Read(), "Rehearsal database has no foreign-key violations");
+            return true;
+        });
+
+        var currentSaleLinePrice = context.Database.Read(conn =>
+        {
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText =
+                "SELECT unit_price_paise FROM sale_lines WHERE id = $id;";
+            cmd.Parameters.AddWithValue("$id", sale.Sale.Lines[0].Id);
+            return Convert.ToInt64(cmd.ExecuteScalar(), CultureInfo.InvariantCulture);
+        });
+        AssertTrue(
+            currentSaleLinePrice == originalSaleLinePrice,
+            "Historical sale-line snapshot is unchanged after migrations");
+    }
+
     public void ReturnsAndReturnLinesProtectCompletedReturnRecords()
     {
         using var context = DatabaseInitializer.Initialize(

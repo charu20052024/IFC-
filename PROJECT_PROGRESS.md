@@ -1252,4 +1252,163 @@
   3. Prepare an atomic release backup and migration procedure.
   4. Stop the application before controlled migration.
   5. Run migrations 010 and 011 on the live database only through the authorized release process.
+
+## 49. Phase C — Full Regression and Migration Rehearsal (`2026-12-11`)
+
+- **Status:** **Automated verification reported successful in isolated databases**
+- **Scope:** Reviewed migration 010/011 implementation and registration, rehearsed migrations 010/011 with representative historical records, ran POS/purchase/held-bill/return/shift service regressions, and verified SQLite backup/restore behavior.
+- **Implementation review:** Verified migration 010 and migration 011 run from [DatabaseInitializer.cs](./SmartWeighing/SmartWeighing.Core/Data/DatabaseInitializer.cs) after migrations 001–009.
+  - Migration 010 backfills `products.selling_price_paise`.
+  - Migration 011 installs database integrity triggers only after migration 010 is present.
+  - Migration 011 validates the required inventory, sales, purchase, return, cart and shift tables before trigger installation.
+  - Migration/trigger failures remain atomic under `SqliteDatabase.Write`.
+- **Migration rehearsal:** Added representative historical migration coverage in [DatabaseIntegrityMigrationTests.cs](./SmartWeighing/SmartWeighing.Desktop.Tests/DatabaseIntegrityMigrationTests.cs).
+  - Migration 010 and migration 011 execute successfully in isolated databases.
+  - Migration 010 and migration 011 are each recorded once.
+  - Existing sale-line paise snapshots remain unchanged.
+  - Representative products, purchases, sales, held bills and shifts remain accessible.
+  - Migration rollback is verified when migration 010 is missing.
+  - `PRAGMA integrity_check` returned `ok`.
+  - `PRAGMA foreign_key_check` returned no violations.
+- **Full POS regression:** The complete Windows suite passed existing product, purchase, POS, FEFO, held-bill, return, shift, auth and remote-foundation paths.
+- **Frontend rounding correction:** [formatCurrency.ts](./SmartWeighing/smartweighing-ui/src/shell/formatCurrency.ts) and [posCheckoutService.test.ts](./SmartWeighing/smartweighing-ui/src/shell/services/posCheckoutService.test.ts) now have decimal paise rounding coverage for midpoint and scientific-number cases.
+- **Backup and restore verification:** [CoreFoundationTests.cs](./SmartWeighing/SmartWeighing.Desktop.Tests/CoreFoundationTests.cs) verifies that SQLite Online Backup captures active WAL data, restored databases pass integrity and foreign-key checks, products and ledger stock remain readable, migration history remains intact, migration 010/011 rows remain recorded once, and integrity triggers remain present.
+- **Automated verification reported:**
+  - `.NET Release build`: **successful, 0 errors**
+  - Windows test executable: **119 passed, 0 failed**
+  - Frontend Vitest suite: **75 passed, 0 failed**
+  - Frontend production build: **successful**
+  - `git diff --check`: **passed**
+  - NuGet vulnerability metadata reported existing `NU1900` warnings and `NU1903` warnings for `SQLitePCLRaw.lib.e_sqlite3` 2.1.11
+- **Defects found and corrected:** A duplicate frontend test import was removed. No test assertion was weakened to obtain a passing result.
+- **Live database status:**
+  - A read-only live database preflight confirmed `integrity_check=ok` and no foreign-key violations.
+  - The live database currently reports migrations `001` through `011`.
+  - The live `products` table currently contains `selling_price_paise`.
+  - No migration 010 or migration 011 SQL was executed against the live database during this Phase C session.
+  - The database file metadata was not changed by the read-only preflight.
+  - The prior controlled-live-migration mechanism or earlier application startup is the unresolved point if migration timing/cause must be established for release audit; no live deployment or live migration command was run here.
+- **Release readiness:**
+  - Automated migration rehearsal, trigger behavior and backup/restore tests pass.
+  - Controlled live migration is not required as the next phase if migrations 010/011 are already present, but a live data reconciliation and backup audit remains required before release.
+  - Verify live product JSON/REAL/paise values, representative sale/purchase/return/shift records and trigger installation on the live copy before production deployment.
+  - Hardware, live-store and physical printer/scanner verification remain outside this database phase.
+
+## 50. Phase D — Read-Only Live Database Reconciliation (`2026-12-11`)
+
+- **Status:** **Read-only reconciliation completed; no live database changes made**
+- **Scope:** Inspected `%LOCALAPPDATA%\SmartWeighing\weighpos.db` through a read-only SQLite connection. This phase did not run migrations or application workflows, and did not create, alter or delete database objects or records.
+- **Live database identity:** `C:\Users\LOQ\AppData\Local\SmartWeighing\weighpos.db`
+  - Live file length: **475,136 bytes**
+  - SQLite journal mode: **WAL**
+  - `integrity_check`: **ok**
+  - `foreign_key_check`: **no violations**
+- **Database writer state:** At inspection time, `SmartWeighing.Desktop.exe` was running, with process ID `5356` and start time `2026-12-11 21:00:42` local time. The process may keep WAL/SHM files open, but this reconciliation used read-only SQLite access and did not issue an application mutation.
+- **Migration history table:**
+  - `schema_migrations.version`: `TEXT PRIMARY KEY`
+  - `schema_migrations.applied_at`: `TEXT NOT NULL`
+  - Migration rows contain timestamps, but the table does not identify the executable, process, user or migration source.
+- **Exact recorded migrations:**
+  - `001_products_baseline` — `2026-12-08T14:50:42.4368714+00:00`
+  - `002_purchases_draft_schema` — `2026-12-08T14:51:13.8587202+00:00`
+  - `003_purchases_confirmation_stock` — `2026-12-09T06:10:28.4969507+00:00`
+  - `004_pos_sales_fefo` — `2026-12-09T15:05:18.9095794+00:00`
+  - `005_pos_sales_returns` — `2026-12-09T15:05:18.9105165+00:00`
+  - `006_pos_held_bills` — `2026-12-10T12:08:16.0969138+00:00`
+  - `007_pos_shifts_cash` — `2026-12-10T12:34:06.0392458+00:00`
+  - `008_users_roles_audit` — `2026-12-10T14:04:56.4260084+00:00`
+  - `009_multi_terminal_enrollment` — `2026-12-11T12:44:46.3073936+00:00`
+  - `010_product_selling_price_paise` — `2026-12-11T15:30:43.6179697+00:00`
+  - `011_database_integrity_protections` — `2026-12-11T15:30:43.6416392+00:00`
+- **Migration provenance:**
+  - It is confirmed that migrations 010 and 011 were recorded on `2026-12-11`.
+  - The applied-at values are `2026-12-11T15:30:43.6179697+00:00` and `2026-12-11T15:30:43.6416392+00:00`.
+  - In India Standard Time these are approximately `2026-12-11 21:00:43`.
+  - The running desktop process started at `2026-12-11 21:00:42` local time, within approximately one second of migration 010/011 application time.
+  - This timing strongly suggests application startup was when migrations 010 and 011 ran. It is not direct command/log proof, and the migration table alone cannot identify the executable or exact initiating action.
+  - Project progress, source code and migration timestamps are consistent with migrations running through `DatabaseInitializer`, which initializes migration 010 through `ProductStore` and migration 011 through `DatabaseIntegrityMigration`.
+  - No application log or standalone backup metadata was available under `%LOCALAPPDATA%\SmartWeighing` to establish stronger provenance.
+  - No `backup_history` table or backup files were found in the live data directory.
+- **Migration 010 live verification:**
+  - `products.selling_price_paise` exists as `INTEGER`.
+  - The live database contains 29 products.
+  - JSON and REAL legacy prices matched all 29 products during conversion.
+  - `paise` values match legacy JSON and REAL values for all 29 products.
+  - 29 `MATCH`
+  - 0 `JSON_ONLY`
+  - 0 `REAL_ONLY`
+  - 0 `CONFLICT`
+  - 0 `INVALID_JSON`
+  - 0 `INVALID_PRICE`
+  - 0 `MISSING_PRICE`
+  - 0 `PAISE_MISMATCH`
+- **Migration 011 live verification:**
+  - The live database contains 36 triggers.
+  - Migration 010 and migration 011 define 32 expected trigger names:
+    - 2 paise validation triggers
+    - 30 database integrity protection triggers
+  - All 32 expected migration 010/011 trigger names are present.
+  - No duplicate trigger names are present.
+  - No migration 010/011 trigger is missing.
+  - Additional triggers are existing infrastructure triggers, not unexpected migration 011 duplicates:
+    - `trg_audit_events_no_update`
+    - `trg_audit_events_no_delete`
+    - `trg_shifts_require_terminal_insert`
+    - `trg_shifts_require_terminal_update`
+- **Trigger definitions:** Live trigger SQL matches the migration source behavior for the observed `BEFORE UPDATE` and `BEFORE DELETE` accounting protections, status transitions, draft purchase and held-cart parent checks, and terminal/shift requirements. Trigger text can differ in line ending/whitespace, but operation and `RAISE` behavior match.
+- **Business record counts:**
+  - 29 products
+  - 2 purchases
+  - 2 purchase lines
+  - 5 sales
+  - 5 sale lines
+  - 5 payments
+  - 0 returns
+  - 0 return lines
+  - 1 cart
+  - 1 cart line
+  - 1 shift
+  - 1 cash movement
+  - 9 stock movements
+  - 4 stock-balance rows
+- **Relationship consistency:**
+  - No orphan purchase/supplier relationship
+  - No orphan purchase line/purchase/product relationship
+  - No orphan sale/shift relationship
+  - No orphan sale line/sale relationship
+  - No orphan payment/sale relationship
+  - No orphan return/sale relationship
+  - No orphan return line/return relationship
+  - No orphan cart line/cart relationship
+  - No orphan cash movement/shift relationship
+  - No orphan stock movement/product relationship
+- **Historical sale-line verification:**
+  - 5 sale-line snapshots found
+  - No negative or invalid snapshot quantity, base quantity or paise values
+  - Sale-line total sums reconcile to current sales `subtotal_paise` in the sampled live consistency check
+  - Historical snapshot values are not reproducibly attributable to a pre-migration baseline, so this reconciliation verifies internal consistency but not a historical byte-for-byte comparison.
+- **SQLite vulnerability warning:**
+  - Direct dependency: `Microsoft.Data.Sqlite` `10.0.0`
+  - Dependency path:
+    `Microsoft.Data.Sqlite 10.0.0 → SQLitePCLRaw.bundle_e_sqlite3 2.1.11 → SQLitePCLRaw.lib.e_sqlite3 2.1.11`
+  - `SQLitePCLRaw.lib.e_sqlite3` versions up to `2.1.11` are affected by the reported SQLite vulnerability GHSA-2m69-gcr7-jv3q / CVE-2025-6965.
+  - The advisory states that SQLite versions before `3.50.2` are vulnerable.
+  - The project should not be upgraded automatically.
+  - Safe remediation is to test a compatible native SQLite update in an isolated build, preferably through a supported `Microsoft.Data.Sqlite` upgrade that resolves to a modern SQLitePCLRaw bundle and SQLite `>= 3.50.2`.
+  - A staged first option is to evaluate `Microsoft.Data.Sqlite 11.0.1`, which is available for net10.0 and resolves to `SQLitePCLRaw.bundle_e_sqlite3 3.0.5` / SQLite `3.53.4`.
+  - Alternative compatibility testing should include maintenance release `SQLitePCLRaw 2.1.12`, which updates the native SQLite dependency but is not the preferred long-term upgrade path.
+  - Before release, run full database regression tests and confirm the native library reports the intended SQLite version.
+- **Resolved live state:**
+  - Migration 010 is correctly installed.
+  - Migration 011 is correctly installed.
+  - All expected migration triggers are present.
+  - No missing or duplicate migration trigger was found.
+  - No live data inconsistency or orphaned core business relationship was found.
+- **Remaining release risks:**
+  - Migration provenance lacks direct application-log evidence.
+  - No persisted backup-history metadata or backup file was found.
+  - The live database should be backed up before any future change.
+  - The SQLite native package warning should be remediated and retested before production release.
+  - Live personal/customer/sales details were not inspected or exported.
+- **Live database unchanged:** This Phase D session used read-only SQLite connections and read-only process/package/file checks. It did not execute migration SQL, create or alter triggers, insert/update/delete records, or replace the live database. The live database file length and timestamp remained unchanged.
 6m 25s·119 tk/s

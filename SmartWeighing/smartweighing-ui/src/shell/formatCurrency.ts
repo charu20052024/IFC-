@@ -22,25 +22,22 @@ export function rupeesToPaise(rupees: number): number {
   }
 
   const [wholeText, fractionText = ''] = coefficient.split('.')
-  const digits = `${wholeText}${fractionText}`
-  const decimalPlaces = fractionText.length - exponent
+  const digits = `${wholeText}${fractionText}`.replace(/^0+(?=\d)/, '')
+  const decimalPoint = wholeText.length + exponent
+  const expanded =
+    decimalPoint <= 0
+      ? `0.${'0'.repeat(-decimalPoint)}${digits}`
+      : decimalPoint >= digits.length
+        ? `${digits}${'0'.repeat(decimalPoint - digits.length)}`
+        : `${digits.slice(0, decimalPoint)}.${digits.slice(decimalPoint)}`
 
-  let paiseDigits: string
-  if (decimalPlaces <= 0) {
-    paiseDigits = `${digits}${'0'.repeat(2 - decimalPlaces)}`
-  } else if (decimalPlaces <= 2) {
-    paiseDigits = `${digits}${'0'.repeat(2 - decimalPlaces)}`
-  } else {
-    const keepLength = digits.length - (decimalPlaces - 2)
-    paiseDigits = keepLength > 0 ? digits.slice(0, keepLength) : '0'
-    const discarded = keepLength > 0
-      ? digits.slice(keepLength)
-      : digits
-    if (discarded.length > 0 && Number(discarded[0]) >= 5) {
-      paiseDigits = (BigInt(paiseDigits) + 1n).toString()
-    }
+  const [expandedWhole = '0', expandedFraction = ''] = expanded.split('.')
+  const hundredths = (expandedFraction + '00').slice(0, 2)
+  let paise = BigInt(expandedWhole || '0') * 100n +
+    BigInt(hundredths.padStart(2, '0'))
+  if (expandedFraction.length > 2 && Number(expandedFraction[2]) >= 5) {
+    paise += 1n
   }
 
-  const paise = BigInt(paiseDigits)
   return paise <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(paise) : 0
 }

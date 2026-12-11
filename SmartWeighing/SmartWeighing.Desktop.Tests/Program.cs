@@ -2,6 +2,7 @@ using SmartWeighing.Desktop.Tests;
 
 var tests = new (string Name, Action Run)[]
 {
+    (nameof(DatabaseIntegrityMigrationTests.Migration010And011_RehearseRepresentativeHistoricalDatabase), () => RunIntegrity(t => t.Migration010And011_RehearseRepresentativeHistoricalDatabase())),
     (nameof(DatabaseIntegrityMigrationTests.Migration011_AppliesAtomicallyAndPreserves001Through010), () => RunIntegrity(t => t.Migration011_AppliesAtomicallyAndPreserves001Through010())),
     (nameof(DatabaseIntegrityMigrationTests.Migration011_RollsBackWhen010PreconditionIsMissing), () => RunIntegrity(t => t.Migration011_RollsBackWhen010PreconditionIsMissing())),
     (nameof(DatabaseIntegrityMigrationTests.StockMovements_ProtectAccountingAndDeletionButAllowAttribution), () => RunIntegrity(t => t.StockMovements_ProtectAccountingAndDeletionButAllowAttribution())),

@@ -6,6 +6,7 @@ import CheckoutDialog from '../components/CheckoutDialog'
 import ProductCard from '../components/ProductCard'
 import type { Product } from '../components/productTypes'
 import PosBilling from '../pages/pos-billing'
+import { rupeesToPaise } from '../formatCurrency'
 import {
   aggregateCartByProduct,
   computePosTotalsPaise,
@@ -60,6 +61,13 @@ const EXPIRED_ONLY: Product = {
 }
 
 describe('posCheckoutService & POS stock validation', () => {
+  it('converts decimal rupees to integer paise', () => {
+    expect(rupeesToPaise(60.5)).toBe(6050)
+    expect(rupeesToPaise(12.345)).toBe(1235)
+    expect(rupeesToPaise(60.505)).toBe(6051)
+    expect(rupeesToPaise(1000)).toBe(100000)
+  })
+
   beforeEach(() => {
     vi.stubEnv('DEV', true)
   })
