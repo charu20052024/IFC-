@@ -21,6 +21,12 @@ public static class TerminalEnrollmentCli
         var writer = output ?? Console.Out;
         var errWriter = error ?? Console.Error;
 
+        if (output is null && Console.IsOutputRedirected)
+        {
+            errWriter.WriteLine("SECRET_OUTPUT_REDIRECTED:Terminal enrollment cannot print a one-time secret to redirected output.");
+            return 2;
+        }
+
         string? code = null;
         string? name = null;
         string? dbPath = null;

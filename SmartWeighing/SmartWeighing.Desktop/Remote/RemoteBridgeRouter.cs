@@ -53,17 +53,7 @@ public sealed class RemoteBridgeRouter : IBridgeRouter
         switch (type)
         {
             case "auth.status":
-            {
-                var sentToken = _api.GetCurrentAccessToken();
-                var res = await _api.GetAsync("/api/auth/status", includeBearer: sentToken is not null, ct).ConfigureAwait(false);
-                if (sentToken is not null &&
-                    res.TryGetProperty("authenticated", out var authEl) &&
-                    authEl.ValueKind == JsonValueKind.False)
-                {
-                    _api.ClearAccessTokenIfMatches(sentToken);
-                }
-                return res;
-            }
+                return await _api.GetAuthStatusAsync(ct).ConfigureAwait(false);
 
             case "auth.bootstrapOwner":
             {

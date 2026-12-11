@@ -14,7 +14,7 @@ Retail weighing POS for produce, dairy, bakery, meat, pantry, and beverages. Des
 | UI | React 19, TypeScript, Vite 8 |
 | Lint | Oxlint |
 | Bridge | Typed JSON messages (`webview.ts` ↔ `MainWindow.xaml.cs`); frontend never touches SQL |
-| Storage | Desktop: SQLite via bridge (`ProductStore.cs`); browser: `localStorage` |
+| Storage | Desktop: SQLite via bridge; standalone browser preview: development-only |
 | Styling | Plain CSS design tokens (white / orange `#FF790D` / grey / green `#16A34A`) |
 
 ---
@@ -31,6 +31,14 @@ npm run lint
 ```
 
 Then start **SmartWeighing.Desktop** (Visual Studio or `dotnet run`). Restart the desktop app after `build:desktop` to pick up UI changes.
+
+For explicitly enabled remote terminals, see [remote terminal provisioning](../docs/remote-terminal-provisioning.md). Remote configuration is not inferred from the presence of a config file; set `SMARTWEIGHING_MODE=remote` only after provisioning.
+
+### Slice 5 integration status
+
+The Windows test suite includes an HTTPS integration scenario with separate POS-01 and POS-02 terminal credentials and clients, both using one in-process server and an isolated SQLite file under `%TEMP%\smartweighing-two-terminal-<guid>\`. It covers shared product and inventory data, optimistic version checks, purchases, invoice sequencing, independent shifts, idempotency, concurrent final-stock checkout, server outage behavior, and persistence after server restart. The test removes only its unique temporary directory; it never uses the per-user business database.
+
+The current result is **108 passed, 0 failed** on the Windows host. This is loopback integration, not proof of connectivity between physical PCs. LAN firewall/DNS/TLS trust, actual enrollment and client provisioning, and a real second-PC acceptance test remain pending. A known policy caveat remains: existing elevated variance-approval permission can override terminal ownership on some shift mutation paths; this slice preserved that behavior and verifies cashier-level isolation.
 
 ---
 
@@ -51,7 +59,7 @@ ProductStore.cs  →  SQLite (transactional writes, uniqueness checks)
 Rules:
 - Frontend never issues SQL or touches the filesystem — everything goes through the typed bridge.
 - Every request carries a `requestId`; responses correlate through a pending-promise map in `webview.ts`.
-- Browser fallback: same `productService` API persists to `localStorage` (`weighpos-products-v1`) instead of the bridge.
+- Standalone browser preview is development-only: the WPF loopback API requires a Debug desktop host, browser HTTP is limited to Vite development mode, and purchase-draft `localStorage` is disabled in production builds. Browser preview is not a remote-mode client.
 - Error codes (`DUPLICATE_SKU`, `DUPLICATE_PLU`, `INVALID_SKU`, …) are mapped back to form fields by `mapBackendCodeErrors` in `ProductForm.tsx`.
 
 ---
@@ -99,9 +107,9 @@ Auto mode: `skuAuto` / `pluAuto` draft flags → backend allocates on create. Ed
 | Environment | Where | Details |
 |---|---|---|
 | Desktop | SQLite via bridge | `ProductStore.cs` — schema, transactional Save/Delete, `DUPLICATE_SKU` / `DUPLICATE_PLU` / `DUPLICATE_BARCODE` checks |
-| Browser | `localStorage` | key `weighpos-products-v1`; demo catalogue seeded once via flag `weighpos-catalogue-seeded-v1` (won't re-seed after user deletes everything) |
+| Standalone browser preview | Development-only loopback API or in-memory preview | Loopback API requires a Debug desktop host and Vite development mode. Offline purchase drafts may use `localStorage` only in Vite development mode; confirmation and POS checkout are unavailable without the desktop API. No browser business-data persistence is enabled in production builds. |
 
-Create and delete **survive refresh** in both environments.
+Product business-data writes are supported through the desktop bridge. The standalone preview is not a remote client and must not be used for production transactions.
 
 ### 4.7 Validation
 - SKU: `^[A-Z0-9]{2,10}\d{3}$` — message *"SKU format is PREFIX000 (e.g. FRU003)"*

@@ -387,6 +387,7 @@ const trailingSeq = (value: string): number => {
 const resolveBrowserStorage = (
   options: PurchaseServiceOptions
 ): { key: string; adapter: PurchaseStorageAdapter } | null => {
+  if (!import.meta.env.DEV) return null
   if (options.storageKey === null || options.storage === null) return null
   const key = options.storageKey ?? BROWSER_PURCHASE_STORAGE_KEY
   if (!key) return null
@@ -464,7 +465,7 @@ const persistStoredReceipts = (
   }
 }
 
-/** Browser-preview PurchaseService backed by localStorage (with safe in-memory fallback). */
+/** Development-preview PurchaseService backed by localStorage (with safe in-memory fallback). */
 export function createPurchaseService(
   options: PurchaseServiceOptions = {}
 ): PurchaseService {

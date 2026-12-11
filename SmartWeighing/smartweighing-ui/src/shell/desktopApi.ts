@@ -62,6 +62,10 @@ export async function fetchDesktopApiJson<T>(
   init: RequestInit,
   options: { fetchFn: typeof fetch; timeoutMs: number }
 ): Promise<{ status: number; data: T }> {
+  if (!import.meta.env.DEV) {
+    throw new Error('The desktop loopback API is available only in the Vite development preview.')
+  }
+
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), options.timeoutMs)
 

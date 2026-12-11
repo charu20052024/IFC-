@@ -1,6 +1,6 @@
 # Project Progress
 
-**Last Updated:** 2026-12-09  
+**Last Updated:** 2026-12-11<br>
 **Repository Root:** `IFC-` (confirmed project root; no nested `weighpos/` directory)  
 **Blueprint Source of Truth:** [Growth_Enzyme_Weighing_Scale_Product_Blueprint.md](./Growth_Enzyme_Weighing_Scale_Product_Blueprint.md)
 
@@ -1008,3 +1008,110 @@
 - **Remaining Work:**
   - **Slice 4.3+ (`MainWindow` mode switch, UI `expectedVersion` forwarding, and live multi-terminal rollout):** Deferred pending Slice 4.2 review.
   - **Live DB untouched:** `%LOCALAPPDATA%\SmartWeighing\weighpos.db` was not modified, migrated, or accessed.
+
+---
+
+## 41. Section 32.4.3 — Remote Client Security Corrections (Slice 4.2.1) (2026-12-11)
+
+- **Scope:** Applied only the four corrective items from the Slice 4.2 read-only audit. No `MainWindow` startup, `smartweighing-ui`, server business logic, or database migrations were changed.
+- **Corrections and regression coverage:**
+  - The TLS callback continues to compare the leaf SHA-256 pin, reject hostname mismatches and invalid UTC validity windows, and allow chain errors only when a configured pin matches; system-CA mode still requires `SslPolicyErrors.None`. Existing callback certificate ownership behavior disposes only a newly created wrapper.
+  - Bearer tokens are captured under the token lock for each request and invalidated conditionally against that exact token; permission-denied `403` responses continue preserving the session.
+  - `auth.status` now clears a token only after a successful `authenticated: false` response, comparing against the token actually sent; server and network failures leave it intact.
+  - Added seven regression tests for pinned hostname mismatch, expired and not-yet-valid certificates, untrusted self-signed certificates in system-CA mode, stale `401` responses, unauthenticated status, and temporary status failures.
+- **Files Modified:**
+  - `SmartWeighing/SmartWeighing.Desktop/Remote/RemoteApiClient.cs` (request-bound auth-status handling; retained existing pin validation and conditional invalidation).
+  - `SmartWeighing/SmartWeighing.Desktop/Remote/RemoteBridgeRouter.cs` (routes `auth.status` through request-bound token handling).
+  - `SmartWeighing/SmartWeighing.Desktop.Tests/RemoteApiAndBridgeTests.cs` (added the seven security regression tests using fixed certificate validity windows and synchronization gates).
+  - `SmartWeighing/SmartWeighing.Desktop.Tests/Program.cs` (registers all seven tests).
+  - `PROJECT_PROGRESS.md` (records Slice 4.2.1 corrections and verification).
+- **Verification Results (post-final-code-edit):**
+  - `dotnet build SmartWeighing\SmartWeighing.Desktop.Tests\SmartWeighing.Desktop.Tests.csproj -c Release --no-restore` built Core, Server, Desktop, and Desktop.Tests: **0 errors**. Four offline NuGet `NU1900` vulnerability-feed warnings were reported.
+  - Complete Windows-host `SmartWeighing.Desktop.Tests.exe` suite: **92 passed, 0 failed**.
+- **Database and deferred work:** Only isolated test databases were used; the real database was not changed. Slice 4.3 was not started.
+
+---
+
+## 42. Section 32.4.4 — WPF Remote/Local Mode Switching (Slice 4.3) (2026-12-11)
+
+- **Configuration contract:**
+  - `SMARTWEIGHING_MODE` unset or set to `local` selects the existing local SQLite mode.
+  - Set `SMARTWEIGHING_MODE=remote` explicitly to select remote mode; any other value fails startup. A remote config file by itself never selects remote mode.
+  - Remote mode reads `%LOCALAPPDATA%\SmartWeighing\terminal-client.json` (`serverUrl`, `terminalId`, and either `certificatePinSha256` or explicit system-CA trust) and the DPAPI-protected `%LOCALAPPDATA%\SmartWeighing\terminal-secret.dat`. Terminal secrets are not read from ordinary JSON.
+- **Changes:**
+  - Added `DesktopModeRuntime` and mode parsing. Remote configuration/client/router are created only in the remote branch; the selected runtime owns and disposes the `RemoteApiClient`.
+  - Replaced automatic WPF `StartupUri` construction with explicit startup handling so invalid mode/configuration shows a startup error and does not fall back.
+  - Local mode retains the existing local API and lazy database/router initialization. Remote mode does not construct/start `LocalPurchaseApiServer`, does not initialize `DatabaseInitializer`, and makes an initial `auth.status` request before navigating. Failure shuts remote mode down without local fallback. Remote mode also requires bundled `wwwroot` assets and will not navigate to the browser/Vite development preview.
+  - WebView2 business and terminal commands route through the selected `IBridgeRouter`; `weight` and `add-to-cart` remain host-local. Local dispatch remains off the UI thread.
+  - Remote errors show clear unavailable/timeout, authorization, and version-conflict guidance; uncertain operation outcomes are not reported as successes and are not automatically retried.
+  - Added seven tests for mode selection, local behavior, remote router selection and isolation, invalid configuration, no fallback on server failure, hardware/business routing, and logout/shutdown disposal.
+- **Files Created:**
+  - `SmartWeighing/SmartWeighing.Desktop/DesktopModeRuntime.cs` (explicit mode configuration, runtime ownership, and shared bridge-message classification).
+  - `SmartWeighing/SmartWeighing.Desktop.Tests/DesktopModeTests.cs` (isolated mode, routing, failure, and disposal regression tests).
+- **Files Modified:**
+  - `SmartWeighing/SmartWeighing.Desktop/App.xaml` and `App.xaml.cs` (explicit startup with configuration-error handling).
+  - `SmartWeighing/SmartWeighing.Desktop/MainWindow.xaml.cs` (mode-specific resource setup, startup connectivity/auth check, router dispatch, and remote error presentation).
+  - `SmartWeighing/SmartWeighing.Desktop.Tests/Program.cs` (registers the seven `DesktopModeTests`).
+  - `PROJECT_PROGRESS.md` (records Slice 4.3 configuration and results).
+- **Verification Results (post-final-code-edit):**
+  - `dotnet build SmartWeighing\SmartWeighing.Core\SmartWeighing.Core.csproj -c Release --no-restore`: **succeeded, 0 errors, 1 NU1900 warning**.
+  - `dotnet build SmartWeighing\SmartWeighing.Server\SmartWeighing.Server.csproj -c Release --no-restore`: **succeeded, 0 errors, 2 NU1900 warnings**.
+  - `dotnet build SmartWeighing\SmartWeighing.Desktop\SmartWeighing.Desktop.csproj -c Release --no-restore`: **succeeded, 0 errors, 2 NU1900 warnings**.
+  - `dotnet build SmartWeighing\SmartWeighing.Desktop.Tests\SmartWeighing.Desktop.Tests.csproj -c Release --no-restore`: **succeeded, 0 errors, 4 NU1900 warnings**.
+  - Complete Windows-host `SmartWeighing.Desktop.Tests.exe` suite: **99 passed, 0 failed**.
+- **Limitations and exclusions:** Remote terminal config/DPAPI secret must be provisioned before startup; no provisioning UI, production database promotion, second-PC configuration, LAN cutover, or interactive deployment was performed. The standalone browser-only preview remains a visibly labeled local development session and has no remote transport; it must not be used for remote-required operations. Remote-mode WPF requires the bundled UI and does not expose the loopback local database API. Only temporary isolated test databases were used; server business logic, migrations, and the real database were untouched.
+
+---
+
+## 43. Section 32.4.5 — Remote Shutdown Safety and Browser Preview Boundary (Slice 4.3.2) (2026-12-11)
+
+- **Changes:**
+  - Added a WPF window-lifetime cancellation source. Window closing marks the lifetime stopped, cancels in-flight bridge/startup requests, and detaches the WebView2 message callback; async initialization and bridge responses are guarded against posting or navigating after shutdown.
+  - Preserved remote startup when the server is available but no user is authenticated. The startup status validation is testable and accepts both login and owner-bootstrap states.
+  - Restricted `LocalPurchaseApiServer` startup to Debug builds. Standalone browser loopback HTTP and purchase-draft `localStorage` are permitted only in Vite development mode. Browser POS checkout remains unavailable when the desktop API cannot be reached; production builds have no browser business-data persistence.
+  - Updated `SmartWeighing/PROJECT.md` to document the development-only boundary and correct the stale browser product-persistence claim.
+- **Regression tests:**
+  - Added unauthenticated login/bootstrap startup cases.
+  - Added a synchronization-based in-flight dispatch cancellation test asserting late callbacks are rejected without timing-dependent sleeps.
+  - Added Release-policy and Vite production-mode tests proving the local API, browser purchase localStorage, and POS loopback fetch are disabled outside their development builds.
+- **Files changed for Slice 4.3.2:** `SmartWeighing/SmartWeighing.Desktop/MainWindow.xaml.cs`, `SmartWeighing/SmartWeighing.Desktop/DesktopModeRuntime.cs`, `SmartWeighing/SmartWeighing.Desktop.Tests/DesktopModeTests.cs`, `SmartWeighing/SmartWeighing.Desktop.Tests/Program.cs`, `SmartWeighing/smartweighing-ui/src/shell/desktopApi.ts`, `SmartWeighing/smartweighing-ui/src/features/purchases/services/purchaseService.ts`, `SmartWeighing/smartweighing-ui/src/features/purchases/services/purchaseService.test.ts`, `SmartWeighing/smartweighing-ui/src/shell/services/posCheckoutService.test.ts`, generated desktop bundle `SmartWeighing/SmartWeighing.Desktop/wwwroot/index.html` and `SmartWeighing/SmartWeighing.Desktop/wwwroot/assets/index-DHwBMjLU.js`, `SmartWeighing/PROJECT.md`, and `PROJECT_PROGRESS.md`.
+- **Verification Results:**
+  - Targeted frontend tests (`purchaseService.test.ts`, `posCheckoutService.test.ts`): **19 passed, 0 failed**.
+  - `npm run build` (`tsc -b && vite build`): **passed**. Vite reported the existing large-chunk advisory (546.16 kB minified JS).
+  - Core Release build: **succeeded, 0 errors, 1 NU1900 warning**.
+  - Server Release build: **succeeded, 0 errors, 2 NU1900 warnings**.
+  - Desktop Release build: **succeeded, 0 errors, 2 NU1900 warnings**.
+  - Desktop.Tests Release build: **succeeded, 0 errors, 4 NU1900 warnings**.
+  - Complete Windows-host suite: **102 passed, 0 failed**.
+  - `git diff --check`: **passed**. NuGet vulnerability-data warnings indicate the environment could not reach `https://api.nuget.org/v3/index.json`.
+- **Database/deployment:** No live SQLite database access, commit, push, deployment, server business-logic change, or migration change was performed.
+
+## 44. Section 32.4.6 — Remote Terminal Provisioning and Configuration (Slice 4.4) (2026-12-11)
+
+- **Changes:**
+  - Added an explicit `--provision-remote-terminal` WPF setup window. It accepts the HTTPS server origin, enrolled terminal display code, certificate pin or Windows system-CA trust selection, and one-time terminal secret through a `PasswordBox`. This command provisions configuration only; it does not select remote mode.
+  - Added `RemoteTerminalProvisioner` to validate the trust/configuration and non-empty secret before saving. Non-secret settings are written to `terminal-client.json`; the credential is persisted only through the existing Windows DPAPI `CurrentUser` store at `terminal-secret.dat`.
+  - Hardened configuration loading: property names are case-insensitive, unknown fields and nested plaintext secret-named properties are rejected, and server URLs may not contain embedded credentials, paths, query strings, or fragments. Existing HTTPS, pin-format, hostname, certificate-validity, and system-CA validation remain in force.
+  - The Owner enrollment CLI refuses to print the one-time terminal secret when standard output is redirected.
+  - Added [the remote terminal provisioning runbook](./docs/remote-terminal-provisioning.md) and linked it from [SmartWeighing/PROJECT.md](./SmartWeighing/PROJECT.md). It documents host HTTPS/enrollment preparation, client trust setup, DPAPI scope, explicit remote-mode opt-in, rotation, and outstanding manual LAN verification.
+- **Regression tests:** Added tests for valid provisioning and DPAPI round-trip, malformed and secret-bearing JSON, invalid certificate pin, missing secret, DPAPI store write failure, and missing-secret remote startup failing closed without local fallback.
+- **Files changed for Slice 4.4:** `SmartWeighing/SmartWeighing.Desktop/ClientConfig/RemoteClientConfig.cs`, new `SmartWeighing/SmartWeighing.Desktop/ClientConfig/RemoteTerminalProvisioner.cs`, `SmartWeighing/SmartWeighing.Desktop/App.xaml.cs`, new `SmartWeighing/SmartWeighing.Desktop/RemoteTerminalProvisioningWindow.xaml`, new `SmartWeighing/SmartWeighing.Desktop/RemoteTerminalProvisioningWindow.xaml.cs`, `SmartWeighing/SmartWeighing.Server/Cli/TerminalEnrollmentCli.cs`, `SmartWeighing/SmartWeighing.Desktop.Tests/RemoteClientFoundationTests.cs`, `SmartWeighing/SmartWeighing.Desktop.Tests/DesktopModeTests.cs`, `SmartWeighing/SmartWeighing.Desktop.Tests/Program.cs`, `SmartWeighing/PROJECT.md`, new `docs/remote-terminal-provisioning.md`, and `PROJECT_PROGRESS.md`.
+- **Verification Results:**
+  - Core Release build: **succeeded**, 0 errors, 1 `NU1900` warning.
+  - Server Release build: **succeeded**, 0 errors, 2 `NU1900` warnings.
+  - Desktop Release build: **succeeded**, 0 errors, 2 `NU1900` warnings.
+  - Desktop.Tests Release build: **succeeded**, 0 errors, 4 `NU1900` warnings.
+  - Complete Windows-host test suite: **107 passed, 0 failed**.
+  - `git diff --check`: **passed**. `NU1900` reports that NuGet vulnerability metadata could not be fetched from `https://api.nuget.org/v3/index.json` in this environment.
+- **Outstanding manual verification:** No actual Owner enrollment, LAN connection, certificate installation/pinning, or second-PC/user provisioning was performed. Follow the runbook's manual checklist before deployment. No live SQLite database access, commit, push, or deployment was performed.
+
+## 45. Section 32.5 — Controlled Two-Terminal Integration Test (Slice 5) (2026-12-11)
+
+- **Isolation:** Added a Windows-only HTTPS integration scenario that creates a unique database at `%TEMP%\smartweighing-two-terminal-<guid>\isolated-integration.db`. It asserts the path differs from `%LOCALAPPDATA%\SmartWeighing\weighpos.db`, is on a fixed NTFS drive, and is passed explicitly to the in-process server. Initial startup may create this test database; restart requires it to exist. The test's PFX, per-terminal DPAPI credentials, client configuration, and database stay inside that unique directory, which the test removes after stopping the server and clearing SQLite connection pools.
+- **Two-terminal coverage:** POS-01 and POS-02 use separate terminal enrollment identities, DPAPI-protected secrets, HTTPS client configurations, pinned loopback certificates, and independent `RemoteApiClient` / `RemoteBridgeRouter` instances against one server-owned database. The test verifies terminal-bound sessions and rejects cross-terminal token use.
+- **Scenarios verified over HTTPS:** Cross-terminal product create/read and update visibility; stale product-version rejection; purchase receipt and shared stock; independent terminal shifts with cross-terminal read/list/write rejection for cashier sessions; sequential shared invoice numbering; cross-terminal idempotent checkout; synchronization-gated contention for the final stock unit (one success, one `INSUFFICIENT_STOCK`); server outage checkout failure without a local success; and product, purchase, shift, sale, and idempotency persistence after server restart.
+- **Narrow corrective change:** Remote shift-list reads are constrained to the authenticated terminal; requesting another terminal's list or reading another terminal's shift is rejected. This closes the proven read-isolation gap needed for the integration scenario. Existing elevated write-side variance-approval behavior was not changed; cashier-level cross-terminal mutation is covered, while privileged override semantics remain an explicit business-rule caveat.
+- **Automated verification:** Complete Windows-host suite: **108 passed, 0 failed**, including `RemoteHttps_TwoTerminalsShareDataAndSurviveServerRestart`. Four standalone Release builds succeeded: Core **0 errors / 1 warning**, Server **0 / 2**, Desktop **0 / 2**, Desktop.Tests **0 / 4**. Warnings are `NU1900` because NuGet vulnerability metadata at `https://api.nuget.org/v3/index.json` was unreachable. `git diff --check` passed; Git also emitted working-copy LF-to-CRLF normalization notices.
+- **Files changed for Slice 5:** `SmartWeighing/SmartWeighing.Server/Endpoints/PosEndpoints.cs` (terminal-scoped shift reads); `SmartWeighing/SmartWeighing.Desktop.Tests/RemoteLanIntegrationTests.cs` (isolated pinned-HTTPS scenario and cleanup); `SmartWeighing/SmartWeighing.Desktop.Tests/Program.cs` (registers the integration test); `SmartWeighing/PROJECT.md`, `docs/remote-terminal-provisioning.md`, and `PROJECT_PROGRESS.md` (scope, results, and remaining LAN verification).
+- **What this does not prove:** This is loopback HTTPS integration in one Windows test process, not communication between two physical PCs. LAN DNS/routing, firewall rules, host certificate deployment/trust, actual terminal enrollment/provisioning, and multi-PC operation remain pending. No production terminal was enrolled; the real business database was not opened, copied, migrated, or modified. The test uses existing schema initialization only against its isolated temporary database; no migration code was changed. No commit, push, or deployment occurred.
+6m 25s·119 tk/s

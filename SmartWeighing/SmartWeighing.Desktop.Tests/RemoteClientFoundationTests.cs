@@ -198,6 +198,134 @@ public sealed class RemoteClientFoundationTests : IDisposable
         AssertEqual("ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789", reloaded.CertificatePinSha256, "Pin normalized");
     }
 
+    public void RemoteTerminalProvisioner_StoresOnlyValidatedConfigAndDpapiProtectedSecret()
+    {
+        if (!OperatingSystem.IsWindows())
+            return;
+
+        var configPath = Path.Combine(_tempDir, "provisioned-terminal-client.json");
+        var secretPath = Path.Combine(_tempDir, "provisioned-terminal-secret.dat");
+        const string terminalSecret = "gwt_provisioned_secret_value_0123456789";
+        var config = new RemoteClientConfig
+        {
+            ServerUrl = "https://pos-server.example.local:5443/",
+            TerminalId = "POS-02",
+            CertificatePinSha256 = "ab:cd:ef:01:23:45:67:89:ab:cd:ef:01:23:45:67:89:ab:cd:ef:01:23:45:67:89:ab:cd:ef:01:23:45:67:89",
+        };
+
+        RemoteTerminalProvisioner.Provision(config, terminalSecret, configPath, secretPath);
+
+        var loadedConfig = RemoteClientConfig.LoadRequired(configPath);
+        AssertEqual("https://pos-server.example.local:5443", loadedConfig.ServerUrl, "Provisioned server URL is normalized.");
+        AssertEqual("POS-02", loadedConfig.TerminalId, "Provisioned terminal display ID is preserved.");
+        AssertEqual(
+            "ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789",
+            loadedConfig.CertificatePinSha256,
+            "Provisioned trust pin is normalized.");
+
+        var rawConfig = File.ReadAllText(configPath);
+        var rawSecret = File.ReadAllText(secretPath);
+        AssertTrue(!rawConfig.Contains(terminalSecret, StringComparison.Ordinal), "Plaintext secret must not appear in client JSON.");
+        AssertTrue(!rawSecret.Contains(terminalSecret, StringComparison.Ordinal), "Plaintext secret must not appear in the DPAPI envelope.");
+        AssertTrue(rawSecret.Contains("\"Scope\":\"CurrentUser\"", StringComparison.Ordinal), "Secret must be protected for the current Windows user.");
+        AssertEqual(terminalSecret, new DpapiTerminalSecretStore(secretPath).LoadSecret("POS-02"), "Provisioned secret can be read by the same Windows user.");
+    }
+
+    public void RemoteTerminalProvisioner_RejectsMalformedTrustAndMissingSecretBeforeWriting()
+    {
+        var configPath = Path.Combine(_tempDir, "must-not-be-created.json");
+        var secretPath = Path.Combine(_tempDir, "must-not-be-created.dat");
+        var invalidPinConfig = new RemoteClientConfig
+        {
+            ServerUrl = "https://pos-server.example.local:5443",
+            TerminalId = "POS-02",
+            CertificatePinSha256 = "not-a-sha256-pin",
+        };
+
+        var invalidPinRejected = false;
+        try
+        {
+            RemoteTerminalProvisioner.Provision(invalidPinConfig, "one-time-secret", configPath, secretPath);
+        }
+        catch (InvalidOperationException ex) when (ex.Message.StartsWith("INVALID_CERTIFICATE_PIN:", StringComparison.Ordinal))
+        {
+            invalidPinRejected = true;
+        }
+        AssertTrue(invalidPinRejected, "Invalid certificate trust must be rejected before writing either file.");
+        AssertTrue(!File.Exists(configPath) && !File.Exists(secretPath), "Invalid trust must not persist configuration or credentials.");
+
+        var validLoopbackConfig = new RemoteClientConfig
+        {
+            ServerUrl = "http://127.0.0.1:5175",
+            TerminalId = "POS-02",
+        };
+        var missingSecretRejected = false;
+        try
+        {
+            RemoteTerminalProvisioner.Provision(validLoopbackConfig, " ", configPath, secretPath);
+        }
+        catch (InvalidOperationException ex) when (ex.Message.StartsWith("TERMINAL_SECRET_REQUIRED:", StringComparison.Ordinal))
+        {
+            missingSecretRejected = true;
+        }
+        AssertTrue(missingSecretRejected, "An empty terminal secret must be rejected.");
+        AssertTrue(!File.Exists(configPath) && !File.Exists(secretPath), "A missing secret must not persist configuration or credentials.");
+    }
+
+    public void RemoteClientConfig_LoadRequiredRejectsMalformedJsonAndNestedSecretProperties()
+    {
+        var malformedPath = Path.Combine(_tempDir, "malformed-terminal-client.json");
+        File.WriteAllText(malformedPath, "{");
+        var malformedRejected = false;
+        try { _ = RemoteClientConfig.LoadRequired(malformedPath); }
+        catch (InvalidOperationException ex) when (ex.Message.StartsWith("INVALID_REMOTE_CONFIG:", StringComparison.Ordinal))
+        {
+            malformedRejected = true;
+        }
+        AssertTrue(malformedRejected, "Malformed JSON must fail closed.");
+
+        var nestedSecretPath = Path.Combine(_tempDir, "nested-secret-terminal-client.json");
+        File.WriteAllText(
+            nestedSecretPath,
+            """{"serverUrl":"http://127.0.0.1:5175","terminalId":"POS-02","metadata":{"terminalSecret":"must-not-be-accepted"}}""");
+        var nestedSecretRejected = false;
+        try { _ = RemoteClientConfig.LoadRequired(nestedSecretPath); }
+        catch (InvalidOperationException ex) when (ex.Message.StartsWith("INVALID_REMOTE_CONFIG:", StringComparison.Ordinal))
+        {
+            nestedSecretRejected = true;
+        }
+        AssertTrue(nestedSecretRejected, "Nested plaintext secret properties must be rejected.");
+    }
+
+    public void RemoteTerminalProvisioner_DpapiStoreFailureDoesNotWriteConfiguration()
+    {
+        if (!OperatingSystem.IsWindows())
+            return;
+
+        var configPath = Path.Combine(_tempDir, "store-failure-terminal-client.json");
+        var secretPathIsDirectory = Path.Combine(_tempDir, "secret-path-is-a-directory");
+        Directory.CreateDirectory(secretPathIsDirectory);
+        var config = new RemoteClientConfig
+        {
+            ServerUrl = "http://127.0.0.1:5175",
+            TerminalId = "POS-02",
+        };
+
+        var storeFailure = false;
+        try
+        {
+            RemoteTerminalProvisioner.Provision(config, "one-time-secret", configPath, secretPathIsDirectory);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            storeFailure = true;
+            AssertTrue(!ex.Message.Contains("one-time-secret", StringComparison.Ordinal), "Store errors must not expose the plaintext secret.");
+        }
+
+        AssertTrue(storeFailure, "A DPAPI store write failure must be surfaced.");
+        AssertTrue(!File.Exists(configPath), "Configuration must not be written when DPAPI credential storage fails.");
+    }
+
     public void DesktopBridgeRouter_ImplementsIBridgeRouter_PreservingLocalDispatchAsyncContract()
     {
         var dbPath = Path.Combine(_tempDir, "local-bridge.db");

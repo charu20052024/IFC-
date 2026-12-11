@@ -76,6 +76,7 @@ var tests = new (string Name, Action Run)[]
     (nameof(ServerHostTests.Server_EnforcesHostOriginRecoveryAndNativeWpfRequestsWithoutOrigin), () => RunServer(t => t.Server_EnforcesHostOriginRecoveryAndNativeWpfRequestsWithoutOrigin())),
     (nameof(ServerHostTests.Server_ProductCrudAndConcurrentCheckout_EnforcePermissionsAndFefoStock), () => RunServer(t => t.Server_ProductCrudAndConcurrentCheckout_EnforcePermissionsAndFefoStock())),
     (nameof(ServerHostTests.Server_HttpsKestrelBinding_WorksWithPfxCertificateAndEnvPassword), () => RunServer(t => t.Server_HttpsKestrelBinding_WorksWithPfxCertificateAndEnvPassword())),
+    (nameof(RemoteLanIntegrationTests.RemoteHttps_TwoTerminalsShareDataAndSurviveServerRestart), () => RunRemoteLan(t => t.RemoteHttps_TwoTerminalsShareDataAndSurviveServerRestart())),
     (nameof(MultiTerminalFoundationTests.Migration009_WithFkEnabled_PreservesHistoricalShifts_EnforcesTriggersAndRollsBackAtomically), () => RunMultiTerm(t => t.Migration009_WithFkEnabled_PreservesHistoricalShifts_EnforcesTriggersAndRollsBackAtomically())),
     (nameof(MultiTerminalFoundationTests.CliEnrollment_UsesOwnerAuthAndLockout_UpgradesLegacyPos01_AndRateLimiterProtectsAgainstSpoofing), () => RunMultiTerm(t => t.CliEnrollment_UsesOwnerAuthAndLockout_UpgradesLegacyPos01_AndRateLimiterProtectsAgainstSpoofing())),
     (nameof(MultiTerminalFoundationTests.Server_TerminalAuth_EnforcesSessionBinding_Revocation_Rotation_AndRateLimiting), () => RunMultiTerm(t => t.Server_TerminalAuth_EnforcesSessionBinding_Revocation_Rotation_AndRateLimiting())),
@@ -84,7 +85,29 @@ var tests = new (string Name, Action Run)[]
     (nameof(RemoteClientFoundationTests.DpapiTerminalSecretStore_RoundTripsOnWindows_AndNeverWritesPlaintextToDisk), () => RunRemoteFoundation(t => t.DpapiTerminalSecretStore_RoundTripsOnWindows_AndNeverWritesPlaintextToDisk())),
     (nameof(RemoteClientFoundationTests.DpapiTerminalSecretStore_HandlesMissingCorruptMismatchedAndEmptyCredentialsSafely), () => RunRemoteFoundation(t => t.DpapiTerminalSecretStore_HandlesMissingCorruptMismatchedAndEmptyCredentialsSafely())),
     (nameof(RemoteClientFoundationTests.RemoteClientConfig_ValidatesUrlsCertificatePinAndRejectsSecretsInConfig), () => RunRemoteFoundation(t => t.RemoteClientConfig_ValidatesUrlsCertificatePinAndRejectsSecretsInConfig())),
+    (nameof(RemoteClientFoundationTests.RemoteTerminalProvisioner_StoresOnlyValidatedConfigAndDpapiProtectedSecret), () => RunRemoteFoundation(t => t.RemoteTerminalProvisioner_StoresOnlyValidatedConfigAndDpapiProtectedSecret())),
+    (nameof(RemoteClientFoundationTests.RemoteTerminalProvisioner_RejectsMalformedTrustAndMissingSecretBeforeWriting), () => RunRemoteFoundation(t => t.RemoteTerminalProvisioner_RejectsMalformedTrustAndMissingSecretBeforeWriting())),
+    (nameof(RemoteClientFoundationTests.RemoteClientConfig_LoadRequiredRejectsMalformedJsonAndNestedSecretProperties), () => RunRemoteFoundation(t => t.RemoteClientConfig_LoadRequiredRejectsMalformedJsonAndNestedSecretProperties())),
+    (nameof(RemoteClientFoundationTests.RemoteTerminalProvisioner_DpapiStoreFailureDoesNotWriteConfiguration), () => RunRemoteFoundation(t => t.RemoteTerminalProvisioner_DpapiStoreFailureDoesNotWriteConfiguration())),
     (nameof(RemoteClientFoundationTests.DesktopBridgeRouter_ImplementsIBridgeRouter_PreservingLocalDispatchAsyncContract), () => RunRemoteFoundation(t => t.DesktopBridgeRouter_ImplementsIBridgeRouter_PreservingLocalDispatchAsyncContract())),
+    (nameof(DesktopModeTests.OperatingMode_RequiresExplicitRemoteAndDefaultsToLocal), () => RunDesktopMode(t => t.OperatingMode_RequiresExplicitRemoteAndDefaultsToLocal())),
+    (nameof(DesktopModeTests.LocalPurchaseApiPolicy_IsRestrictedToDebugBuilds), () => RunDesktopMode(t => t.LocalPurchaseApiPolicy_IsRestrictedToDebugBuilds())),
+    (nameof(DesktopModeTests.LocalMode_InitializesAndDispatchesThroughTheExistingLocalRouter), () => RunDesktopMode(t => t.LocalMode_InitializesAndDispatchesThroughTheExistingLocalRouter())),
+    (nameof(DesktopModeTests.RemoteMode_UsesRemoteRouterAndDoesNotRunLocalInitializationOrLoopbackApi), () => RunDesktopMode(t => t.RemoteMode_UsesRemoteRouterAndDoesNotRunLocalInitializationOrLoopbackApi())),
+    (nameof(DesktopModeTests.RemoteMode_InvalidConfigurationFailsClosedWithoutLocalFallback), () => RunDesktopMode(t => t.RemoteMode_InvalidConfigurationFailsClosedWithoutLocalFallback())),
+    (nameof(DesktopModeTests.RemoteMode_MissingSecretFailsClosedWithoutLocalFallback), () => RunDesktopMode(t => t.RemoteMode_MissingSecretFailsClosedWithoutLocalFallback())),
+    (nameof(DesktopModeTests.RemoteMode_ServerUnavailableDoesNotFallBackToLocalRouter), () => RunDesktopMode(t => t.RemoteMode_ServerUnavailableDoesNotFallBackToLocalRouter())),
+    (nameof(DesktopModeTests.BridgeRouting_KeepsHardwareMessagesLocalAndBusinessMessagesOnSelectedRouter), () => RunDesktopMode(t => t.BridgeRouting_KeepsHardwareMessagesLocalAndBusinessMessagesOnSelectedRouter())),
+    (nameof(DesktopModeTests.RemoteMode_LogoutClearsSessionAndShutdownDisposesRemoteClient), () => RunDesktopMode(t => t.RemoteMode_LogoutClearsSessionAndShutdownDisposesRemoteClient())),
+    (nameof(DesktopModeTests.RemoteStartup_AllowsUnauthenticatedLoginAndOwnerBootstrapStates), () => RunDesktopMode(t => t.RemoteStartup_AllowsUnauthenticatedLoginAndOwnerBootstrapStates())),
+    (nameof(DesktopModeTests.WindowShutdown_CancelsInflightDispatchAndRejectsLateCallbacks), () => RunDesktopModeAsync(t => t.WindowShutdown_CancelsInflightDispatchAndRejectsLateCallbacks())),
+    (nameof(RemoteApiAndBridgeTests.RemoteApiClient_RejectsPinnedCertificateWithHostnameMismatch), () => RunRemoteApiBridge(t => t.RemoteApiClient_RejectsPinnedCertificateWithHostnameMismatch())),
+    (nameof(RemoteApiAndBridgeTests.RemoteApiClient_RejectsPinnedExpiredCertificate), () => RunRemoteApiBridge(t => t.RemoteApiClient_RejectsPinnedExpiredCertificate())),
+    (nameof(RemoteApiAndBridgeTests.RemoteApiClient_RejectsPinnedNotYetValidCertificate), () => RunRemoteApiBridge(t => t.RemoteApiClient_RejectsPinnedNotYetValidCertificate())),
+    (nameof(RemoteApiAndBridgeTests.RemoteApiClient_SystemCaModeRejectsUntrustedSelfSignedCertificate), () => RunRemoteApiBridge(t => t.RemoteApiClient_SystemCaModeRejectsUntrustedSelfSignedCertificate())),
+    (nameof(RemoteApiAndBridgeTests.RemoteApiClient_StaleUnauthorizedResponseCannotClearNewerToken), () => RunRemoteApiBridge(t => t.RemoteApiClient_StaleUnauthorizedResponseCannotClearNewerToken())),
+    (nameof(RemoteApiAndBridgeTests.RemoteBridgeRouter_AuthStatusUnauthenticatedClearsStaleToken), () => RunRemoteApiBridge(t => t.RemoteBridgeRouter_AuthStatusUnauthenticatedClearsStaleToken())),
+    (nameof(RemoteApiAndBridgeTests.RemoteBridgeRouter_AuthStatusTemporaryFailurePreservesToken), () => RunRemoteApiBridge(t => t.RemoteBridgeRouter_AuthStatusTemporaryFailurePreservesToken())),
     (nameof(RemoteApiAndBridgeTests.RemoteApiClient_EnforcesTlsPin_DisplayCodeHeaders_SessionClearing_AndUnavailableTimeout), () => RunRemoteApiBridge(t => t.RemoteApiClient_EnforcesTlsPin_DisplayCodeHeaders_SessionClearing_AndUnavailableTimeout())),
     (nameof(RemoteApiAndBridgeTests.RemoteBridgeRouter_MapsAllDomains_EnforcesVersioning_Idempotency_AndPreservesBridgeShapes), () => RunRemoteApiBridge(t => t.RemoteBridgeRouter_MapsAllDomains_EnforcesVersioning_Idempotency_AndPreservesBridgeShapes())),
 };
@@ -155,9 +178,27 @@ static void RunRemoteFoundation(Action<RemoteClientFoundationTests> run)
     run(suite);
 }
 
+static void RunDesktopMode(Action<DesktopModeTests> run)
+{
+    using var suite = new DesktopModeTests();
+    run(suite);
+}
+
+static void RunDesktopModeAsync(Func<DesktopModeTests, Task> run)
+{
+    using var suite = new DesktopModeTests();
+    run(suite).GetAwaiter().GetResult();
+}
+
 static void RunRemoteApiBridge(Action<RemoteApiAndBridgeTests> run)
 {
     using var suite = new RemoteApiAndBridgeTests();
+    run(suite);
+}
+
+static void RunRemoteLan(Action<RemoteLanIntegrationTests> run)
+{
+    using var suite = new RemoteLanIntegrationTests();
     run(suite);
 }
 

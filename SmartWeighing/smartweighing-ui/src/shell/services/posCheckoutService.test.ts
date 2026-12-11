@@ -1,6 +1,6 @@
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import BillingPanel from '../components/BillingPanel'
 import CheckoutDialog from '../components/CheckoutDialog'
 import ProductCard from '../components/ProductCard'
@@ -60,8 +60,13 @@ const EXPIRED_ONLY: Product = {
 }
 
 describe('posCheckoutService & POS stock validation', () => {
+  beforeEach(() => {
+    vi.stubEnv('DEV', true)
+  })
+
   afterEach(() => {
     vi.unstubAllGlobals()
+    vi.unstubAllEnvs()
     vi.doUnmock('../../webview')
     vi.resetModules()
   })
@@ -415,6 +420,21 @@ describe('posCheckoutService & POS stock validation', () => {
         items: [{ productId: 'p-sql-1', quantity: 1 }],
       })
     ).rejects.toThrow(/Desktop SQLite API unavailable/i)
+  })
+
+  it('does not access the loopback API outside Vite development mode', async () => {
+    vi.stubEnv('DEV', false)
+    vi.stubGlobal('window', {})
+    const fetchFn: typeof fetch = vi.fn()
+
+    const session = await resolvePosSession({
+      baseUrl: 'http://127.0.0.1:5174',
+      fetchFn,
+    })
+
+    expect(session.mode).toBe('desktop-unavailable')
+    expect(session.service.supportsCheckout).toBe(false)
+    expect(fetchFn).not.toHaveBeenCalled()
   })
 
   it('renders POS stock status, unavailable host state, and committed FEFO receipt breakdown', () => {

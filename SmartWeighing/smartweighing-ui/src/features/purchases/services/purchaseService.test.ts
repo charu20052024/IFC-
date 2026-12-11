@@ -1,6 +1,6 @@
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import PurchasesPage from '../PurchasesPage'
 import ReceiptForm from '../components/ReceiptForm'
 import type { PurchaseReceipt, ReceiptDraftInput, Supplier } from '../types'
@@ -89,8 +89,13 @@ const makeDraftInput = (
 })
 
 describe('purchaseService', () => {
+  beforeEach(() => {
+    vi.stubEnv('DEV', true)
+  })
+
   afterEach(() => {
     vi.unstubAllGlobals()
+    vi.unstubAllEnvs()
   })
 
   it('creates a receipt draft using calculation helpers and catalog metadata', async () => {
@@ -813,6 +818,27 @@ describe('purchaseService', () => {
       expect(r3.receipt.id).toBe('grn-3')
       expect(r3.receipt.receiptNumber).toBe('GRN-0003')
     }
+  })
+
+  it('disables browser HTTP and localStorage persistence outside Vite development mode', async () => {
+    vi.stubEnv('DEV', false)
+    const storage = createMemoryStorage()
+    const previousValue = '{"seq":9,"receipts":[]}'
+    storage.setItem(BROWSER_PURCHASE_STORAGE_KEY, previousValue)
+    vi.stubGlobal('localStorage', storage)
+    const fetchFn: typeof fetch = vi.fn()
+
+    const session = await resolveBrowserPurchaseSession(
+      async () => PRODUCTS,
+      { baseUrl: 'http://127.0.0.1:5174', fetchFn }
+    )
+    expect(session.mode).toBe('browser-memory')
+    expect(session.service.supportsConfirmation).toBe(false)
+    expect(fetchFn).not.toHaveBeenCalled()
+
+    const draft = await session.service.createDraft(makeDraftInput())
+    expect(draft.ok).toBe(true)
+    expect(storage.getItem(BROWSER_PURCHASE_STORAGE_KEY)).toBe(previousValue)
   })
 
   it('handles corrupted, unexpected, and quota-limited localStorage safely without throwing', async () => {

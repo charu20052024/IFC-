@@ -1,6 +1,7 @@
 using System.IO;
 using System.Net;
 using System.Net.Http;
+using System.Net.Security;
 using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
@@ -71,6 +72,198 @@ public sealed class RemoteApiAndBridgeTests : IDisposable
         var el = ToJsonElement(payload ?? new { });
         var result = await router.DispatchAsync(type, el).ConfigureAwait(false);
         return ToJsonElement(result);
+    }
+
+    private static X509Certificate2 CreateTestCertificate(DateTimeOffset notBefore, DateTimeOffset notAfter)
+    {
+        using var rsa = RSA.Create(2048);
+        var request = new CertificateRequest("CN=remote-client-test", rsa, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+        return request.CreateSelfSigned(notBefore, notAfter);
+    }
+
+    private RemoteApiClient CreateTestApi(HttpMessageHandler handler)
+    {
+        var secretPath = Path.Combine(_tempDir, "remote-client-test-secret.dat");
+        var secretStore = new DpapiTerminalSecretStore(secretPath);
+        secretStore.SaveSecret("POS-01", "test-terminal-secret");
+        return new RemoteApiClient(
+            new RemoteClientConfig { ServerUrl = "http://127.0.0.1:5000", TerminalId = "POS-01" },
+            secretStore,
+            customHandler: handler);
+    }
+
+    public void RemoteApiClient_RejectsPinnedCertificateWithHostnameMismatch()
+    {
+        using var certificate = CreateTestCertificate(
+            new DateTimeOffset(2025, 1, 1, 0, 0, 0, TimeSpan.Zero),
+            new DateTimeOffset(2027, 1, 1, 0, 0, 0, TimeSpan.Zero));
+        var pin = certificate.GetCertHashString(HashAlgorithmName.SHA256);
+        var now = new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+
+        var accepted = RemoteApiClient.ValidateServerCertificate(
+            certificate,
+            SslPolicyErrors.RemoteCertificateNameMismatch | SslPolicyErrors.RemoteCertificateChainErrors,
+            pin,
+            now);
+
+        AssertTrue(!accepted, "A matching pin must not override a TLS hostname mismatch.");
+    }
+
+    public void RemoteApiClient_RejectsPinnedExpiredCertificate()
+    {
+        using var certificate = CreateTestCertificate(
+            new DateTimeOffset(2023, 1, 1, 0, 0, 0, TimeSpan.Zero),
+            new DateTimeOffset(2025, 1, 1, 0, 0, 0, TimeSpan.Zero));
+        var pin = certificate.GetCertHashString(HashAlgorithmName.SHA256);
+        var now = new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+
+        var accepted = RemoteApiClient.ValidateServerCertificate(
+            certificate,
+            SslPolicyErrors.RemoteCertificateChainErrors,
+            pin,
+            now);
+
+        AssertTrue(!accepted, "A matching pin must not override an expired certificate.");
+    }
+
+    public void RemoteApiClient_RejectsPinnedNotYetValidCertificate()
+    {
+        using var certificate = CreateTestCertificate(
+            new DateTimeOffset(2027, 1, 1, 0, 0, 0, TimeSpan.Zero),
+            new DateTimeOffset(2028, 1, 1, 0, 0, 0, TimeSpan.Zero));
+        var pin = certificate.GetCertHashString(HashAlgorithmName.SHA256);
+        var now = new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+
+        var accepted = RemoteApiClient.ValidateServerCertificate(
+            certificate,
+            SslPolicyErrors.RemoteCertificateChainErrors,
+            pin,
+            now);
+
+        AssertTrue(!accepted, "A matching pin must not override a not-yet-valid certificate.");
+    }
+
+    public void RemoteApiClient_SystemCaModeRejectsUntrustedSelfSignedCertificate()
+    {
+        using var certificate = CreateTestCertificate(
+            new DateTimeOffset(2025, 1, 1, 0, 0, 0, TimeSpan.Zero),
+            new DateTimeOffset(2027, 1, 1, 0, 0, 0, TimeSpan.Zero));
+        var now = new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+
+        var accepted = RemoteApiClient.ValidateServerCertificate(
+            certificate,
+            SslPolicyErrors.RemoteCertificateChainErrors,
+            expectedPinSha256: null,
+            now);
+
+        AssertTrue(!accepted, "System CA mode must reject an untrusted self-signed certificate.");
+    }
+
+    public void RemoteApiClient_StaleUnauthorizedResponseCannotClearNewerToken()
+    {
+        if (!OperatingSystem.IsWindows())
+            return;
+
+        var requestToken = new TaskCompletionSource<string?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var responseGate = new TaskCompletionSource<HttpResponseMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var handler = new CallbackHandler((request, _) =>
+        {
+            requestToken.TrySetResult(request.Headers.Authorization?.Parameter);
+            return responseGate.Task;
+        });
+        using var api = CreateTestApi(handler);
+        api.SetAccessToken("old-session-token");
+
+        var requestTask = api.GetAsync("/api/protected");
+        AssertEqual("old-session-token", requestToken.Task.GetAwaiter().GetResult(), "Request captures the old Bearer token.");
+        api.SetAccessToken("new-login-token");
+        responseGate.SetResult(new HttpResponseMessage(HttpStatusCode.Unauthorized)
+        {
+            Content = new StringContent("{\"error\":\"TOKEN_EXPIRED:Session expired.\"}"),
+        });
+
+        try
+        {
+            requestTask.GetAwaiter().GetResult();
+            throw new InvalidOperationException("Expected stale request to return 401.");
+        }
+        catch (InvalidOperationException ex) when (ex.Message.StartsWith("TOKEN_EXPIRED:", StringComparison.Ordinal))
+        {
+        }
+
+        AssertEqual("new-login-token", api.GetCurrentAccessToken(), "A delayed 401 must not clear a newer login token.");
+    }
+
+    public void RemoteBridgeRouter_AuthStatusUnauthenticatedClearsStaleToken()
+    {
+        if (!OperatingSystem.IsWindows())
+            return;
+
+        using var handler = new CallbackHandler((request, _) =>
+        {
+            AssertEqual("stale-session-token", request.Headers.Authorization?.Parameter, "auth.status sends the current token.");
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent("{\"authenticated\":false,\"needsBootstrap\":false}"),
+            });
+        });
+        using var api = CreateTestApi(handler);
+        api.SetAccessToken("stale-session-token");
+        var router = new RemoteBridgeRouter(api);
+
+        var result = Dispatch(router, "auth.status").GetAwaiter().GetResult();
+
+        AssertTrue(!result.GetProperty("authenticated").GetBoolean(), "auth.status response remains unchanged.");
+        AssertTrue(!api.HasSession, "Successful unauthenticated status clears the stored token.");
+    }
+
+    public void RemoteBridgeRouter_AuthStatusTemporaryFailurePreservesToken()
+    {
+        if (!OperatingSystem.IsWindows())
+            return;
+
+        using (var handler = new CallbackHandler((_, _) =>
+            Task.FromResult(new HttpResponseMessage(HttpStatusCode.ServiceUnavailable)
+            {
+                Content = new StringContent("{\"error\":\"SERVER_ERROR:Temporary outage.\"}"),
+            })))
+        using (var api = CreateTestApi(handler))
+        {
+            api.SetAccessToken("valid-session-token");
+            var router = new RemoteBridgeRouter(api);
+            var failed = false;
+            try
+            {
+                Dispatch(router, "auth.status").GetAwaiter().GetResult();
+            }
+            catch (InvalidOperationException ex) when (ex.Message.StartsWith("SERVER_ERROR:", StringComparison.Ordinal))
+            {
+                failed = true;
+            }
+
+            AssertTrue(failed, "Temporary server failure is returned to the caller.");
+            AssertEqual("valid-session-token", api.GetCurrentAccessToken(), "Temporary server failure preserves the token.");
+        }
+
+        using (var handler = new CallbackHandler((_, _) =>
+            Task.FromException<HttpResponseMessage>(new HttpRequestException("Temporary network failure."))))
+        using (var api = CreateTestApi(handler))
+        {
+            api.SetAccessToken("valid-session-token");
+            var router = new RemoteBridgeRouter(api);
+            var failed = false;
+            try
+            {
+                Dispatch(router, "auth.status").GetAwaiter().GetResult();
+            }
+            catch (InvalidOperationException ex) when (ex.Message.StartsWith("SERVER_UNAVAILABLE:", StringComparison.Ordinal))
+            {
+                failed = true;
+            }
+
+            AssertTrue(failed, "Temporary network failure is returned to the caller.");
+            AssertEqual("valid-session-token", api.GetCurrentAccessToken(), "Temporary network failure preserves the token.");
+        }
     }
 
     public void RemoteApiClient_EnforcesTlsPin_DisplayCodeHeaders_SessionClearing_AndUnavailableTimeout()
@@ -636,5 +829,20 @@ public sealed class RemoteApiAndBridgeTests : IDisposable
             await Task.Delay(TimeSpan.FromSeconds(5), cancellationToken).ConfigureAwait(false);
             return new HttpResponseMessage(HttpStatusCode.OK);
         }
+    }
+
+    private sealed class CallbackHandler : HttpMessageHandler
+    {
+        private readonly Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> _send;
+
+        public CallbackHandler(Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> send)
+        {
+            _send = send;
+        }
+
+        protected override Task<HttpResponseMessage> SendAsync(
+            HttpRequestMessage request,
+            CancellationToken cancellationToken) =>
+            _send(request, cancellationToken);
     }
 }

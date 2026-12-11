@@ -1,3 +1,4 @@
+using System.ComponentModel;
 using System.Diagnostics;
 using System.IO;
 using System.Text.Json;
@@ -20,14 +21,35 @@ public partial class MainWindow : Window
 
     private readonly object _storeLock = new();
     private InitializedDatabaseContext? _dbContext;
-    private DesktopBridgeRouter? _bridgeRouter;
+    private DesktopBridgeRouter? _localBridgeRouter;
     private LocalPurchaseApiServer? _localApiServer;
+    private readonly DesktopOperatingMode _operatingMode;
+    private DesktopModeRuntime? _modeRuntime;
+    private readonly DesktopWindowLifetime _windowLifetime = new();
 
     public MainWindow()
+        : this(DesktopOperatingModeConfiguration.ReadFromEnvironment())
+    {
+    }
+
+    internal MainWindow(DesktopOperatingMode operatingMode)
     {
         InitializeComponent();
+        _operatingMode = operatingMode;
+        Closing += OnWindowClosing;
         Closed += OnWindowClosed;
-        StartLocalPurchaseApi();
+
+        _modeRuntime = DesktopModeRuntime.Select(
+            operatingMode,
+            createLocal: () =>
+            {
+#if DEBUG
+                StartLocalPurchaseApi();
+#endif
+                return DesktopModeRuntime.CreateLocal(() => LocalBridgeRouter);
+            },
+            createRemote: () => DesktopModeRuntime.CreateRemoteFromConfiguration());
+
         _ = InitializeWebViewAsync();
     }
 
@@ -61,6 +83,10 @@ public partial class MainWindow : Window
 
     private void OnWindowClosed(object? sender, EventArgs e)
     {
+        _windowLifetime.Dispose();
+        if (WebView.CoreWebView2 is { } coreWebView)
+            coreWebView.WebMessageReceived -= OnWebMessageReceived;
+
         try
         {
             _localApiServer?.Dispose();
@@ -72,9 +98,28 @@ public partial class MainWindow : Window
         finally
         {
             _localApiServer = null;
-            _dbContext?.Database.Dispose();
-            _dbContext = null;
+            try
+            {
+                _modeRuntime?.Dispose();
+            }
+            catch (Exception ex)
+            {
+                Debug.WriteLine($"[POS] Remote client shutdown warning: {ex.Message}");
+            }
+            finally
+            {
+                _modeRuntime = null;
+                _dbContext?.Database.Dispose();
+                _dbContext = null;
+            }
         }
+    }
+
+    private void OnWindowClosing(object? sender, CancelEventArgs e)
+    {
+        _windowLifetime.BeginShutdown();
+        if (WebView.CoreWebView2 is { } coreWebView)
+            coreWebView.WebMessageReceived -= OnWebMessageReceived;
     }
 
     private InitializedDatabaseContext EnsureDbContext()
@@ -97,13 +142,16 @@ public partial class MainWindow : Window
 
     private AuthSessionManager Sessions => EnsureDbContext().Sessions;
 
-    private DesktopBridgeRouter BridgeRouter
+    private IBridgeRouter BridgeRouter =>
+        _modeRuntime?.Router ?? throw new InvalidOperationException("Desktop operating mode has not been initialized.");
+
+    private DesktopBridgeRouter LocalBridgeRouter
     {
         get
         {
             lock (_storeLock)
             {
-                return _bridgeRouter ??= new DesktopBridgeRouter(
+                return _localBridgeRouter ??= new DesktopBridgeRouter(
                     Products,
                     Purchases,
                     Sales,
@@ -117,42 +165,146 @@ public partial class MainWindow : Window
     {
         try
         {
-            await Task.WhenAll(
-                WebView.EnsureCoreWebView2Async(),
-                Task.Run(() => _ = BridgeRouter));
+            if (!_windowLifetime.IsActive)
+                return;
 
-            if (WebView.CoreWebView2 is null) return;
+            if (_operatingMode == DesktopOperatingMode.Local)
+            {
+                await Task.WhenAll(
+                    WebView.EnsureCoreWebView2Async(),
+                    Task.Run(() => _ = BridgeRouter));
+            }
+            else
+            {
+                await WebView.EnsureCoreWebView2Async();
+            }
 
-            WebView.CoreWebView2.WebMessageReceived += OnWebMessageReceived;
+            if (!_windowLifetime.IsActive)
+                return;
+
+            if (WebView.CoreWebView2 is null)
+            {
+                if (_operatingMode == DesktopOperatingMode.Remote)
+                {
+                    throw new InvalidOperationException(
+                        "REMOTE_WEBVIEW_UNAVAILABLE:Remote desktop UI could not initialize.");
+                }
+
+                return;
+            }
+
+            if (_operatingMode == DesktopOperatingMode.Remote)
+                await VerifyRemoteStartupAsync(_windowLifetime.Token);
+
+            if (!_windowLifetime.IsActive)
+                return;
+
+            var coreWebView = WebView.CoreWebView2;
+            if (coreWebView is null)
+                return;
+
+            if (!_windowLifetime.TryRunIfActive(
+                    () => coreWebView.WebMessageReceived += OnWebMessageReceived))
+                return;
 
             // Avoid stale JS/CSS after rebuilds
-            WebView.CoreWebView2.Settings.AreDefaultContextMenusEnabled = false;
+            coreWebView.Settings.AreDefaultContextMenusEnabled = false;
 
             // Serve bundled wwwroot over a virtual HTTPS origin so Vite ES modules
             // (<script type="module">) are not blocked by Chromium file:// CORS rules.
             var wwwrootDir = GetWwwrootDirectory();
             if (wwwrootDir is not null)
             {
-                WebView.CoreWebView2.SetVirtualHostNameToFolderMapping(
-                    VirtualHostName,
-                    wwwrootDir,
-                    CoreWebView2HostResourceAccessKind.Allow);
-                WebView.CoreWebView2.Navigate($"https://{VirtualHostName}/index.html");
+                _windowLifetime.TryRunIfActive(() =>
+                {
+                    coreWebView.SetVirtualHostNameToFolderMapping(
+                        VirtualHostName,
+                        wwwrootDir,
+                        CoreWebView2HostResourceAccessKind.Allow);
+                    coreWebView.Navigate($"https://{VirtualHostName}/index.html");
+                });
             }
             else
             {
-                WebView.CoreWebView2.Navigate(DevUrl);
+                if (_operatingMode == DesktopOperatingMode.Remote)
+                {
+                    throw new InvalidOperationException(
+                        "REMOTE_UI_UNAVAILABLE:Remote mode requires the bundled desktop UI; the development preview is disabled.");
+                }
+
+                _windowLifetime.TryRunIfActive(() => coreWebView.Navigate(DevUrl));
             }
+        }
+        catch (OperationCanceledException) when (_windowLifetime.IsStopping)
+        {
         }
         catch (Exception ex)
         {
+            if (_windowLifetime.IsStopping)
+                return;
+
             Debug.WriteLine($"[POS] WebView2 init failed: {ex}");
+            var message = _operatingMode == DesktopOperatingMode.Remote
+                ? $"Remote mode could not connect to the configured server. No local fallback was started.\n\n{FormatRemoteErrorForDisplay(ex.Message)}"
+                : $"Failed to initialize desktop UI:\n{ex.Message}";
             MessageBox.Show(
-                $"Failed to initialize desktop UI:\n{ex.Message}",
-                "Smart Weighing",
+                message,
+                _operatingMode == DesktopOperatingMode.Remote ? "Smart Weighing — Remote Startup Error" : "Smart Weighing",
                 MessageBoxButton.OK,
                 MessageBoxImage.Error);
+            if (_operatingMode == DesktopOperatingMode.Remote)
+                Application.Current.Shutdown(1);
         }
+    }
+
+    private async Task VerifyRemoteStartupAsync(CancellationToken cancellationToken)
+    {
+        using var payload = JsonDocument.Parse("{}");
+        var result = await BridgeRouter.DispatchAsync(
+            "auth.status",
+            payload.RootElement,
+            cancellationToken).ConfigureAwait(true);
+        ValidateRemoteStartupStatus(result);
+    }
+
+    internal static void ValidateRemoteStartupStatus(object? result)
+    {
+        if (result is not JsonElement status ||
+            status.ValueKind != JsonValueKind.Object ||
+            !status.TryGetProperty("authenticated", out var authenticated) ||
+            authenticated.ValueKind is not (JsonValueKind.True or JsonValueKind.False) ||
+            !status.TryGetProperty("needsBootstrap", out var needsBootstrap) ||
+            needsBootstrap.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
+        {
+            throw new InvalidOperationException(
+                "REMOTE_AUTH_UNAVAILABLE:Central server authentication status returned an invalid response.");
+        }
+    }
+
+    private static string FormatRemoteErrorForDisplay(string message)
+    {
+        var separator = message.IndexOf(':');
+        if (separator <= 0)
+            return message;
+
+        var code = message[..separator];
+        var detail = message[(separator + 1)..].Trim();
+        return code switch
+        {
+            "SERVER_UNAVAILABLE" =>
+                $"The central server could not confirm the operation. Check server status before retrying. {detail}",
+            "SERVER_TIMEOUT" =>
+                $"The central server timed out; the operation may have completed. Check its status before retrying. {detail}",
+            "SERVER_ERROR" =>
+                $"The central server returned an error. Verify the operation status before retrying. {detail}",
+            "FORBIDDEN_PERMISSION" =>
+                $"You do not have permission to perform this operation. {detail}",
+            "CONFLICT_VERSION" =>
+                $"This record changed on another terminal. Refresh and review the latest data. {detail}",
+            "INVALID_TERMINAL_CREDENTIALS" or "TERMINAL_REVOKED" =>
+                $"This terminal is not authorized to connect. Contact an administrator. {detail}",
+            _ => message,
+        };
     }
 
     private static string? GetWwwrootDirectory()
@@ -176,6 +328,9 @@ public partial class MainWindow : Window
 
     private async void OnWebMessageReceived(object? sender, CoreWebView2WebMessageReceivedEventArgs e)
     {
+        if (!_windowLifetime.IsActive)
+            return;
+
         string? requestId = null;
         try
         {
@@ -193,21 +348,16 @@ public partial class MainWindow : Window
                 return;
             }
 
-            switch (message.Type)
+            switch (DesktopBridgeMessageRouting.Classify(message.Type, _operatingMode))
             {
-                case "weight":
-                    Debug.WriteLine($"[POS] Weight update: {message.Payload}");
+                case DesktopBridgeMessageRoute.LocalHardware:
+                    if (message.Type == "weight")
+                        Debug.WriteLine($"[POS] Weight update: {message.Payload}");
+                    else
+                        Debug.WriteLine($"[POS] Add to cart: {message.Payload}");
                     break;
-                case "add-to-cart":
-                    Debug.WriteLine($"[POS] Add to cart: {message.Payload}");
-                    break;
-                case var t when t.StartsWith("auth.", StringComparison.Ordinal) ||
-                                t.StartsWith("product.", StringComparison.Ordinal) ||
-                                t.StartsWith("purchase.", StringComparison.Ordinal) ||
-                                t.StartsWith("supplier.", StringComparison.Ordinal) ||
-                                t.StartsWith("inventory.", StringComparison.Ordinal) ||
-                                t.StartsWith("pos.", StringComparison.Ordinal):
-                    await HandleBridgeMessageAsync(t, message.Payload);
+                case DesktopBridgeMessageRoute.SelectedRouter:
+                    await HandleBridgeMessageAsync(message.Type, message.Payload);
                     break;
                 default:
                     await ReportBridgeErrorAsync(
@@ -245,6 +395,10 @@ public partial class MainWindow : Window
 
     private async Task HandleBridgeMessageAsync(string type, JsonElement payload)
     {
+        if (!_windowLifetime.IsActive)
+            return;
+
+        var cancellationToken = _windowLifetime.Token;
         string? requestId = null;
         try
         {
@@ -255,7 +409,13 @@ public partial class MainWindow : Window
                 ? rid.GetString()
                 : null;
 
-            var data = await Task.Run(() => BridgeRouter.Dispatch(type, payload));
+            var router = BridgeRouter;
+            var dispatch = _operatingMode == DesktopOperatingMode.Local
+                ? Task.Run(
+                    () => router.DispatchAsync(type, payload, cancellationToken),
+                    cancellationToken)
+                : router.DispatchAsync(type, payload, cancellationToken);
+            var data = await dispatch.ConfigureAwait(true);
 
             await SendToFrontendAsync(new
             {
@@ -263,13 +423,23 @@ public partial class MainWindow : Window
                 payload = new { requestId, ok = true, data },
             });
         }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+        }
         catch (Exception ex)
         {
             Debug.WriteLine($"[POS] {type} failed: {ex.Message}");
             await SendToFrontendAsync(new
             {
                 type = "bridge.result",
-                payload = new { requestId, ok = false, error = ex.Message },
+                payload = new
+                {
+                    requestId,
+                    ok = false,
+                    error = _operatingMode == DesktopOperatingMode.Remote
+                        ? FormatRemoteErrorForDisplay(ex.Message)
+                        : ex.Message,
+                },
             });
         }
     }
@@ -279,9 +449,14 @@ public partial class MainWindow : Window
     /// </summary>
     public async Task SendToFrontendAsync(object payload)
     {
-        if (WebView.CoreWebView2 is null) return;
-        var json = JsonSerializer.Serialize(payload);
-        WebView.CoreWebView2.PostWebMessageAsString(json);
+        _windowLifetime.TryRunIfActive(() =>
+        {
+            if (WebView.CoreWebView2 is null)
+                return;
+
+            var json = JsonSerializer.Serialize(payload);
+            WebView.CoreWebView2.PostWebMessageAsString(json);
+        });
         await Task.CompletedTask;
     }
 }

@@ -16,6 +16,8 @@ public sealed class RemoteClientConfig
     {
         WriteIndented = true,
         PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+        PropertyNameCaseInsensitive = true,
+        UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow,
     };
 
     public string ServerUrl { get; init; } = string.Empty;
@@ -47,12 +49,8 @@ public sealed class RemoteClientConfig
                 if (doc.RootElement.ValueKind != JsonValueKind.Object)
                     throw new InvalidOperationException("INVALID_REMOTE_CONFIG:Configuration root must be a JSON object.");
 
-                // Defense-in-depth: never allow plaintext terminal secrets in config JSON.
-                foreach (var prop in doc.RootElement.EnumerateObject())
-                {
-                    if (prop.Name.Contains("secret", StringComparison.OrdinalIgnoreCase))
-                        throw new InvalidOperationException("INVALID_REMOTE_CONFIG:Terminal secrets must not be stored in terminal-client.json.");
-                }
+                if (ContainsSecretProperty(doc.RootElement))
+                    throw new InvalidOperationException("INVALID_REMOTE_CONFIG:Terminal secrets must not be stored in terminal-client.json.");
             }
 
             config = JsonSerializer.Deserialize<RemoteClientConfig>(json, JsonOptions);
@@ -112,6 +110,15 @@ public sealed class RemoteClientConfig
         var rawUrl = (ServerUrl ?? string.Empty).Trim();
         if (!Uri.TryCreate(rawUrl, UriKind.Absolute, out var uri))
             throw new InvalidOperationException("INVALID_SERVER_URL:ServerUrl must be a valid absolute URL.");
+
+        if (!string.IsNullOrEmpty(uri.UserInfo) ||
+            !string.IsNullOrEmpty(uri.Query) ||
+            !string.IsNullOrEmpty(uri.Fragment) ||
+            !string.Equals(uri.AbsolutePath, "/", StringComparison.Ordinal))
+        {
+            throw new InvalidOperationException(
+                "INVALID_SERVER_URL:ServerUrl must be a server origin without embedded credentials, path, query, or fragment.");
+        }
 
         var isHttp = string.Equals(uri.Scheme, Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase);
         var isHttps = string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase);
@@ -181,5 +188,17 @@ public sealed class RemoteClientConfig
             if (!isHex) return false;
         }
         return true;
+    }
+
+    private static bool ContainsSecretProperty(JsonElement element)
+    {
+        return element.ValueKind switch
+        {
+            JsonValueKind.Object => element.EnumerateObject().Any(property =>
+                property.Name.Contains("secret", StringComparison.OrdinalIgnoreCase) ||
+                ContainsSecretProperty(property.Value)),
+            JsonValueKind.Array => element.EnumerateArray().Any(ContainsSecretProperty),
+            _ => false,
+        };
     }
 }

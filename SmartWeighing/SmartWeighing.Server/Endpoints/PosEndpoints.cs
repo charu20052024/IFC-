@@ -152,7 +152,19 @@ internal static class PosEndpoints
             var (actor, _) = ServerRequestHelpers.RequireAuthenticatedActor(req, ctx, opts, limiter);
             AuthBridgeMapper.AuthorizeOperation(ctx.Sessions, actor, "pos.listShifts");
 
-            var shifts = ctx.Sales.ListShifts(ParseLimit(req, 50, 200), OptQuery(req, "terminalId"))
+            var requestedTerminalId = OptQuery(req, "terminalId");
+            if (!string.IsNullOrWhiteSpace(actor.TerminalId))
+            {
+                if (!string.IsNullOrWhiteSpace(requestedTerminalId) &&
+                    !string.Equals(requestedTerminalId, actor.TerminalId, StringComparison.Ordinal))
+                {
+                    throw new InvalidOperationException("FORBIDDEN_PERMISSION:Shift belongs to another terminal.");
+                }
+
+                requestedTerminalId = actor.TerminalId;
+            }
+
+            var shifts = ctx.Sales.ListShifts(ParseLimit(req, 50, 200), requestedTerminalId)
                 .Select(PosBridgeDispatcher.ToShiftDto)
                 .ToList();
             return ServerRequestHelpers.JsonOk(200, new { shifts });
@@ -179,6 +191,7 @@ internal static class PosEndpoints
             if (shift is null)
                 return ServerRequestHelpers.JsonOk(404, new { ok = false, error = "SHIFT_NOT_FOUND" });
 
+            EnsureShiftTerminalReadAccess(actor, shift);
             return ServerRequestHelpers.JsonOk(200, new { shift = PosBridgeDispatcher.ToShiftDto(shift) });
         });
 
@@ -261,6 +274,15 @@ internal static class PosEndpoints
     {
         var val = req.Query[key].ToString();
         return string.IsNullOrEmpty(val) ? null : val;
+    }
+
+    private static void EnsureShiftTerminalReadAccess(AuthenticatedActor actor, ShiftRecord shift)
+    {
+        if (!string.IsNullOrWhiteSpace(actor.TerminalId) &&
+            !string.Equals(shift.TerminalId, actor.TerminalId.Trim(), StringComparison.Ordinal))
+        {
+            throw new InvalidOperationException("FORBIDDEN_PERMISSION:Shift belongs to another terminal.");
+        }
     }
 
     private static int ParseLimit(HttpRequest req, int defaultLimit, int maxLimit) =>

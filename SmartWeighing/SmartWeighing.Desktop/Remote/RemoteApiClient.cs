@@ -123,12 +123,30 @@ public sealed class RemoteApiClient : IDisposable
         CancellationToken cancellationToken = default) =>
         SendAsync(HttpMethod.Delete, relativePath, body: body, includeBearer: includeBearer, cancellationToken: cancellationToken);
 
-    public async Task<JsonElement> SendAsync(
+    public Task<JsonElement> GetAuthStatusAsync(CancellationToken cancellationToken = default) =>
+        SendCoreAsync(
+            HttpMethod.Get,
+            "/api/auth/status",
+            body: null,
+            includeBearer: true,
+            cancellationToken,
+            clearTokenWhenUnauthenticated: true);
+
+    public Task<JsonElement> SendAsync(
         HttpMethod method,
         string relativePath,
         object? body = null,
         bool includeBearer = true,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default) =>
+        SendCoreAsync(method, relativePath, body, includeBearer, cancellationToken, clearTokenWhenUnauthenticated: false);
+
+    private async Task<JsonElement> SendCoreAsync(
+        HttpMethod method,
+        string relativePath,
+        object? body,
+        bool includeBearer,
+        CancellationToken cancellationToken,
+        bool clearTokenWhenUnauthenticated)
     {
         var path = (relativePath ?? string.Empty).TrimStart('/');
         using var req = new HttpRequestMessage(method, path);
@@ -188,7 +206,17 @@ public sealed class RemoteApiClient : IDisposable
                     return ParseEmptyObject();
 
                 using var doc = JsonDocument.Parse(rawBody);
-                return doc.RootElement.Clone();
+                var result = doc.RootElement.Clone();
+                if (clearTokenWhenUnauthenticated &&
+                    sentToken is not null &&
+                    result.ValueKind == JsonValueKind.Object &&
+                    result.TryGetProperty("authenticated", out var authenticated) &&
+                    authenticated.ValueKind == JsonValueKind.False)
+                {
+                    ClearAccessTokenIfMatches(sentToken);
+                }
+
+                return result;
             }
 
             var domainError = TryExtractDomainError(rawBody, response.StatusCode);
