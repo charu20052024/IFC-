@@ -83,7 +83,8 @@ public sealed class AuthSessionManager
     public SessionIssueResult CreateSessionWithPassword(
         string username,
         string password,
-        string clientKind = "desktop")
+        string clientKind = "desktop",
+        string? terminalId = null)
     {
         var attempt = _auth.AuthenticateWithPassword(username, password);
         if (!attempt.Succeeded || attempt.User is null || !attempt.User.IsActive)
@@ -99,7 +100,7 @@ public sealed class AuthSessionManager
                 attempt.LockedUntilUtc);
         }
 
-        var (token, snapshot) = IssueSession(attempt.User, attempt.Permissions, clientKind, "password");
+        var (token, snapshot) = IssueSession(attempt.User, attempt.Permissions, clientKind, "password", terminalId);
         return new SessionIssueResult(
             true,
             attempt.Code,
@@ -114,7 +115,8 @@ public sealed class AuthSessionManager
     public SessionIssueResult CreateSessionWithPin(
         string username,
         string pin,
-        string clientKind = "desktop")
+        string clientKind = "desktop",
+        string? terminalId = null)
     {
         var attempt = _auth.VerifyPin(username, pin);
         if (!attempt.Succeeded || attempt.User is null || !attempt.User.IsActive)
@@ -130,7 +132,7 @@ public sealed class AuthSessionManager
                 attempt.LockedUntilUtc);
         }
 
-        var (token, snapshot) = IssueSession(attempt.User, attempt.Permissions, clientKind, "pin");
+        var (token, snapshot) = IssueSession(attempt.User, attempt.Permissions, clientKind, "pin", terminalId);
         return new SessionIssueResult(
             true,
             attempt.Code,
@@ -142,7 +144,7 @@ public sealed class AuthSessionManager
             null);
     }
 
-    public NativeSessionSnapshot? ValidateToken(string? rawToken)
+    public NativeSessionSnapshot? ValidateToken(string? rawToken, string? expectedTerminalId = null)
     {
         if (string.IsNullOrWhiteSpace(rawToken))
             return null;
@@ -156,6 +158,12 @@ public sealed class AuthSessionManager
             PurgeExpiredLocked(now);
             if (!_sessionsByTokenHash.TryGetValue(tokenHash, out entry))
                 return null;
+        }
+
+        if (!string.IsNullOrWhiteSpace(expectedTerminalId) &&
+            !string.Equals(entry.TerminalId, expectedTerminalId.Trim(), StringComparison.Ordinal))
+        {
+            return null;
         }
 
         // Re-verify live SQLite user state so deactivated accounts or updated roles take effect immediately.
@@ -173,7 +181,7 @@ public sealed class AuthSessionManager
             liveUser.DisplayName,
             liveUser.Roles,
             livePermissions,
-            _terminalId,
+            entry.TerminalId,
             liveUser.HasPin);
 
         lock (_lock)
@@ -218,8 +226,44 @@ public sealed class AuthSessionManager
             ActorUsername: removed.Username,
             TargetType: "session",
             TargetId: removed.SessionId,
-            DetailsJson: $"{{\"clientKind\":\"{EscapeJson(removed.ClientKind)}\",\"reason\":\"{EscapeJson(reason)}\"}}"));
+            DetailsJson: $"{{\"clientKind\":\"{EscapeJson(removed.ClientKind)}\",\"reason\":\"{EscapeJson(reason)}\"}}",
+            TerminalId: removed.TerminalId));
         return true;
+    }
+
+    public int InvalidateTerminalSessions(string terminalId, string reason = "terminal_revoked")
+    {
+        if (string.IsNullOrWhiteSpace(terminalId))
+            return 0;
+
+        var key = terminalId.Trim();
+        List<StoredSession> removed = [];
+        lock (_lock)
+        {
+            var keysToRemove = _sessionsByTokenHash
+                .Where(kv => string.Equals(kv.Value.TerminalId, key, StringComparison.Ordinal))
+                .Select(kv => kv.Key)
+                .ToList();
+
+            foreach (var k in keysToRemove)
+            {
+                if (_sessionsByTokenHash.Remove(k, out var item))
+                    removed.Add(item);
+            }
+        }
+
+        if (removed.Count > 0)
+        {
+            _auth.AppendAuditEvent(new AuditEventInput(
+                EventType: "auth.terminal_sessions_invalidated",
+                Outcome: "success",
+                TargetType: "terminal",
+                TargetId: key,
+                DetailsJson: $"{{\"count\":{removed.Count},\"reason\":\"{EscapeJson(reason)}\"}}",
+                TerminalId: key));
+        }
+
+        return removed.Count;
     }
 
     public int InvalidateUserSessions(string userId, string reason = "security_change")
@@ -432,7 +476,8 @@ public sealed class AuthSessionManager
             ActorUsername: actor.Username,
             TargetType: targetType,
             TargetId: targetId,
-            DetailsJson: $"{{\"action\":\"{EscapeJson(action)}\",\"requiredPermission\":\"{EscapeJson(missingPermission)}\"}}"));
+            DetailsJson: $"{{\"action\":\"{EscapeJson(action)}\",\"requiredPermission\":\"{EscapeJson(missingPermission)}\"}}",
+            TerminalId: actor.TerminalId));
     }
 
     public void RecordSensitiveOperationSuccess(
@@ -449,7 +494,8 @@ public sealed class AuthSessionManager
             ActorUsername: actor.Username,
             TargetType: targetType,
             TargetId: targetId,
-            DetailsJson: string.IsNullOrWhiteSpace(detailsJson) ? "{}" : detailsJson));
+            DetailsJson: string.IsNullOrWhiteSpace(detailsJson) ? "{}" : detailsJson,
+            TerminalId: actor.TerminalId));
     }
 
     private void RecordRoleEscalationDenied(
@@ -472,7 +518,8 @@ public sealed class AuthSessionManager
         UserRecord user,
         IReadOnlyList<string> permissions,
         string clientKind,
-        string method)
+        string method,
+        string? terminalIdOverride = null)
     {
         var token = GenerateToken();
         var tokenHash = HashToken(token);
@@ -480,6 +527,9 @@ public sealed class AuthSessionManager
         var now = _utcNow();
         var absExp = now.Add(_sessionLifetime);
         var idleExp = now.Add(_idleTimeout) < absExp ? now.Add(_idleTimeout) : absExp;
+        var resolvedTerminalId = string.IsNullOrWhiteSpace(terminalIdOverride)
+            ? _terminalId
+            : terminalIdOverride.Trim();
 
         var stored = new StoredSession(
             sessionId,
@@ -488,7 +538,8 @@ public sealed class AuthSessionManager
             now,
             idleExp,
             absExp,
-            string.IsNullOrWhiteSpace(clientKind) ? "desktop" : clientKind.Trim());
+            string.IsNullOrWhiteSpace(clientKind) ? "desktop" : clientKind.Trim(),
+            resolvedTerminalId);
 
         lock (_lock)
         {
@@ -502,7 +553,7 @@ public sealed class AuthSessionManager
             user.DisplayName,
             user.Roles,
             permissions,
-            _terminalId,
+            resolvedTerminalId,
             user.HasPin);
 
         _auth.AppendAuditEvent(new AuditEventInput(
@@ -512,7 +563,8 @@ public sealed class AuthSessionManager
             ActorUsername: actor.Username,
             TargetType: "session",
             TargetId: sessionId,
-            DetailsJson: $"{{\"clientKind\":\"{EscapeJson(stored.ClientKind)}\",\"method\":\"{EscapeJson(method)}\"}}"));
+            DetailsJson: $"{{\"clientKind\":\"{EscapeJson(stored.ClientKind)}\",\"method\":\"{EscapeJson(method)}\"}}",
+            TerminalId: resolvedTerminalId));
 
         return (token, new NativeSessionSnapshot(actor, now, idleExp, absExp, stored.ClientKind));
     }
@@ -553,5 +605,6 @@ public sealed class AuthSessionManager
         DateTimeOffset CreatedAtUtc,
         DateTimeOffset IdleExpiresAtUtc,
         DateTimeOffset AbsoluteExpiresAtUtc,
-        string ClientKind);
+        string ClientKind,
+        string TerminalId);
 }

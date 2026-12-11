@@ -861,3 +861,150 @@
 - **Remaining Limitations & Live Verification Status:**
   - **Live Desktop Launch Pending User Close of Existing Debug Process:** During verification, an older Debug `SmartWeighing.Desktop.exe` (`PID 39104`, launched via `dotnet.exe` `PID 32144`) was already running and holding `127.0.0.1:5174` and `bin\Debug\net10.0-windows`, so a second desktop instance was not launched over it and live UI inspection of the rebuilt Release app (`SmartWeighing.Desktop\bin\Release\net10.0-windows\SmartWeighing.Desktop.exe`) remains pending closing that Debug window first.
   - **Optional PIN Management UI:** Configuring or changing an operator PIN is deferred to a future account-settings slice; until configured for at least one active account, Password login remains the default and only shown sign-in method.
+
+---
+
+## 35. Section 32.1 — Shared Core and Database Foundation (Slice 1) (2026-12-11)
+
+- **Scope:** Implemented Slice 1 of the multi-computer shared architecture plan by extracting shared SQLite persistence, stores, session/permission policy, and domain bridge dispatchers into a pure `net10.0` class library (`SmartWeighing.Core`), hardening SQLite transaction/concurrency safety, and adding online backup support—with zero standalone server, LAN networking, remote auth, new schema migrations, or frontend changes.
+- **Files Created:**
+  - `SmartWeighing/SmartWeighing.Core/SmartWeighing.Core.csproj` (`net10.0`, `Microsoft.Data.Sqlite` `10.0.0`, zero WPF/WebView2 dependencies)
+  - `SmartWeighing/SmartWeighing.Core/AssemblyInfo.cs` (`InternalsVisibleTo` for `SmartWeighing.Desktop` and `SmartWeighing.Desktop.Tests`)
+  - `SmartWeighing/SmartWeighing.Core/Data/DatabaseOptions.cs` (defaults to `%LOCALAPPDATA%\SmartWeighing\weighpos.db`, configurable busy timeout/WAL, rejects UNC `\\...` / `//...` and mapped network-drive paths with `NETWORK_SHARE_NOT_SUPPORTED`)
+  - `SmartWeighing/SmartWeighing.Core/Data/DatabaseInitializer.cs` (`DatabaseInitializer.Initialize(...)` and `IDisposable` `InitializedDatabaseContext` running `001`–`008` in dependency order without silent empty-DB fallback)
+  - `SmartWeighing/SmartWeighing.Desktop.Tests/CoreFoundationTests.cs` (5 focused tests for `DatabaseOptions`, `DatabaseInitializer` idempotency + data/Owner/sequence preservation, immediate transaction rollback, `ProductStore` concurrency, and WAL `BackupTo` + restore verification)
+- **Files Moved (`SmartWeighing.Desktop/Data` -> `SmartWeighing.Core/Data`):**
+  - `SqliteDatabase.cs`, `ProductStore.cs`, `PurchaseStore.cs`, `SaleStore.cs`, `AuthStore.cs`, `AuthSessionManager.cs`, `AuthBridgeMapper.cs`, `PurchaseBridgeMapper.cs`, `InventoryBridgeDispatcher.cs`, `PosBridgeDispatcher.cs`
+- **Files Modified:**
+  - `SmartWeighing/SmartWeighing.Core/Data/SqliteDatabase.cs`: Added `DatabaseOptions` constructor, changed `Write<T>` to `BEGIN IMMEDIATE` (`BeginTransaction(deferred: false)`), and added `BackupTo(string destinationPath)` via `SqliteConnection.BackupDatabase`.
+  - `SmartWeighing/SmartWeighing.Core/Data/ProductStore.cs`: Routed `List`, `Get`, `CheckConflicts`, `PeekNextCodes`, `Save`, and `Delete` through `_db.Read` / `_db.Write` so all reads and write pre-checks execute inside the shared database gate/transaction.
+  - `SmartWeighing/SmartWeighing.Desktop/SmartWeighing.Desktop.csproj`, `MainWindow.xaml.cs`: Referenced `SmartWeighing.Core` and initialized stores via `DatabaseInitializer.Initialize()`, keeping `DesktopBridgeRouter.cs` and `LocalPurchaseApiServer.cs` in `SmartWeighing.Desktop`.
+  - `SmartWeighing/SmartWeighing.Desktop.Tests/SmartWeighing.Desktop.Tests.csproj` & `Program.cs`: Referenced `SmartWeighing.Core` and registered `CoreFoundationTests`.
+- **Compatibility & Live Data Preservation:**
+  - Preserved existing `SmartWeighing.Desktop.Data` namespaces across moved files, preserved `%LOCALAPPDATA%\SmartWeighing\weighpos.db` as default desktop path, and left the user's live database untouched (never opened, migrated, reset, or used in tests).
+- **Verification Results (post-final-code-edit):**
+  - `dotnet restore SmartWeighing.Desktop.Tests.csproj` (`BypassSandbox: true`): **Succeeded**.
+  - `dotnet build SmartWeighing.Core.csproj -c Release --no-restore`: **0 Error(s)**.
+  - `dotnet build SmartWeighing.Desktop.csproj -c Release --no-restore`: **0 Error(s)**.
+  - `dotnet build SmartWeighing.Desktop.Tests.csproj -c Release --no-restore`: **0 Error(s)**.
+  - `SmartWeighing.Desktop.Tests.exe` (sandboxed): `68 passed, 1 failed` (`HttpListener_RoundTripsAndHandlesPortConflictGracefully` failed solely on sandbox socket/port-binding restriction).
+  - `SmartWeighing.Desktop.Tests.exe` (`BypassSandbox: true`, host): **69 passed, 0 failed** (all 64 existing regression tests + 5 new `CoreFoundationTests`).
+- **Remaining Limitations:**
+  - Standalone server (`SmartWeighing.Server`), LAN HTTPS transport, multi-terminal `009` schema (`terminals`, optimistic `version`, per-terminal shifts), and WPF `HttpClient` proxy are intentionally deferred to Slices 2–4.
+  - **Live Compatibility Verification (2026-12-11):**
+    - Read-only inspection of `%LOCALAPPDATA%\SmartWeighing\weighpos.db` confirmed all existing data and migration history remained completely intact (`001_products_baseline` through `008_users_roles_audit`, active Owner `growthenzymetech` with `has_pin = 0`, 29 products, 6 suppliers, 2 purchases, 5 sales, `sale_seq = 5`, `purchase_seq = 2`).
+    - Inspected `DatabaseOptions.cs`, `DatabaseInitializer.cs`, and `MainWindow.xaml.cs` and verified the default DB path remains `%LOCALAPPDATA%\SmartWeighing\weighpos.db`, initialization runs `001`–`008` idempotently, and failures do not silently create an empty replacement database.
+    - **Not verified interactively in live WPF window:** Launching the newly built Release `SmartWeighing\SmartWeighing.Desktop\bin\Release\net10.0-windows\SmartWeighing.Desktop.exe` and signing in interactively to inspect Products, Purchases, Inventory, POS, and Orders could not be completed without force-stopping the user's running Debug `SmartWeighing.Desktop.exe` (`PID 34216`, launched via `dotnet.exe` `PID 18024`, holding `127.0.0.1:5174`) or entering the Owner password. Interactive verification remains pending closing that Debug instance and launching the Release executable.
+
+---
+
+## 36. Section 32.2 — Standalone SmartWeighing Server (Slice 2) (2026-12-11)
+
+- **Scope:** Implemented the standalone `net10.0` ASP.NET Core server host (`SmartWeighing.Server`) as an independently runnable executable reusing `SmartWeighing.Core` with zero duplicated business logic, zero database migrations, and zero changes to `SmartWeighing.Desktop` or `%LOCALAPPDATA%\SmartWeighing\weighpos.db`.
+- **Files Created (`SmartWeighing/SmartWeighing.Server/` & Tests):**
+  - `SmartWeighing.Server.csproj`, `appsettings.json`, `Program.cs` (Kestrel loopback HTTP or LAN HTTPS via PFX + env var password, `DatabaseInitializer` lifecycle).
+  - `ServerOptions.cs` (defaults HTTPS port `5443`, rejects non-loopback plain HTTP `HTTPS_REQUIRED`, requires PFX `CertificatePath` when HTTPS enabled, resolves password from `SMARTWEIGHING_TLS_PFX_PASSWORD` / config without committed secrets).
+  - `DatabasePreflight.cs` (when `AllowCreateDatabase == false`, verifies existing DB file + required tables + `001`–`008` migrations read-only and fails fast instead of creating a blank replacement DB).
+  - `Security/HostAndOriginMiddleware.cs` & `Security/ServerRequestHelpers.cs` (enforces `Host` allowlist, validates `Origin` when supplied without blocking native WPF `HttpClient` requests that omit `Origin`, enforces `application/json` on mutations, 2 MB body cap, Bearer token validation, and domain error status mapping).
+  - `Endpoints/AuthEndpoints.cs`, `ProductEndpoints.cs`, `PurchaseEndpoints.cs`, `InventoryEndpoints.cs`, `PosEndpoints.cs` (reports `mode: "standalone-server"` on `/api/health`; preserves `bootstrap-owner` single-run guard and `reset-owner-password` recovery-key rotation; adds `POST/PUT/DELETE /api/products`, `next-codes`, and `check-conflicts` with RBAC).
+  - `SmartWeighing.Desktop.Tests/ServerHostTests.cs` (5 isolated temp-DB tests covering fail-fast preflight, non-loopback HTTPS enforcement, `/api/health` + Owner/sequence preservation, Host/Origin/native-request/recovery-key security, Product CRUD + concurrent FEFO checkout, and Kestrel PFX HTTPS binding).
+- **Files Modified:**
+  - `SmartWeighing/SmartWeighing.Core/AssemblyInfo.cs` (`InternalsVisibleTo("SmartWeighing.Server")`).
+  - `SmartWeighing/SmartWeighing.Desktop.Tests/SmartWeighing.Desktop.Tests.csproj` & `Program.cs` (referenced `SmartWeighing.Server` and registered `ServerHostTests`).
+- **Verification Results (post-final-code-edit):**
+  - `dotnet restore SmartWeighing.Desktop.Tests.csproj` (`BypassSandbox: true`): **Succeeded**.
+  - `dotnet build` (`-c Release --no-restore`) for `SmartWeighing.Core`, `SmartWeighing.Server`, `SmartWeighing.Desktop`, and `SmartWeighing.Desktop.Tests`: **0 Error(s)**.
+  - `SmartWeighing.Desktop.Tests.exe` (sandboxed): `73 passed, 1 failed` (`HttpListener_RoundTripsAndHandlesPortConflictGracefully` failed solely on sandbox `HttpListener` restriction; all 5 `ServerHostTests` including Kestrel HTTPS passed).
+  - `SmartWeighing.Desktop.Tests.exe` (`BypassSandbox: true`, host): **74 passed, 0 failed**.
+- **Remaining Limitations & Explicit Exclusions:**
+  - **Independent terminal shifts & verified terminal identities are NOT available yet:** `shifts` still enforces global `ux_shifts_single_open` and `AuthSessionManager` defaults `terminalId = "POS-01"` until migration `009` and terminal enrollment are implemented.
+  - **WPF remote proxy & DB promotion:** `SmartWeighing.Desktop` remains in local SQLite mode; WPF `HttpClient` remote proxy, `009` schema, Windows Service packaging, and production DB promotion belong to subsequent slices.
+  - **Live DB untouched:** `%LOCALAPPDATA%\SmartWeighing\weighpos.db` was not modified, migrated, or replaced.
+
+---
+
+## 37. Section 32.3 — Multi-terminal Database Foundation and Terminal Enrollment (Slice 3) (2026-12-11)
+
+- **Scope:** Implemented SQLite migration `009_multi_terminal_enrollment`, cryptographic terminal enrollment/rotation/revocation, local Owner-authenticated CLI enrollment (`enroll-terminal`), IP-based rate limiting (`TerminalAuthRateLimiter`), session-to-terminal binding, per-terminal open shifts (`ux_shifts_open_per_terminal`), shared sequential `WP-xxxx` invoicing, optimistic `version` concurrency on products and purchases, and idempotency keys on `SaveDraft`/`SaveSupplier`, without modifying WPF remote proxy behavior (Slice 4) or touching `%LOCALAPPDATA%\SmartWeighing\weighpos.db`.
+- **Files Created:**
+  - `SmartWeighing/SmartWeighing.Core/Data/TerminalStore.cs` (`MigrationVersion009`, `LegacyTerminalId = "term-legacy-pos01"`, `LegacyTerminalCode = "POS-01"`, atomic `EnsureMigration009(beforeCommitHook)`, 256-bit `GenerateSecret()`, SHA-256 `HashSecret()`, `CryptographicOperations.FixedTimeEquals` verification, 5-attempt terminal lockout, `EnrollTerminal`, `RotateTerminalSecret`, `SetTerminalActive`, `ListTerminals`, `GetTerminalByIdOrCode`).
+  - `SmartWeighing/SmartWeighing.Server/Security/TerminalAuthRateLimiter.cs` (thread-safe, bounded-memory sliding-window rate limiter with expiring buckets keyed strictly by `HttpContext.Connection.RemoteIpAddress`, ignoring spoofable `X-Forwarded-For` headers unless a trusted proxy is explicitly configured).
+  - `SmartWeighing/SmartWeighing.Server/Cli/TerminalEnrollmentCli.cs` (`enroll-terminal` CLI command authenticating via `AuthStore.AuthenticateWithPassword` with PBKDF2/lockout/audit, rejecting `--password` CLI flags, requiring the `owner` role, upgrading `'term-legacy-pos01'` on `POS-01` enrollment, and printing generated secrets once).
+  - `SmartWeighing/SmartWeighing.Server/Endpoints/TerminalEndpoints.cs` (`GET /api/terminals`, `POST /api/terminals/enroll`, `POST /api/terminals/{id}/rotate-secret`, `POST /api/terminals/{id}/active` with immediate session invalidation and zero secret/hash exposure).
+  - `SmartWeighing/SmartWeighing.Desktop.Tests/MultiTerminalFoundationTests.cs` (4 end-to-end integration & unit tests covering `009` migration with `PRAGMA foreign_keys = ON`, rollback, idempotency, triggers, CLI enrollment/lockout, rate limiter, terminal session binding, revocation/rotation invalidation, simultaneous terminal shifts, shared invoice sequence, optimistic `version` concurrency, and idempotency conflicts).
+- **Files Modified:**
+  - `SmartWeighing/SmartWeighing.Core/Data/DatabaseInitializer.cs`, `AuthStore.cs`, `AuthSessionManager.cs`, `AuthBridgeMapper.cs` (bound permanent `terminals.id` onto `AuthenticatedActor.TerminalId`, `StoredSession.TerminalId`, and `audit_events.terminal_id`; added `InvalidateTerminalSessions` and terminal bridge operations).
+  - `SmartWeighing/SmartWeighing.Core/Data/ProductStore.cs`, `PurchaseStore.cs`, `PurchaseBridgeMapper.cs`, `SaleStore.cs`, `PosBridgeDispatcher.cs` (added optimistic `version` checks, `IdempotencyKey` replay/conflict handling, terminal-scoped `OpenShift`/`GetActiveShift`/`ListShifts`, `EnsureShiftTerminalAccess` with pre-009 compatibility, and guarded `SaleStore.EnsureSchema` so `ux_shifts_single_open` is not recreated after migration `009`).
+  - `SmartWeighing/SmartWeighing.Server/ServerOptions.cs`, `appsettings.json`, `Program.cs`, `Security/ServerRequestHelpers.cs`, `Endpoints/AuthEndpoints.cs`, `ProductEndpoints.cs`, `PurchaseEndpoints.cs`, `InventoryEndpoints.cs`, `PosEndpoints.cs` (wired `TerminalEnrollmentCli`, `TerminalAuthRateLimiter`, `VerifyTerminalIfRequired`, `expectedVersion` handling, and terminal-scoped shifts).
+  - `SmartWeighing/SmartWeighing.Desktop.Tests/CoreFoundationTests.cs`, `Program.cs` (updated migration count expectation to `9` and registered `MultiTerminalFoundationTests`).
+- **Migration 009 & Schema Notes:**
+  - `shifts.terminal_id TEXT REFERENCES terminals(id)` is nullable at the SQLite DDL level (because SQLite with `PRAGMA foreign_keys = ON` forbids `ALTER TABLE ... ADD COLUMN ... NOT NULL REFERENCES ... DEFAULT ...`), and non-null/non-empty enforcement is provided atomically by `BEFORE INSERT` and `BEFORE UPDATE` SQLite triggers (`trg_shifts_require_terminal_id_insert`, `trg_shifts_require_terminal_id_update`) after backfilling historical shifts to `'term-legacy-pos01'`.
+- **Verification Results (post-final-code-edit):**
+  - `dotnet build IFC-\SmartWeighing\SmartWeighing.Desktop.Tests\SmartWeighing.Desktop.Tests.csproj -c Release --no-restore` (`BypassSandbox: true`, builds `Core`, `Server`, `Desktop`, `Desktop.Tests`): **0 Error(s)**.
+  - `SmartWeighing.Desktop.Tests.exe` (`BypassSandbox: true`, host): **78 passed, 0 failed** (all 74 existing regression tests + 4 `MultiTerminalFoundationTests`).
+- **Remaining Work & Explicit Exclusions:**
+  - **Slice 4 (WPF Remote Client Proxy):** `SmartWeighing.Desktop` remains in local SQLite mode; WPF `HttpClient` proxy routing and terminal credential storage on client terminals are deferred to Slice 4.
+  - **Live DB untouched:** `%LOCALAPPDATA%\SmartWeighing\weighpos.db` was not modified, migrated, or replaced.
+
+---
+
+## 38. Section 32.3.1 — Slice 3 Security Hardening Patch (2026-12-11)
+
+- **Scope:** Focused security-hardening patch addressing the confirmed findings from the Slice 3 read-only security review, with zero schema changes, zero live database access, and zero WPF client changes.
+- **Changes Implemented:**
+  1. **`ServerOptions.Validate()` (`SmartWeighing/SmartWeighing.Server/ServerOptions.cs`):**
+     - Rejects every non-loopback configuration unless both `RequireTerminalEnrollment = true` (`TERMINAL_ENROLLMENT_REQUIRED`) and `RequireVersionOnUpdates = true` (`VERSION_CONCURRENCY_REQUIRED`), after `UseHttps` and PFX certificate validation, while preserving valid loopback development/test configurations.
+  2. **`AuthEndpoints` (`SmartWeighing/SmartWeighing.Server/Endpoints/AuthEndpoints.cs`):**
+     - `GET /api/auth/status` now runs `ServerRequestHelpers.VerifyTerminalIfRequired` and binds `ValidateToken(rawToken, verifiedTerminal?.Id)` whenever an `Authorization: Bearer` token is supplied and `RequireTerminalEnrollment` is enabled, rejecting missing/invalid terminal credentials and preventing cross-terminal tokens from authenticating or returning user/permission details.
+     - `POST /api/auth/reset-owner-password` now enforces `ServerRequestHelpers.VerifyTerminalIfRequired` when terminal enrollment is required while preserving recovery-key verification and full session invalidation.
+  3. **Optimistic Concurrency on `DELETE /api/products/{id}` & `POST /api/purchases/drafts/{id}/cancel`:**
+     - Updated `ProductStore.Delete(...)` (`SmartWeighing/SmartWeighing.Core/Data/ProductStore.cs`) and `DELETE /api/products/{id}` (`SmartWeighing/SmartWeighing.Server/Endpoints/ProductEndpoints.cs`) to support `expectedVersion` (via query string or JSON body) atomically inside the write transaction, returning `400 INVALID_VERSION` when missing in versioned mode and `409 CONFLICT_VERSION` when stale.
+     - Updated `PurchaseStore.CancelDraft(...)` (`SmartWeighing/SmartWeighing.Core/Data/PurchaseStore.cs`) and `POST /api/purchases/drafts/{id}/cancel` (`SmartWeighing/SmartWeighing.Server/Endpoints/PurchaseEndpoints.cs`) to enforce `expectedVersion` atomically and increment `version`.
+  4. **Nullable Warning (`CS8604`) Fix (`SmartWeighing/SmartWeighing.Core/Data/SaleStore.cs`):**
+     - Updated `ShiftRecord.TerminalId` to `string? TerminalId = TerminalStore.LegacyTerminalId` (after verifying all consumers including `EnsureShiftTerminalAccess` and `PosBridgeDispatcher.ToShiftDto`), preserving pre-009 compatibility and eliminating `CS8604`.
+  5. **Regression Tests (`SmartWeighing/SmartWeighing.Desktop.Tests/MultiTerminalFoundationTests.cs`, `Program.cs`):**
+     - Added `SecurityHardening_EnforcesNonLoopbackFlags_AuthEndpointsTerminalBinding_AndDeleteCancelVersioning` covering non-loopback flag validation, `/api/auth/status` terminal binding, `/api/auth/reset-owner-password` terminal enforcement + session invalidation, and `expectedVersion` checks on `DELETE /api/products/{id}` and `POST /api/purchases/drafts/{id}/cancel`.
+- **Verification Results (post-final-code-edit):**
+  - `dotnet build IFC-\SmartWeighing\SmartWeighing.Desktop.Tests\SmartWeighing.Desktop.Tests.csproj -c Release --no-restore` (`BypassSandbox: true`, building `Core`, `Server`, `Desktop`, `Desktop.Tests`): **0 Error(s)**, **0 C# compiler warnings** (`CS8604` resolved; 4 offline NuGet `NU1900` warnings only).
+  - `SmartWeighing.Desktop.Tests.exe` (`BypassSandbox: true`, host): **79 passed, 0 failed, 0 skipped**.
+- **Live DB untouched:** `%LOCALAPPDATA%\SmartWeighing\weighpos.db` was not modified, migrated, or accessed.
+
+---
+
+## 39. Section 32.4.1 — WPF Remote Client Foundation (Slice 4.1) (2026-12-11)
+
+- **Scope:** Implemented the local-safe foundation for WPF remote client integration without modifying `MainWindow` startup, `smartweighing-ui`, `RemoteApiClient`, or `%LOCALAPPDATA%\SmartWeighing\weighpos.db`.
+- **Files Created:**
+  - `SmartWeighing/SmartWeighing.Desktop/Data/IBridgeRouter.cs` (`Task<object> DispatchAsync(string type, JsonElement payload, CancellationToken cancellationToken = default)`).
+  - `SmartWeighing/SmartWeighing.Desktop/Security/DpapiTerminalSecretStore.cs` (Windows DPAPI `CurrentUser` encryption/decryption via `crypt32.dll` `CryptProtectData`/`CryptUnprotectData` with zero extra NuGet dependencies, atomic temp-file writes, zero plaintext/log exposure, and explicit `TERMINAL_SECRET_MISSING`, `TERMINAL_SECRET_CORRUPT`, `TERMINAL_SECRET_MISMATCH`, and `TERMINAL_SECRET_UNAVAILABLE` handling).
+  - `SmartWeighing/SmartWeighing.Desktop/ClientConfig/RemoteClientConfig.cs` (`terminal-client.json` loader/saver with `ServerUrl`, `TerminalId`, `CertificatePinSha256`, `AllowSystemCaTrust`; rejects non-loopback `http://`, rejects plaintext `secret` properties in JSON, requires pin or explicit system CA trust for non-loopback `https://`, and fails fast with `REMOTE_CONFIG_MISSING` rather than falling back to local SQLite).
+  - `SmartWeighing/SmartWeighing.Desktop.Tests/RemoteClientFoundationTests.cs` (4 unit tests covering Windows DPAPI round-trip + zero plaintext persistence, missing/corrupt/mismatched DPAPI payloads, `RemoteClientConfig` URL/pin/secret validation, and `IBridgeRouter.DispatchAsync` parity).
+- **Files Modified:**
+  - `SmartWeighing/SmartWeighing.Desktop/Data/DesktopBridgeRouter.cs` (implements `IBridgeRouter` via `DispatchAsync` delegating to existing `Dispatch`, preserving all local POS/bridge behavior).
+  - `SmartWeighing/SmartWeighing.Desktop.Tests/Program.cs` (registered `RemoteClientFoundationTests`).
+- **Verification Results (post-final-code-edit):**
+  - `dotnet build IFC-\SmartWeighing\SmartWeighing.Desktop.Tests\SmartWeighing.Desktop.Tests.csproj -c Release --no-restore` (`BypassSandbox: true`, building `Core`, `Server`, `Desktop`, `Desktop.Tests`): **0 Error(s)**, **0 C# compiler warnings** (4 offline NuGet `NU1900` warnings only).
+  - `SmartWeighing.Desktop.Tests.exe` (`BypassSandbox: true`, Windows host): **83 passed, 0 failed, 0 skipped** — including all Windows-only DPAPI tests (`DpapiTerminalSecretStore_RoundTripsOnWindows_AndNeverWritesPlaintextToDisk` and `DpapiTerminalSecretStore_HandlesMissingCorruptMismatchedAndEmptyCredentialsSafely`).
+- **Remaining Work:**
+  - **Slice 4.2+ (`RemoteApiClient`, `RemoteBridgeRouter`, `MainWindow` mode switch, UI `expectedVersion` wiring):** Intentionally deferred to subsequent slices.
+  - **Live DB untouched:** `%LOCALAPPDATA%\SmartWeighing\weighpos.db` was not modified, migrated, or accessed.
+
+---
+
+## 40. Section 32.4.2 — Remote API Client and Remote Bridge Router (Slice 4.2) (2026-12-11)
+
+- **Scope:** Implemented `RemoteApiClient` and `RemoteBridgeRouter` (`IBridgeRouter`) mapping all WebView2 bridge domains to `SmartWeighing.Server` over HTTPS without modifying `MainWindow`, `smartweighing-ui`, local POS behavior, or `%LOCALAPPDATA%\SmartWeighing\weighpos.db`.
+- **Files Created:**
+  - `SmartWeighing/SmartWeighing.Desktop/Remote/RemoteApiClient.cs` (typed `HttpClient` using `RemoteClientConfig` and `DpapiTerminalSecretStore`; sends `X-Terminal-Id` using configured display code e.g. `POS-01` and `X-Terminal-Secret`; keeps Bearer session tokens in memory only; clears token on `401` and non-permission `403` e.g. `TERMINAL_REVOKED`; enforces SHA-256 certificate pinning or system CA trust without ever disabling TLS validation; zero silent retries; maps unreachable/timeout to `SERVER_UNAVAILABLE` / `SERVER_TIMEOUT`; never logs secrets, passwords, PINs, or Bearer tokens).
+  - `SmartWeighing/SmartWeighing.Desktop/Remote/RemoteBridgeRouter.cs` (implements `IBridgeRouter` across `auth.*`, `terminal.*`, `product.*`, `supplier.*`, `purchase.*`, `inventory.*`, and `pos.*`; strips `accessToken` from `auth.login`/`auth.verifyPin`/`auth.bootstrapOwner` DTOs returned to WebView; unwraps `supplier` / `draft` envelopes to match `PurchaseEndpoints`; normalizes `404` resource-not-found on `purchase.get`, `pos.getSale`, `pos.getHeldBill`, and `pos.getShift` to `{ receipt: null }`, `{ context: null }`, `{ heldBill: null }`, and `{ shift: null }` to preserve `DesktopBridgeRouter` response shapes).
+  - `SmartWeighing/SmartWeighing.Desktop.Tests/RemoteApiAndBridgeTests.cs` (2 integration suites over loopback HTTP & pinned HTTPS covering TLS pin rejection, `POS-01` display-code headers, RBAC `403` vs terminal-revocation `403` token clearing, invalid terminal credentials without secret leakage, `SERVER_UNAVAILABLE`, `SERVER_TIMEOUT`, all 7 bridge domains, `expectedVersion` conflicts, and idempotency).
+- **Files Modified:**
+  - `SmartWeighing/SmartWeighing.Desktop.Tests/Program.cs` (registered `RemoteApiAndBridgeTests`).
+- **Unsupported / Local-Only Bridge Messages:**
+  - `weight` and `add-to-cart` remain local hardware/UI messages handled inside `MainWindow` rather than server RPCs. All 48 server-backed bridge commands across `auth.*`, `terminal.*`, `product.*`, `purchase.*`, `supplier.*`, `inventory.*`, and `pos.*` are mapped and tested.
+- **Verification Results (post-final-code-edit):**
+  - `dotnet build IFC-\SmartWeighing\SmartWeighing.Desktop.Tests\SmartWeighing.Desktop.Tests.csproj -c Release --no-restore` (`BypassSandbox: true`, building `Core`, `Server`, `Desktop`, `Desktop.Tests`): **0 Error(s)**, **0 C# compiler warnings** (4 offline NuGet `NU1900` warnings only).
+  - `SmartWeighing.Desktop.Tests.exe` (`BypassSandbox: true`, Windows host): **85 passed, 0 failed, 0 skipped**.
+- **Remaining Work:**
+  - **Slice 4.3+ (`MainWindow` mode switch, UI `expectedVersion` forwarding, and live multi-terminal rollout):** Deferred pending Slice 4.2 review.
+  - **Live DB untouched:** `%LOCALAPPDATA%\SmartWeighing\weighpos.db` was not modified, migrated, or accessed.

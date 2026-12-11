@@ -23,7 +23,8 @@ public sealed record SupplierInput(
     string? Gstin = null,
     string? Phone = null,
     string? City = null,
-    bool IsActive = true);
+    bool IsActive = true,
+    string? IdempotencyKey = null);
 
 public sealed record PurchaseLineInput(
     string ProductId,
@@ -44,7 +45,9 @@ public sealed record PurchaseDraftInput(
     string Notes,
     string TaxMode,
     long DiscountPaise,
-    IReadOnlyList<PurchaseLineInput> Items);
+    IReadOnlyList<PurchaseLineInput> Items,
+    string? IdempotencyKey = null,
+    long? ExpectedVersion = null);
 
 public sealed record PurchaseLineRecord(
     string Id,
@@ -82,7 +85,8 @@ public sealed record PurchaseReceiptRecord(
     string CreatedAt,
     string UpdatedAt,
     string? CancelledAt,
-    string? ConfirmedAt = null);
+    string? ConfirmedAt = null,
+    long Version = 1);
 
 public sealed record StockMovementRecord(
     string Id,
@@ -340,24 +344,73 @@ public sealed class PurchaseStore
         if (code.Length == 0) throw new InvalidOperationException("INVALID_SUPPLIER:Supplier code is required");
         if (name.Length == 0) throw new InvalidOperationException("INVALID_SUPPLIER:Supplier name is required");
 
+        var idempotencyKey = string.IsNullOrWhiteSpace(input.IdempotencyKey)
+            ? null
+            : input.IdempotencyKey.Trim();
+
         return _db.Write((conn, tx) =>
         {
+            var hasIdemCol = HasColumn(conn, "suppliers", "idempotency_key", tx);
+            if (string.IsNullOrWhiteSpace(input.Id) && idempotencyKey is not null && hasIdemCol)
+            {
+                using var idemCmd = conn.CreateCommand();
+                idemCmd.Transaction = tx;
+                idemCmd.CommandText =
+                    """
+                    SELECT id, code, name, gstin, phone, city, is_active, created_at, updated_at
+                    FROM suppliers
+                    WHERE idempotency_key = $key
+                    LIMIT 1;
+                    """;
+                idemCmd.Parameters.AddWithValue("$key", idempotencyKey);
+                using var ir = idemCmd.ExecuteReader();
+                if (ir.Read())
+                {
+                    var existing = new SupplierRecord(
+                        ir.GetString(0),
+                        ir.GetString(1),
+                        ir.GetString(2),
+                        ir.IsDBNull(3) ? null : ir.GetString(3),
+                        ir.IsDBNull(4) ? null : ir.GetString(4),
+                        ir.IsDBNull(5) ? null : ir.GetString(5),
+                        ir.GetInt64(6) == 1,
+                        ir.GetString(7),
+                        ir.GetString(8));
+                    if (string.Equals(existing.Code, code, StringComparison.OrdinalIgnoreCase) &&
+                        string.Equals(existing.Name, name, StringComparison.Ordinal) &&
+                        string.Equals(existing.Gstin, NullIfEmpty(input.Gstin), StringComparison.Ordinal) &&
+                        string.Equals(existing.Phone, NullIfEmpty(input.Phone), StringComparison.Ordinal) &&
+                        string.Equals(existing.City, NullIfEmpty(input.City), StringComparison.Ordinal) &&
+                        existing.IsActive == input.IsActive)
+                    {
+                        return existing;
+                    }
+                    throw new InvalidOperationException("CONFLICT_REQUEST_ID:Supplier request ID was already used with different details.");
+                }
+            }
+
             var now = DateTimeOffset.UtcNow.ToString("O");
-            var isCreate = string.IsNullOrWhiteSpace(input.Id);
-            var id = isCreate ? "sup-" + Guid.NewGuid().ToString("N")[..12] : input.Id!.Trim();
+            var isCreateRow = string.IsNullOrWhiteSpace(input.Id);
+            var id = isCreateRow ? "sup-" + Guid.NewGuid().ToString("N")[..12] : input.Id!.Trim();
             string createdAt;
 
-            if (isCreate)
+            if (isCreateRow)
             {
                 createdAt = now;
                 using var ins = conn.CreateCommand();
                 ins.Transaction = tx;
-                ins.CommandText =
-                    """
-                    INSERT INTO suppliers (id, code, name, gstin, phone, city, is_active, created_at, updated_at)
-                    VALUES ($id, $code, $name, $gstin, $phone, $city, $active, $created, $updated);
-                    """;
+                ins.CommandText = hasIdemCol
+                    ? """
+                      INSERT INTO suppliers (id, code, name, gstin, phone, city, is_active, created_at, updated_at, idempotency_key)
+                      VALUES ($id, $code, $name, $gstin, $phone, $city, $active, $created, $updated, $idemKey);
+                      """
+                    : """
+                      INSERT INTO suppliers (id, code, name, gstin, phone, city, is_active, created_at, updated_at)
+                      VALUES ($id, $code, $name, $gstin, $phone, $city, $active, $created, $updated);
+                      """;
                 BindSupplier(ins, id, code, name, input, createdAt, now);
+                if (hasIdemCol)
+                    ins.Parameters.AddWithValue("$idemKey", (object?)idempotencyKey ?? DBNull.Value);
                 try
                 {
                     ins.ExecuteNonQuery();
@@ -443,13 +496,22 @@ public sealed class PurchaseStore
             return r.Read() ? ReadSupplier(r) : null;
         });
 
-    public PurchaseReceiptRecord SaveDraft(PurchaseDraftInput input, AuthenticatedActor? actor = null)
+    public PurchaseReceiptRecord SaveDraft(
+        PurchaseDraftInput input,
+        AuthenticatedActor? actor = null,
+        bool requireVersionOnUpdate = false)
     {
         ArgumentNullException.ThrowIfNull(input);
         ValidateDraftInput(input);
 
+        var idempotencyKey = string.IsNullOrWhiteSpace(input.IdempotencyKey)
+            ? null
+            : input.IdempotencyKey.Trim();
+
         return _db.Write((conn, tx) =>
         {
+            var hasVersionCol = HasColumn(conn, "purchases", "version", tx);
+            var hasIdemCol = HasColumn(conn, "purchases", "idempotency_key", tx);
             var supplierId = input.SupplierId.Trim();
             var supplierName = ReadSupplierName(conn, tx, supplierId)
                 ?? throw new InvalidOperationException("SUPPLIER_NOT_FOUND");
@@ -466,39 +528,77 @@ public sealed class PurchaseStore
 
             if (isCreate)
             {
+                if (idempotencyKey is not null && hasIdemCol)
+                {
+                    using var idemCmd = conn.CreateCommand();
+                    idemCmd.Transaction = tx;
+                    idemCmd.CommandText = "SELECT id FROM purchases WHERE idempotency_key = $key LIMIT 1;";
+                    idemCmd.Parameters.AddWithValue("$key", idempotencyKey);
+                    var existingId = idemCmd.ExecuteScalar() as string;
+                    if (existingId is not null)
+                    {
+                        var existing = ReadReceipt(conn, tx, existingId)!;
+                        if (MatchesDraftPayload(existing, supplierId, input))
+                            return existing;
+                        throw new InvalidOperationException(
+                            "CONFLICT_REQUEST_ID:Purchase draft request ID was already used with different details.");
+                    }
+                }
+
                 id = "grn-" + Guid.NewGuid().ToString("N")[..12];
                 receiptNumber = NextReceiptNumber(conn, tx);
                 createdAt = now;
 
                 using var ins = conn.CreateCommand();
                 ins.Transaction = tx;
-                ins.CommandText =
-                    """
-                    INSERT INTO purchases (
-                      id, receipt_number, supplier_id, supplier_invoice_no,
-                      invoice_date, received_date, purchase_order_ref, notes,
-                      tax_mode, discount_paise, status,
-                      subtotal_paise, tax_total_paise, grand_total_paise,
-                      created_at, updated_at, cancelled_at
-                    ) VALUES (
-                      $id, $num, $sup, $invNo,
-                      $invDate, $recDate, $poRef, $notes,
-                      $taxMode, $disc, 'draft',
-                      $sub, $taxTot, $grand,
-                      $created, $updated, NULL
-                    );
-                    """;
+                ins.CommandText = hasIdemCol
+                    ? """
+                      INSERT INTO purchases (
+                        id, receipt_number, supplier_id, supplier_invoice_no,
+                        invoice_date, received_date, purchase_order_ref, notes,
+                        tax_mode, discount_paise, status,
+                        subtotal_paise, tax_total_paise, grand_total_paise,
+                        created_at, updated_at, cancelled_at, idempotency_key
+                      ) VALUES (
+                        $id, $num, $sup, $invNo,
+                        $invDate, $recDate, $poRef, $notes,
+                        $taxMode, $disc, 'draft',
+                        $sub, $taxTot, $grand,
+                        $created, $updated, NULL, $idemKey
+                      );
+                      """
+                    : """
+                      INSERT INTO purchases (
+                        id, receipt_number, supplier_id, supplier_invoice_no,
+                        invoice_date, received_date, purchase_order_ref, notes,
+                        tax_mode, discount_paise, status,
+                        subtotal_paise, tax_total_paise, grand_total_paise,
+                        created_at, updated_at, cancelled_at
+                      ) VALUES (
+                        $id, $num, $sup, $invNo,
+                        $invDate, $recDate, $poRef, $notes,
+                        $taxMode, $disc, 'draft',
+                        $sub, $taxTot, $grand,
+                        $created, $updated, NULL
+                      );
+                      """;
                 BindHeader(ins, id, receiptNumber, supplierId, input, discountPaise,
                     subtotalPaise, taxTotalPaise, grandTotalPaise, createdAt, now);
+                if (hasIdemCol)
+                    ins.Parameters.AddWithValue("$idemKey", (object?)idempotencyKey ?? DBNull.Value);
                 ins.ExecuteNonQuery();
             }
             else
             {
+                if (requireVersionOnUpdate && !input.ExpectedVersion.HasValue)
+                    throw new InvalidOperationException("INVALID_VERSION:Expected draft version is required.");
+
                 id = input.Id!.Trim();
                 using var check = conn.CreateCommand();
                 check.Transaction = tx;
-                check.CommandText =
-                    "SELECT receipt_number, status, created_at FROM purchases WHERE id = $id;";
+                check.CommandText = hasVersionCol
+                    ? "SELECT receipt_number, status, created_at, version FROM purchases WHERE id = $id;"
+                    : "SELECT receipt_number, status, created_at FROM purchases WHERE id = $id;";
                 check.Parameters.AddWithValue("$id", id);
                 using var r = check.ExecuteReader();
                 if (!r.Read())
@@ -507,33 +607,56 @@ public sealed class PurchaseStore
                 receiptNumber = r.GetString(0);
                 var status = r.GetString(1);
                 createdAt = r.GetString(2);
+                var currentVersion = hasVersionCol ? r.GetInt64(3) : 1L;
                 if (!string.Equals(status, "draft", StringComparison.Ordinal))
                     throw new InvalidOperationException($"INVALID_STATUS:Cannot edit a {status} purchase receipt");
+                if (input.ExpectedVersion.HasValue && input.ExpectedVersion.Value != currentVersion)
+                    throw new InvalidOperationException($"CONFLICT_VERSION:Purchase draft {receiptNumber} was modified elsewhere (version {currentVersion}). Reload before saving.");
 
                 r.Close();
 
                 using var upd = conn.CreateCommand();
                 upd.Transaction = tx;
-                upd.CommandText =
-                    """
-                    UPDATE purchases SET
-                      supplier_id = $sup,
-                      supplier_invoice_no = $invNo,
-                      invoice_date = $invDate,
-                      received_date = $recDate,
-                      purchase_order_ref = $poRef,
-                      notes = $notes,
-                      tax_mode = $taxMode,
-                      discount_paise = $disc,
-                      subtotal_paise = $sub,
-                      tax_total_paise = $taxTot,
-                      grand_total_paise = $grand,
-                      updated_at = $updated
-                    WHERE id = $id;
-                    """;
+                upd.CommandText = hasVersionCol
+                    ? """
+                      UPDATE purchases SET
+                        supplier_id = $sup,
+                        supplier_invoice_no = $invNo,
+                        invoice_date = $invDate,
+                        received_date = $recDate,
+                        purchase_order_ref = $poRef,
+                        notes = $notes,
+                        tax_mode = $taxMode,
+                        discount_paise = $disc,
+                        subtotal_paise = $sub,
+                        tax_total_paise = $taxTot,
+                        grand_total_paise = $grand,
+                        updated_at = $updated,
+                        version = version + 1
+                      WHERE id = $id AND status = 'draft' AND version = $ver;
+                      """
+                    : """
+                      UPDATE purchases SET
+                        supplier_id = $sup,
+                        supplier_invoice_no = $invNo,
+                        invoice_date = $invDate,
+                        received_date = $recDate,
+                        purchase_order_ref = $poRef,
+                        notes = $notes,
+                        tax_mode = $taxMode,
+                        discount_paise = $disc,
+                        subtotal_paise = $sub,
+                        tax_total_paise = $taxTot,
+                        grand_total_paise = $grand,
+                        updated_at = $updated
+                      WHERE id = $id;
+                      """;
                 BindHeader(upd, id, receiptNumber, supplierId, input, discountPaise,
                     subtotalPaise, taxTotalPaise, grandTotalPaise, createdAt, now);
-                upd.ExecuteNonQuery();
+                if (hasVersionCol)
+                    upd.Parameters.AddWithValue("$ver", currentVersion);
+                if (upd.ExecuteNonQuery() != 1)
+                    throw new InvalidOperationException($"CONFLICT_VERSION:Purchase draft {receiptNumber} changed concurrently.");
 
                 using var delLines = conn.CreateCommand();
                 delLines.Transaction = tx;
@@ -625,35 +748,69 @@ public sealed class PurchaseStore
         });
     }
 
-    public PurchaseReceiptRecord CancelDraft(string id, AuthenticatedActor? actor = null)
+    public PurchaseReceiptRecord CancelDraft(
+        string id,
+        AuthenticatedActor? actor = null,
+        long? expectedVersion = null,
+        bool requireVersion = false)
     {
         if (string.IsNullOrWhiteSpace(id))
             throw new InvalidOperationException("RECEIPT_NOT_FOUND");
 
+        if (expectedVersion.HasValue && expectedVersion.Value < 1)
+            throw new InvalidOperationException("INVALID_VERSION:expectedVersion must be a positive integer.");
+
         return _db.Write((conn, tx) =>
         {
+            var hasVersionCol = HasColumn(conn, "purchases", "version", tx);
+            if (requireVersion && hasVersionCol && !expectedVersion.HasValue)
+                throw new InvalidOperationException("INVALID_VERSION:expectedVersion must be a positive integer.");
+
             using var check = conn.CreateCommand();
             check.Transaction = tx;
-            check.CommandText = "SELECT status FROM purchases WHERE id = $id;";
+            check.CommandText = hasVersionCol
+                ? "SELECT status, version FROM purchases WHERE id = $id;"
+                : "SELECT status, 1 FROM purchases WHERE id = $id;";
             check.Parameters.AddWithValue("$id", id.Trim());
-            var status = check.ExecuteScalar() as string
-                ?? throw new InvalidOperationException("RECEIPT_NOT_FOUND");
+            string status;
+            long currentVersion;
+            using (var r = check.ExecuteReader())
+            {
+                if (!r.Read())
+                    throw new InvalidOperationException("RECEIPT_NOT_FOUND");
+                status = r.GetString(0);
+                currentVersion = r.GetInt64(1);
+            }
 
             if (!string.Equals(status, "draft", StringComparison.Ordinal))
                 throw new InvalidOperationException($"INVALID_STATUS:Only draft receipts can be cancelled (current status: {status})");
 
+            if (hasVersionCol && expectedVersion.HasValue && currentVersion != expectedVersion.Value)
+            {
+                throw new InvalidOperationException(
+                    $"CONFLICT_VERSION:Purchase receipt {id.Trim()} was modified elsewhere (version {currentVersion}).");
+            }
+
             var now = DateTimeOffset.UtcNow.ToString("O");
             using var upd = conn.CreateCommand();
             upd.Transaction = tx;
-            upd.CommandText =
-                """
-                UPDATE purchases
-                SET status = 'cancelled', cancelled_at = $now, updated_at = $now
-                WHERE id = $id;
-                """;
+            upd.CommandText = hasVersionCol
+                ? """
+                  UPDATE purchases
+                  SET status = 'cancelled', cancelled_at = $now, updated_at = $now, version = version + 1
+                  WHERE id = $id AND version = $ver;
+                  """
+                : """
+                  UPDATE purchases
+                  SET status = 'cancelled', cancelled_at = $now, updated_at = $now
+                  WHERE id = $id;
+                  """;
             upd.Parameters.AddWithValue("$now", now);
             upd.Parameters.AddWithValue("$id", id.Trim());
-            upd.ExecuteNonQuery();
+            if (hasVersionCol)
+                upd.Parameters.AddWithValue("$ver", currentVersion);
+            if (upd.ExecuteNonQuery() != 1)
+                throw new InvalidOperationException($"CONFLICT_VERSION:Purchase receipt {id.Trim()} changed concurrently.");
 
             AuthStore.StampRowAttribution(conn, tx, "purchases", id.Trim(), actor);
 
@@ -666,20 +823,30 @@ public sealed class PurchaseStore
     /// 'received', appends 'inbound' stock_movements per line, and updates
     /// stock_balances quantity and weighted-average cost in one transaction.
     /// </summary>
-    public PurchaseReceiptRecord Confirm(string id, AuthenticatedActor? actor = null)
+    public PurchaseReceiptRecord Confirm(
+        string id,
+        AuthenticatedActor? actor = null,
+        long? expectedVersion = null,
+        bool requireVersion = false)
     {
         if (string.IsNullOrWhiteSpace(id))
             throw new InvalidOperationException("RECEIPT_NOT_FOUND");
+        if (requireVersion && !expectedVersion.HasValue)
+            throw new InvalidOperationException("INVALID_VERSION:Expected receipt version is required.");
 
         var receiptId = id.Trim();
         return _db.Write((conn, tx) =>
         {
+            var hasVersionCol = HasColumn(conn, "purchases", "version", tx);
             var receipt = ReadReceipt(conn, tx, receiptId)
                 ?? throw new InvalidOperationException("RECEIPT_NOT_FOUND");
 
             if (!string.Equals(receipt.Status, "draft", StringComparison.Ordinal))
                 throw new InvalidOperationException(
                     $"INVALID_STATUS:Only draft receipts can be confirmed (current status: {receipt.Status})");
+            if (expectedVersion.HasValue && receipt.Version != expectedVersion.Value)
+                throw new InvalidOperationException(
+                    $"CONFLICT_VERSION:Purchase receipt {receipt.ReceiptNumber} was modified elsewhere (version {receipt.Version}). Reload before confirming.");
 
             ValidateConfirmation(conn, tx, receipt);
 
@@ -687,17 +854,24 @@ public sealed class PurchaseStore
             using (var upd = conn.CreateCommand())
             {
                 upd.Transaction = tx;
-                upd.CommandText =
-                    """
-                    UPDATE purchases
-                    SET status = 'received', confirmed_at = $now, updated_at = $now
-                    WHERE id = $id AND status = 'draft';
-                    """;
+                upd.CommandText = hasVersionCol
+                    ? """
+                      UPDATE purchases
+                      SET status = 'received', confirmed_at = $now, updated_at = $now, version = version + 1
+                      WHERE id = $id AND status = 'draft' AND version = $ver;
+                      """
+                    : """
+                      UPDATE purchases
+                      SET status = 'received', confirmed_at = $now, updated_at = $now
+                      WHERE id = $id AND status = 'draft';
+                      """;
                 upd.Parameters.AddWithValue("$now", now);
                 upd.Parameters.AddWithValue("$id", receiptId);
+                if (hasVersionCol)
+                    upd.Parameters.AddWithValue("$ver", receipt.Version);
                 var updatedRows = upd.ExecuteNonQuery();
                 if (updatedRows != 1)
-                    throw new InvalidOperationException("INVALID_STATUS:Receipt status changed concurrently");
+                    throw new InvalidOperationException("CONFLICT_VERSION:Receipt status or version changed concurrently");
             }
 
             foreach (var line in receipt.Items)
@@ -1852,16 +2026,18 @@ public sealed class PurchaseStore
         SqliteTransaction? tx,
         string id)
     {
+        var hasVersionCol = HasColumn(conn, "purchases", "version", tx);
+        var verCol = hasVersionCol ? ", p.version" : string.Empty;
         using var cmd = conn.CreateCommand();
         if (tx is not null) cmd.Transaction = tx;
         cmd.CommandText =
-            """
+            $"""
             SELECT
               p.id, p.receipt_number, p.supplier_id, s.name, p.supplier_invoice_no,
               p.invoice_date, p.received_date, p.purchase_order_ref, p.notes,
               p.tax_mode, p.discount_paise, p.status,
               p.subtotal_paise, p.tax_total_paise, p.grand_total_paise,
-              p.created_at, p.updated_at, p.cancelled_at, p.confirmed_at
+              p.created_at, p.updated_at, p.cancelled_at, p.confirmed_at{verCol}
             FROM purchases p
             JOIN suppliers s ON s.id = p.supplier_id
             WHERE p.id = $id;
@@ -1889,6 +2065,7 @@ public sealed class PurchaseStore
         var updated = r.GetString(16);
         var cancelled = r.IsDBNull(17) ? null : r.GetString(17);
         var confirmed = r.IsDBNull(18) ? null : r.GetString(18);
+        var version = hasVersionCol ? r.GetInt64(19) : 1L;
         r.Close();
 
         var lines = new List<PurchaseLineRecord>();
@@ -1927,7 +2104,54 @@ public sealed class PurchaseStore
 
         return new PurchaseReceiptRecord(
             recId, number, supId, supName, invNo, invDate, recDate, poRef, notes,
-            taxMode, disc, status, lines, sub, taxTot, grand, created, updated, cancelled, confirmed);
+            taxMode, disc, status, lines, sub, taxTot, grand, created, updated, cancelled, confirmed, version);
+    }
+
+    private static bool MatchesDraftPayload(PurchaseReceiptRecord existing, string supplierId, PurchaseDraftInput input)
+    {
+        if (!string.Equals(existing.SupplierId, supplierId, StringComparison.Ordinal) ||
+            !string.Equals(existing.SupplierInvoiceNo, (input.SupplierInvoiceNo ?? string.Empty).Trim(), StringComparison.Ordinal) ||
+            !string.Equals(existing.InvoiceDate, (input.InvoiceDate ?? string.Empty).Trim(), StringComparison.Ordinal) ||
+            !string.Equals(existing.ReceivedDate, (input.ReceivedDate ?? string.Empty).Trim(), StringComparison.Ordinal) ||
+            !string.Equals(existing.TaxMode, (input.TaxMode ?? string.Empty).Trim().ToLowerInvariant(), StringComparison.Ordinal) ||
+            existing.DiscountPaise != input.DiscountPaise ||
+            existing.Items.Count != input.Items.Count)
+        {
+            return false;
+        }
+
+        for (var i = 0; i < existing.Items.Count; i++)
+        {
+            var a = existing.Items[i];
+            var b = input.Items[i];
+            if (!string.Equals(a.ProductId, b.ProductId.Trim(), StringComparison.Ordinal) ||
+                a.OrderedQtyMicros != b.OrderedQtyMicros ||
+                a.ReceivedQtyMicros != b.ReceivedQtyMicros ||
+                a.UnitCostPaise != b.UnitCostPaise ||
+                a.TaxRateScaled != b.TaxRateScaled)
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static bool HasColumn(
+        SqliteConnection conn,
+        string tableName,
+        string columnName,
+        SqliteTransaction? tx = null)
+    {
+        using var check = conn.CreateCommand();
+        if (tx is not null) check.Transaction = tx;
+        check.CommandText = $"PRAGMA table_info({tableName});";
+        using var r = check.ExecuteReader();
+        while (r.Read())
+        {
+            if (string.Equals(r.GetString(1), columnName, StringComparison.OrdinalIgnoreCase))
+                return true;
+        }
+        return false;
     }
 
     private static void BindSupplier(

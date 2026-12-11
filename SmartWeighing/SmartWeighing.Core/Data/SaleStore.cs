@@ -140,7 +140,8 @@ public sealed record ShiftRecord(
     string BusinessDate,
     string OpenedAt,
     string? ClosedAt,
-    IReadOnlyList<CashMovementRecord> CashMovements);
+    IReadOnlyList<CashMovementRecord> CashMovements,
+    string? TerminalId = TerminalStore.LegacyTerminalId);
 
 public sealed record ShiftResult(
     ShiftRecord Shift,
@@ -462,7 +463,6 @@ public sealed class SaleStore
               opened_at             TEXT NOT NULL,
               closed_at             TEXT
             );
-            CREATE UNIQUE INDEX IF NOT EXISTS ux_shifts_single_open ON shifts(status) WHERE status = 'open';
             CREATE INDEX IF NOT EXISTS ix_shifts_opened_at ON shifts(opened_at);
 
             CREATE TABLE IF NOT EXISTS cash_movements (
@@ -488,6 +488,13 @@ public sealed class SaleStore
             CREATE INDEX IF NOT EXISTS ix_returns_shift ON returns(shift_id);
             """;
         idxCmd.ExecuteNonQuery();
+
+        if (!HasColumn(conn, "shifts", "terminal_id"))
+        {
+            using var legacyShiftIdx = conn.CreateCommand();
+            legacyShiftIdx.CommandText = "CREATE UNIQUE INDEX IF NOT EXISTS ux_shifts_single_open ON shifts(status) WHERE status = 'open';";
+            legacyShiftIdx.ExecuteNonQuery();
+        }
     }
 
     private static void EnsureColumnExists(
@@ -708,7 +715,7 @@ public sealed class SaleStore
 
             var saleId = "sale-" + Guid.NewGuid().ToString("N")[..12];
             var invoiceNumber = NextInvoiceNumber(conn, tx);
-            var openShiftId = ReadOpenShiftId(conn, tx);
+            var openShiftId = ReadOpenShiftId(conn, tx, actor?.TerminalId);
 
             using (var insSale = conn.CreateCommand())
             {
@@ -1177,7 +1184,7 @@ public sealed class SaleStore
             if (totalRefundPaise > context.RemainingRefundablePaise)
                 throw new InvalidOperationException("OVER_RETURN:Total refund exceeds remaining refundable invoice balance.");
 
-            var openShiftId = ReadOpenShiftId(conn, tx);
+            var openShiftId = ReadOpenShiftId(conn, tx, actor?.TerminalId);
             using (var insRet = conn.CreateCommand())
             {
                 insRet.Transaction = tx;
@@ -2817,7 +2824,11 @@ public sealed class SaleStore
                     "CONFLICT_REQUEST_ID:Open shift request ID was already used with different details.");
             }
 
-            var currentOpenId = ReadOpenShiftId(conn, tx);
+            var terminalId = string.IsNullOrWhiteSpace(actor?.TerminalId)
+                ? TerminalStore.LegacyTerminalId
+                : actor.TerminalId.Trim();
+
+            var currentOpenId = ReadOpenShiftId(conn, tx, terminalId);
             if (currentOpenId is not null)
             {
                 var currentOpen = ReadShiftByIdOrNumber(conn, tx, currentOpenId)!;
@@ -2825,6 +2836,7 @@ public sealed class SaleStore
                     $"SHIFT_ALREADY_OPEN:Shift {currentOpen.ShiftNumber} is already open. Close it before opening another shift.");
             }
 
+            var hasTerminalCol = HasColumn(conn, "shifts", "terminal_id", tx);
             var today = _todayProvider();
             var businessDate = today.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
             var now = DateTimeOffset.UtcNow.ToString("O");
@@ -2834,18 +2846,29 @@ public sealed class SaleStore
             using (var ins = conn.CreateCommand())
             {
                 ins.Transaction = tx;
-                ins.CommandText =
-                    """
-                    INSERT INTO shifts (
-                      id, shift_number, open_idempotency_key, close_idempotency_key,
-                      opened_by, opening_cash_paise, opening_note, status, version,
-                      expected_cash_paise, business_date, opened_at
-                    ) VALUES (
-                      $id, $snum, $okey, NULL,
-                      $by, $openCash, $onote, 'open', 1,
-                      $openCash, $bdate, $openedAt
-                    );
-                    """;
+                ins.CommandText = hasTerminalCol
+                    ? """
+                      INSERT INTO shifts (
+                        id, shift_number, open_idempotency_key, close_idempotency_key,
+                        opened_by, opening_cash_paise, opening_note, status, version,
+                        expected_cash_paise, business_date, opened_at, terminal_id
+                      ) VALUES (
+                        $id, $snum, $okey, NULL,
+                        $by, $openCash, $onote, 'open', 1,
+                        $openCash, $bdate, $openedAt, $termId
+                      );
+                      """
+                    : """
+                      INSERT INTO shifts (
+                        id, shift_number, open_idempotency_key, close_idempotency_key,
+                        opened_by, opening_cash_paise, opening_note, status, version,
+                        expected_cash_paise, business_date, opened_at
+                      ) VALUES (
+                        $id, $snum, $okey, NULL,
+                        $by, $openCash, $onote, 'open', 1,
+                        $openCash, $bdate, $openedAt
+                      );
+                      """;
                 ins.Parameters.AddWithValue("$id", shiftId);
                 ins.Parameters.AddWithValue("$snum", shiftNumber);
                 ins.Parameters.AddWithValue("$okey", idempotencyKey);
@@ -2854,6 +2877,8 @@ public sealed class SaleStore
                 ins.Parameters.AddWithValue("$onote", openingNote);
                 ins.Parameters.AddWithValue("$bdate", businessDate);
                 ins.Parameters.AddWithValue("$openedAt", now);
+                if (hasTerminalCol)
+                    ins.Parameters.AddWithValue("$termId", terminalId);
                 ins.ExecuteNonQuery();
             }
 
@@ -2864,11 +2889,11 @@ public sealed class SaleStore
         });
     }
 
-    public ShiftRecord? GetActiveShift()
+    public ShiftRecord? GetActiveShift(string? terminalId = null)
     {
         return _db.Read(conn =>
         {
-            var openId = ReadOpenShiftId(conn, null);
+            var openId = ReadOpenShiftId(conn, null, terminalId);
             return openId is null ? null : ReadShiftByIdOrNumber(conn, null, openId);
         });
     }
@@ -2880,21 +2905,27 @@ public sealed class SaleStore
         return _db.Read(conn => ReadShiftByIdOrNumber(conn, null, key));
     }
 
-    public IReadOnlyList<ShiftRecord> ListShifts(int limit = 50)
+    public IReadOnlyList<ShiftRecord> ListShifts(int limit = 50, string? terminalId = null)
     {
         var cappedLimit = Math.Clamp(limit, 1, 200);
         return _db.Read(conn =>
         {
+            var hasTerminalCol = HasColumn(conn, "shifts", "terminal_id");
+            var filterTerminal = hasTerminalCol && !string.IsNullOrWhiteSpace(terminalId);
             var ids = new List<string>();
             using (var cmd = conn.CreateCommand())
             {
+                var where = filterTerminal ? "WHERE terminal_id = $tid" : string.Empty;
                 cmd.CommandText =
-                    """
+                    $"""
                     SELECT id
                     FROM shifts
+                    {where}
                     ORDER BY CASE WHEN status = 'open' THEN 0 ELSE 1 END ASC, opened_at DESC, rowid DESC
                     LIMIT $lim;
                     """;
+                if (filterTerminal)
+                    cmd.Parameters.AddWithValue("$tid", terminalId!.Trim());
                 cmd.Parameters.AddWithValue("$lim", cappedLimit);
                 using var r = cmd.ExecuteReader();
                 while (r.Read()) ids.Add(r.GetString(0));
@@ -2959,6 +2990,8 @@ public sealed class SaleStore
                 throw new InvalidOperationException(
                     $"SHIFT_ALREADY_CLOSED:Shift {shift.ShiftNumber} is closed and cannot record cash movements.");
             }
+
+            EnsureShiftTerminalAccess(shift, actor);
 
             var now = DateTimeOffset.UtcNow.ToString("O");
             var movId = "cmov-" + Guid.NewGuid().ToString("N")[..12];
@@ -3047,6 +3080,8 @@ public sealed class SaleStore
                     $"CONFLICT_VERSION:Shift {existing.ShiftNumber} changed (version {existing.Version}). Refresh before closing.");
             }
 
+            EnsureShiftTerminalAccess(existing, actor);
+
             var agg = ComputeOpenShiftTotals(conn, tx, existing.Id, existing.OpeningCashPaise);
             var discrepancyPaise = checked(input.CountedCashPaise - agg.ExpectedCashPaise);
             var now = DateTimeOffset.UtcNow.ToString("O");
@@ -3119,12 +3154,52 @@ public sealed class SaleStore
     private static string NextShiftNumber(SqliteConnection conn, SqliteTransaction tx) =>
         NextSequenceNumber(conn, tx, "shift_seq", "SHF");
 
-    private static string? ReadOpenShiftId(SqliteConnection conn, SqliteTransaction? tx)
+    private static string? ReadOpenShiftId(SqliteConnection conn, SqliteTransaction? tx, string? terminalId = null)
     {
+        var hasTerminalCol = HasColumn(conn, "shifts", "terminal_id", tx);
+        var resolvedTerminal = string.IsNullOrWhiteSpace(terminalId) ? null : terminalId.Trim();
         using var cmd = conn.CreateCommand();
         if (tx is not null) cmd.Transaction = tx;
-        cmd.CommandText = "SELECT id FROM shifts WHERE status = 'open' LIMIT 1;";
+        if (hasTerminalCol && resolvedTerminal is not null)
+        {
+            cmd.CommandText = "SELECT id FROM shifts WHERE status = 'open' AND terminal_id = $tid LIMIT 1;";
+            cmd.Parameters.AddWithValue("$tid", resolvedTerminal);
+        }
+        else
+        {
+            cmd.CommandText = "SELECT id FROM shifts WHERE status = 'open' LIMIT 1;";
+        }
         return cmd.ExecuteScalar() as string;
+    }
+
+    private static void EnsureShiftTerminalAccess(ShiftRecord shift, AuthenticatedActor? actor)
+    {
+        if (actor is null ||
+            string.IsNullOrWhiteSpace(actor.TerminalId) ||
+            string.IsNullOrWhiteSpace(shift.TerminalId))
+            return;
+
+        if (string.Equals(shift.TerminalId, actor.TerminalId.Trim(), StringComparison.Ordinal))
+            return;
+
+        if (actor.Permissions.Contains("pos.variance_approve", StringComparer.Ordinal))
+            return;
+
+        throw new InvalidOperationException("FORBIDDEN_PERMISSION:Shift belongs to another terminal.");
+    }
+
+    private static bool HasColumn(SqliteConnection conn, string tableName, string columnName, SqliteTransaction? tx = null)
+    {
+        using var check = conn.CreateCommand();
+        if (tx is not null) check.Transaction = tx;
+        check.CommandText = $"PRAGMA table_info({tableName});";
+        using var r = check.ExecuteReader();
+        while (r.Read())
+        {
+            if (string.Equals(r.GetString(1), columnName, StringComparison.OrdinalIgnoreCase))
+                return true;
+        }
+        return false;
     }
 
     private static ShiftRecord? ReadShiftByOpenKey(SqliteConnection conn, SqliteTransaction tx, string key)
@@ -3260,10 +3335,12 @@ public sealed class SaleStore
         SqliteTransaction? tx,
         string idOrNumber)
     {
+        var hasTerminalCol = HasColumn(conn, "shifts", "terminal_id", tx);
+        var termSelect = hasTerminalCol ? ", terminal_id" : string.Empty;
         using var cmd = conn.CreateCommand();
         if (tx is not null) cmd.Transaction = tx;
         cmd.CommandText =
-            """
+            $"""
             SELECT
               id, shift_number, open_idempotency_key, close_idempotency_key,
               opened_by, opening_cash_paise, opening_note, status, version,
@@ -3271,7 +3348,7 @@ public sealed class SaleStore
               cash_refunds_paise, upi_refunds_paise, card_refunds_paise,
               cash_in_paise, cash_out_paise, expected_cash_paise,
               counted_cash_paise, discrepancy_paise, closing_note,
-              business_date, opened_at, closed_at
+              business_date, opened_at, closed_at{termSelect}
             FROM shifts
             WHERE id = $key OR shift_number = $key COLLATE NOCASE
             LIMIT 1;
@@ -3304,6 +3381,9 @@ public sealed class SaleStore
         var bdate = r.GetString(21);
         var openedAt = r.GetString(22);
         var closedAt = r.IsDBNull(23) ? null : r.GetString(23);
+        var shiftTerminalId = hasTerminalCol
+            ? (r.IsDBNull(24) ? TerminalStore.LegacyTerminalId : r.GetString(24))
+            : null;
         r.Close();
 
         var movements = new List<CashMovementRecord>();
@@ -3363,6 +3443,6 @@ public sealed class SaleStore
             id, snum, okey, ckey, openedBy, openCash, openNote, status, version,
             cashSales, upiSales, cardSales, cashRef, upiRef, cardRef,
             cashIn, cashOut, expectedCash, counted, discrepancy, closeNote,
-            bdate, openedAt, closedAt, movements);
+            bdate, openedAt, closedAt, movements, shiftTerminalId);
     }
 }

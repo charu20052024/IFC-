@@ -10,7 +10,9 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <ProjectReference Include="..\SmartWeighing.Core\SmartWeighing.Core.csproj" />
     <ProjectReference Include="..\SmartWeighing.Desktop\SmartWeighing.Desktop.csproj" />
+    <ProjectReference Include="..\SmartWeighing.Server\SmartWeighing.Server.csproj" />
   </ItemGroup>
 
 </Project>

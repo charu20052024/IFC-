@@ -32,7 +32,7 @@ public static class PosBridgeDispatcher
             "pos.listHeldBills" => ListHeldBills(payload, sales),
             "pos.getHeldBill" => GetHeldBill(payload, sales),
             "pos.discardHeldBill" => DiscardHeldBill(payload, sales, actor),
-            "pos.getActiveShift" => GetActiveShift(sales),
+            "pos.getActiveShift" => GetActiveShift(sales, actor?.TerminalId),
             "pos.listShifts" => ListShifts(payload, sales),
             "pos.getShift" => GetShift(payload, sales),
             "pos.openShift" => OpenShift(payload, sales, actor),
@@ -614,9 +614,9 @@ public static class PosBridgeDispatcher
         updatedStocks,
     };
 
-    private static object GetActiveShift(SaleStore sales)
+    private static object GetActiveShift(SaleStore sales, string? terminalId = null)
     {
-        var active = sales.GetActiveShift();
+        var active = sales.GetActiveShift(terminalId);
         return new { shift = active is null ? null : ToShiftDto(active) };
     }
 
@@ -777,6 +777,7 @@ public static class PosBridgeDispatcher
         businessDate = s.BusinessDate,
         openedAt = s.OpenedAt,
         closedAt = s.ClosedAt,
+        terminalId = s.TerminalId,
         cashMovements = s.CashMovements.Select(ToCashMovementDto).ToList(),
     };
 

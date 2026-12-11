@@ -19,12 +19,7 @@ public partial class MainWindow : Window
     private const string DevUrl = "http://localhost:5173";
 
     private readonly object _storeLock = new();
-    private SqliteDatabase? _db;
-    private ProductStore? _products;
-    private PurchaseStore? _purchases;
-    private SaleStore? _sales;
-    private AuthStore? _auth;
-    private AuthSessionManager? _sessions;
+    private InitializedDatabaseContext? _dbContext;
     private DesktopBridgeRouter? _bridgeRouter;
     private LocalPurchaseApiServer? _localApiServer;
 
@@ -77,80 +72,30 @@ public partial class MainWindow : Window
         finally
         {
             _localApiServer = null;
-            _db?.Dispose();
+            _dbContext?.Database.Dispose();
+            _dbContext = null;
         }
     }
 
-    private SqliteDatabase Db
+    private InitializedDatabaseContext EnsureDbContext()
     {
-        get
+        lock (_storeLock)
         {
-            lock (_storeLock)
-            {
-                return _db ??= new SqliteDatabase();
-            }
+            return _dbContext ??= DatabaseInitializer.Initialize();
         }
     }
 
-    private ProductStore Products
-    {
-        get
-        {
-            lock (_storeLock)
-            {
-                return _products ??= new ProductStore(Db);
-            }
-        }
-    }
+    private SqliteDatabase Db => EnsureDbContext().Database;
 
-    private PurchaseStore Purchases
-    {
-        get
-        {
-            lock (_storeLock)
-            {
-                _ = Products;
-                return _purchases ??= new PurchaseStore(Db);
-            }
-        }
-    }
+    private ProductStore Products => EnsureDbContext().Products;
 
-    private SaleStore Sales
-    {
-        get
-        {
-            lock (_storeLock)
-            {
-                _ = Purchases;
-                return _sales ??= new SaleStore(Db);
-            }
-        }
-    }
+    private PurchaseStore Purchases => EnsureDbContext().Purchases;
 
-    private AuthStore Auth
-    {
-        get
-        {
-            lock (_storeLock)
-            {
-                _ = Products;
-                _ = Purchases;
-                _ = Sales;
-                return _auth ??= new AuthStore(Db);
-            }
-        }
-    }
+    private SaleStore Sales => EnsureDbContext().Sales;
 
-    private AuthSessionManager Sessions
-    {
-        get
-        {
-            lock (_storeLock)
-            {
-                return _sessions ??= new AuthSessionManager(Auth);
-            }
-        }
-    }
+    private AuthStore Auth => EnsureDbContext().Auth;
+
+    private AuthSessionManager Sessions => EnsureDbContext().Sessions;
 
     private DesktopBridgeRouter BridgeRouter
     {

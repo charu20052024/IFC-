@@ -67,7 +67,8 @@ public sealed record AuditEventInput(
     string? ActorUsername = null,
     string? TargetType = null,
     string? TargetId = null,
-    string DetailsJson = "{}");
+    string DetailsJson = "{}",
+    string? TerminalId = null);
 
 public sealed record AuditEventRecord(
     string Id,
@@ -78,7 +79,8 @@ public sealed record AuditEventRecord(
     string? ActorUsername,
     string? TargetType,
     string? TargetId,
-    string DetailsJson);
+    string DetailsJson,
+    string? TerminalId = null);
 
 public sealed record AuthenticatedActor(
     string UserId,
@@ -1453,10 +1455,12 @@ public sealed class AuthStore
         var clampedLimit = Math.Clamp(limit, 1, 1000);
         return _db.Read(conn =>
         {
+            var hasTerminalCol = HasColumn(conn, "audit_events", "terminal_id");
+            var selectTerminal = hasTerminalCol ? ", terminal_id" : string.Empty;
             using var cmd = conn.CreateCommand();
-            cmd.CommandText = """
+            cmd.CommandText = $"""
                 SELECT id, occurred_at, event_type, outcome, actor_user_id, actor_username,
-                       target_type, target_id, details_json
+                       target_type, target_id, details_json{selectTerminal}
                 FROM audit_events
                 WHERE ($eventType IS NULL OR event_type = $eventType)
                   AND ($actorUserId IS NULL OR actor_user_id = $actorUserId)
@@ -1480,7 +1484,8 @@ public sealed class AuthStore
                     reader.IsDBNull(5) ? null : reader.GetString(5),
                     reader.IsDBNull(6) ? null : reader.GetString(6),
                     reader.IsDBNull(7) ? null : reader.GetString(7),
-                    reader.GetString(8)));
+                    reader.GetString(8),
+                    hasTerminalCol && !reader.IsDBNull(9) ? reader.GetString(9) : null));
             }
 
             return (IReadOnlyList<AuditEventRecord>)events;
@@ -1688,17 +1693,30 @@ public sealed class AuthStore
         var eventType = input.EventType.Trim();
         var detailsJson = string.IsNullOrWhiteSpace(input.DetailsJson) ? "{}" : input.DetailsJson.Trim();
 
+        var hasTerminalCol = HasColumn(conn, "audit_events", "terminal_id", tx);
+        var terminalId = string.IsNullOrWhiteSpace(input.TerminalId) ? null : input.TerminalId.Trim();
+
         using var cmd = conn.CreateCommand();
         cmd.Transaction = tx;
-        cmd.CommandText = """
-            INSERT INTO audit_events (
-                id, occurred_at, event_type, actor_user_id, actor_username,
-                target_type, target_id, outcome, details_json
-            ) VALUES (
-                $id, $occurredAt, $eventType, $actorUserId, $actorUsername,
-                $targetType, $targetId, $outcome, $detailsJson
-            )
-            """;
+        cmd.CommandText = hasTerminalCol
+            ? """
+              INSERT INTO audit_events (
+                  id, occurred_at, event_type, actor_user_id, actor_username,
+                  target_type, target_id, outcome, details_json, terminal_id
+              ) VALUES (
+                  $id, $occurredAt, $eventType, $actorUserId, $actorUsername,
+                  $targetType, $targetId, $outcome, $detailsJson, $terminalId
+              )
+              """
+            : """
+              INSERT INTO audit_events (
+                  id, occurred_at, event_type, actor_user_id, actor_username,
+                  target_type, target_id, outcome, details_json
+              ) VALUES (
+                  $id, $occurredAt, $eventType, $actorUserId, $actorUsername,
+                  $targetType, $targetId, $outcome, $detailsJson
+              )
+              """;
         cmd.Parameters.AddWithValue("$id", id);
         cmd.Parameters.AddWithValue("$occurredAt", nowUtc);
         cmd.Parameters.AddWithValue("$eventType", eventType);
@@ -1708,6 +1726,8 @@ public sealed class AuthStore
         cmd.Parameters.AddWithValue("$targetId", string.IsNullOrWhiteSpace(input.TargetId) ? DBNull.Value : input.TargetId.Trim());
         cmd.Parameters.AddWithValue("$outcome", normalizedOutcome);
         cmd.Parameters.AddWithValue("$detailsJson", detailsJson);
+        if (hasTerminalCol)
+            cmd.Parameters.AddWithValue("$terminalId", (object?)terminalId ?? DBNull.Value);
         cmd.ExecuteNonQuery();
 
         return new AuditEventRecord(
@@ -1719,7 +1739,22 @@ public sealed class AuthStore
             string.IsNullOrWhiteSpace(input.ActorUsername) ? null : input.ActorUsername.Trim(),
             string.IsNullOrWhiteSpace(input.TargetType) ? null : input.TargetType.Trim(),
             string.IsNullOrWhiteSpace(input.TargetId) ? null : input.TargetId.Trim(),
-            detailsJson);
+            detailsJson,
+            terminalId);
+    }
+
+    private static bool HasColumn(SqliteConnection conn, string tableName, string columnName, SqliteTransaction? tx = null)
+    {
+        using var check = conn.CreateCommand();
+        if (tx is not null) check.Transaction = tx;
+        check.CommandText = $"PRAGMA table_info({tableName});";
+        using var r = check.ExecuteReader();
+        while (r.Read())
+        {
+            if (string.Equals(r.GetString(1), columnName, StringComparison.OrdinalIgnoreCase))
+                return true;
+        }
+        return false;
     }
 
     private static AuthUserRow? ReadAuthUserRowByUsername(SqliteConnection conn, SqliteTransaction? tx, string username)

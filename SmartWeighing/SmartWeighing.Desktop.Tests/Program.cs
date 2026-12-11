@@ -66,6 +66,27 @@ var tests = new (string Name, Action Run)[]
     (nameof(SecuritySessionAndAuthTests.SpoofingProtection_AndActorAttribution_PopulatesNativeActorOnSalesReturnsShiftsCashAndPurchases), () => RunSec(t => t.SpoofingProtection_AndActorAttribution_PopulatesNativeActorOnSalesReturnsShiftsCashAndPurchases())),
     (nameof(SecuritySessionAndAuthTests.AuditTrail_RecordsDeniedSensitiveOperationsWithoutLeakingSecretsOrTokens), () => RunSec(t => t.AuditTrail_RecordsDeniedSensitiveOperationsWithoutLeakingSecretsOrTokens())),
     (nameof(SecuritySessionAndAuthTests.AuthStatus_AndOptionalPin_TracksBootstrapLoginAndPinAvailabilitySafely), () => RunSec(t => t.AuthStatus_AndOptionalPin_TracksBootstrapLoginAndPinAvailabilitySafely())),
+    (nameof(CoreFoundationTests.DatabaseOptions_RejectsUncAndNetworkPaths_AndUsesDefaultLocalPath), () => RunCore(t => t.DatabaseOptions_RejectsUncAndNetworkPaths_AndUsesDefaultLocalPath())),
+    (nameof(CoreFoundationTests.DatabaseInitializer_IsIdempotent_AndPreservesExistingDataCredentialsAndSequences), () => RunCore(t => t.DatabaseInitializer_IsIdempotent_AndPreservesExistingDataCredentialsAndSequences())),
+    (nameof(CoreFoundationTests.SqliteDatabase_Write_UsesImmediateTransactions_AndRollsBackCleanly), () => RunCore(t => t.SqliteDatabase_Write_UsesImmediateTransactions_AndRollsBackCleanly())),
+    (nameof(CoreFoundationTests.ProductStore_ConcurrentReadsWritesAndCheckConflicts_AreThreadSafe), () => RunCore(t => t.ProductStore_ConcurrentReadsWritesAndCheckConflicts_AreThreadSafe())),
+    (nameof(CoreFoundationTests.SqliteDatabase_BackupTo_PreservesActiveWalDataAndRestoresCleanly), () => RunCore(t => t.SqliteDatabase_BackupTo_PreservesActiveWalDataAndRestoresCleanly())),
+    (nameof(ServerHostTests.Server_FailsFast_WhenProductionDatabaseMissingOrInvalid_AndRejectsNonLoopbackPlainHttp), () => RunServer(t => t.Server_FailsFast_WhenProductionDatabaseMissingOrInvalid_AndRejectsNonLoopbackPlainHttp())),
+    (nameof(ServerHostTests.Server_HealthReportsStandaloneServer_AndPreservesExistingDbOwnerAndSequences), () => RunServer(t => t.Server_HealthReportsStandaloneServer_AndPreservesExistingDbOwnerAndSequences())),
+    (nameof(ServerHostTests.Server_EnforcesHostOriginRecoveryAndNativeWpfRequestsWithoutOrigin), () => RunServer(t => t.Server_EnforcesHostOriginRecoveryAndNativeWpfRequestsWithoutOrigin())),
+    (nameof(ServerHostTests.Server_ProductCrudAndConcurrentCheckout_EnforcePermissionsAndFefoStock), () => RunServer(t => t.Server_ProductCrudAndConcurrentCheckout_EnforcePermissionsAndFefoStock())),
+    (nameof(ServerHostTests.Server_HttpsKestrelBinding_WorksWithPfxCertificateAndEnvPassword), () => RunServer(t => t.Server_HttpsKestrelBinding_WorksWithPfxCertificateAndEnvPassword())),
+    (nameof(MultiTerminalFoundationTests.Migration009_WithFkEnabled_PreservesHistoricalShifts_EnforcesTriggersAndRollsBackAtomically), () => RunMultiTerm(t => t.Migration009_WithFkEnabled_PreservesHistoricalShifts_EnforcesTriggersAndRollsBackAtomically())),
+    (nameof(MultiTerminalFoundationTests.CliEnrollment_UsesOwnerAuthAndLockout_UpgradesLegacyPos01_AndRateLimiterProtectsAgainstSpoofing), () => RunMultiTerm(t => t.CliEnrollment_UsesOwnerAuthAndLockout_UpgradesLegacyPos01_AndRateLimiterProtectsAgainstSpoofing())),
+    (nameof(MultiTerminalFoundationTests.Server_TerminalAuth_EnforcesSessionBinding_Revocation_Rotation_AndRateLimiting), () => RunMultiTerm(t => t.Server_TerminalAuth_EnforcesSessionBinding_Revocation_Rotation_AndRateLimiting())),
+    (nameof(MultiTerminalFoundationTests.Server_MultiTerminalOperations_SupportIndependentShifts_SharedInvoices_VersionConcurrency_AndIdempotency), () => RunMultiTerm(t => t.Server_MultiTerminalOperations_SupportIndependentShifts_SharedInvoices_VersionConcurrency_AndIdempotency())),
+    (nameof(MultiTerminalFoundationTests.SecurityHardening_EnforcesNonLoopbackFlags_AuthEndpointsTerminalBinding_AndDeleteCancelVersioning), () => RunMultiTerm(t => t.SecurityHardening_EnforcesNonLoopbackFlags_AuthEndpointsTerminalBinding_AndDeleteCancelVersioning())),
+    (nameof(RemoteClientFoundationTests.DpapiTerminalSecretStore_RoundTripsOnWindows_AndNeverWritesPlaintextToDisk), () => RunRemoteFoundation(t => t.DpapiTerminalSecretStore_RoundTripsOnWindows_AndNeverWritesPlaintextToDisk())),
+    (nameof(RemoteClientFoundationTests.DpapiTerminalSecretStore_HandlesMissingCorruptMismatchedAndEmptyCredentialsSafely), () => RunRemoteFoundation(t => t.DpapiTerminalSecretStore_HandlesMissingCorruptMismatchedAndEmptyCredentialsSafely())),
+    (nameof(RemoteClientFoundationTests.RemoteClientConfig_ValidatesUrlsCertificatePinAndRejectsSecretsInConfig), () => RunRemoteFoundation(t => t.RemoteClientConfig_ValidatesUrlsCertificatePinAndRejectsSecretsInConfig())),
+    (nameof(RemoteClientFoundationTests.DesktopBridgeRouter_ImplementsIBridgeRouter_PreservingLocalDispatchAsyncContract), () => RunRemoteFoundation(t => t.DesktopBridgeRouter_ImplementsIBridgeRouter_PreservingLocalDispatchAsyncContract())),
+    (nameof(RemoteApiAndBridgeTests.RemoteApiClient_EnforcesTlsPin_DisplayCodeHeaders_SessionClearing_AndUnavailableTimeout), () => RunRemoteApiBridge(t => t.RemoteApiClient_EnforcesTlsPin_DisplayCodeHeaders_SessionClearing_AndUnavailableTimeout())),
+    (nameof(RemoteApiAndBridgeTests.RemoteBridgeRouter_MapsAllDomains_EnforcesVersioning_Idempotency_AndPreservesBridgeShapes), () => RunRemoteApiBridge(t => t.RemoteBridgeRouter_MapsAllDomains_EnforcesVersioning_Idempotency_AndPreservesBridgeShapes())),
 };
 
 static void RunSale(Action<SaleStoreTests> run)
@@ -107,6 +128,36 @@ static void RunSec(Action<SecuritySessionAndAuthTests> run)
 static void RunAuth(Action<AuthStoreTests> run)
 {
     using var suite = new AuthStoreTests();
+    run(suite);
+}
+
+static void RunCore(Action<CoreFoundationTests> run)
+{
+    using var suite = new CoreFoundationTests();
+    run(suite);
+}
+
+static void RunServer(Action<ServerHostTests> run)
+{
+    using var suite = new ServerHostTests();
+    run(suite);
+}
+
+static void RunMultiTerm(Action<MultiTerminalFoundationTests> run)
+{
+    using var suite = new MultiTerminalFoundationTests();
+    run(suite);
+}
+
+static void RunRemoteFoundation(Action<RemoteClientFoundationTests> run)
+{
+    using var suite = new RemoteClientFoundationTests();
+    run(suite);
+}
+
+static void RunRemoteApiBridge(Action<RemoteApiAndBridgeTests> run)
+{
+    using var suite = new RemoteApiAndBridgeTests();
     run(suite);
 }
 

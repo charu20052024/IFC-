@@ -53,6 +53,13 @@ public static class AuthBridgeMapper
         "reports.read_own",
     ];
 
+    private static readonly string[] TerminalReadPermissions =
+    [
+        "device.configure",
+        "users.manage",
+        "reports.read_all",
+    ];
+
     public static void AuthorizeOperation(
         AuthSessionManager sessions,
         AuthenticatedActor actor,
@@ -144,6 +151,16 @@ public static class AuthBridgeMapper
 
             case "auth.listAuditEvents":
                 sessions.EnsurePermission(actor, "audit.read", "audit", operation, operation);
+                break;
+
+            case "terminal.list":
+                sessions.EnsureAnyPermission(actor, TerminalReadPermissions, "terminal", operation, operation);
+                break;
+
+            case "terminal.enroll":
+            case "terminal.setActive":
+            case "terminal.rotateSecret":
+                sessions.EnsurePermission(actor, "device.configure", "terminal", operation, operation);
                 break;
 
             default:
@@ -246,6 +263,7 @@ public static class AuthBridgeMapper
         targetType = ev.TargetType,
         targetId = ev.TargetId,
         detailsJson = ev.DetailsJson,
+        terminalId = ev.TerminalId,
     };
 
     public static string GetString(JsonElement el, string prop) =>

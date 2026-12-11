@@ -8,7 +8,7 @@ namespace SmartWeighing.Desktop.Data;
 /// enforces authentication and permissions across every bridge domain, and stamps
 /// server-resolved actor attribution onto store writes and audit logs.
 /// </summary>
-public sealed class DesktopBridgeRouter
+public sealed class DesktopBridgeRouter : IBridgeRouter
 {
     private readonly ProductStore _products;
     private readonly PurchaseStore _purchases;
@@ -52,6 +52,12 @@ public sealed class DesktopBridgeRouter
         }
 
         return snapshot.Actor;
+    }
+
+    public Task<object> DispatchAsync(string type, JsonElement payload, CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        return Task.FromResult(Dispatch(type, payload));
     }
 
     public object Dispatch(string type, JsonElement payload)

@@ -17,7 +17,8 @@ public static class PurchaseBridgeMapper
             Phone: GetOptionalString(el, "phone"),
             City: GetOptionalString(el, "city"),
             IsActive: !el.TryGetProperty("isActive", out var active) ||
-                      active.ValueKind != JsonValueKind.False);
+                      active.ValueKind != JsonValueKind.False,
+            IdempotencyKey: GetOptionalString(el, "idempotencyKey"));
 
     public static PurchaseFilter ParsePurchaseFilter(JsonElement el) =>
         new(
@@ -46,6 +47,16 @@ public static class PurchaseBridgeMapper
             }
         }
 
+        long? expectedVersion = null;
+        if (el.TryGetProperty("expectedVersion", out var vEl) &&
+            vEl.ValueKind != JsonValueKind.Null &&
+            vEl.ValueKind != JsonValueKind.Undefined)
+        {
+            if (vEl.ValueKind != JsonValueKind.Number || !vEl.TryGetInt64(out var parsedVer) || parsedVer < 1)
+                throw new InvalidOperationException("INVALID_VERSION:Expected draft version must be a positive integer.");
+            expectedVersion = parsedVer;
+        }
+
         return new PurchaseDraftInput(
             Id: GetOptionalString(el, "id"),
             SupplierId: GetStringOrEmpty(el, "supplierId"),
@@ -56,7 +67,9 @@ public static class PurchaseBridgeMapper
             Notes: GetStringOrEmpty(el, "notes"),
             TaxMode: GetStringOrEmpty(el, "taxMode"),
             DiscountPaise: PurchaseStore.RupeesToPaise(GetDecimal(el, "discount")),
-            Items: items);
+            Items: items,
+            IdempotencyKey: GetOptionalString(el, "idempotencyKey"),
+            ExpectedVersion: expectedVersion);
     }
 
     public static object ToSupplierDto(SupplierRecord s) => new
@@ -122,6 +135,7 @@ public static class PurchaseBridgeMapper
             updatedAt = r.UpdatedAt,
             cancelledAt = r.CancelledAt,
             confirmedAt = r.ConfirmedAt,
+            version = r.Version,
         };
     }
 

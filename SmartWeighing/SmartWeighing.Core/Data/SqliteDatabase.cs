@@ -14,24 +14,29 @@ public sealed class SqliteDatabase : IDisposable
     private readonly object _gate = new();
 
     public SqliteDatabase()
-        : this(GetDefaultDatabasePath())
+        : this(new DatabaseOptions())
     {
     }
 
     public SqliteDatabase(string databasePath)
+        : this(new DatabaseOptions(databasePath))
     {
-        if (string.IsNullOrWhiteSpace(databasePath))
-            throw new ArgumentException("Database path is required.", nameof(databasePath));
+    }
 
-        var dir = Path.GetDirectoryName(databasePath);
+    public SqliteDatabase(DatabaseOptions options)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+
+        var dir = Path.GetDirectoryName(options.DatabasePath);
         if (!string.IsNullOrEmpty(dir))
             Directory.CreateDirectory(dir);
 
-        DatabasePath = databasePath;
+        Options = options;
+        DatabasePath = options.DatabasePath;
 
         var cs = new SqliteConnectionStringBuilder
         {
-            DataSource = databasePath,
+            DataSource = options.DatabasePath,
             Mode = SqliteOpenMode.ReadWriteCreate,
             Cache = SqliteCacheMode.Shared,
         }.ToString();
@@ -40,12 +45,15 @@ public sealed class SqliteDatabase : IDisposable
         _connection.Open();
 
         using var pragma = _connection.CreateCommand();
+        var journalPragma = options.EnableWal ? "PRAGMA journal_mode=WAL; " : string.Empty;
         pragma.CommandText =
-            "PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;";
+            $"{journalPragma}PRAGMA foreign_keys=ON; PRAGMA busy_timeout={options.BusyTimeoutMs};";
         pragma.ExecuteNonQuery();
 
         EnsureMigrationsTable();
     }
+
+    public DatabaseOptions Options { get; }
 
     public string DatabasePath { get; }
 
@@ -53,13 +61,8 @@ public sealed class SqliteDatabase : IDisposable
 
     public object Gate => _gate;
 
-    public static string GetDefaultDatabasePath()
-    {
-        var dir = Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-            "SmartWeighing");
-        return Path.Combine(dir, "weighpos.db");
-    }
+    public static string GetDefaultDatabasePath() =>
+        DatabaseOptions.GetDefaultDatabasePath();
 
     public T Read<T>(Func<SqliteConnection, T> action)
     {
@@ -82,7 +85,7 @@ public sealed class SqliteDatabase : IDisposable
     {
         lock (_gate)
         {
-            using var tx = _connection.BeginTransaction();
+            using var tx = _connection.BeginTransaction(deferred: false);
             try
             {
                 var result = action(_connection, tx);
@@ -94,6 +97,36 @@ public sealed class SqliteDatabase : IDisposable
                 try { tx.Rollback(); } catch { /* already rolled back */ }
                 throw;
             }
+        }
+    }
+
+    /// <summary>
+    /// Creates a consistent standalone snapshot of the live SQLite database
+    /// (including WAL frames) using the SQLite Online Backup API.
+    /// </summary>
+    public void BackupTo(string destinationPath)
+    {
+        DatabaseOptions.ValidateLocalDatabasePath(destinationPath);
+        var fullDest = Path.GetFullPath(destinationPath.Trim());
+        if (string.Equals(fullDest, DatabasePath, StringComparison.OrdinalIgnoreCase))
+            throw new InvalidOperationException("Backup destination cannot be the live database file.");
+
+        var destDir = Path.GetDirectoryName(fullDest);
+        if (!string.IsNullOrEmpty(destDir))
+            Directory.CreateDirectory(destDir);
+
+        lock (_gate)
+        {
+            var destCs = new SqliteConnectionStringBuilder
+            {
+                DataSource = fullDest,
+                Mode = SqliteOpenMode.ReadWriteCreate,
+                Pooling = false,
+            }.ToString();
+
+            using var destConn = new SqliteConnection(destCs);
+            destConn.Open();
+            _connection.BackupDatabase(destConn);
         }
     }
 

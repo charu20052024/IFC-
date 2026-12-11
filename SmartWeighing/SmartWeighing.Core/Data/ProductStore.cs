@@ -177,13 +177,15 @@ public sealed class ProductStore : IDisposable
 
     public List<JsonObject> List()
     {
-        lock (_gate)
+        return _db.Read(conn =>
         {
+            var hasVersion = HasColumn(conn, "products", "version");
+            var versionCol = hasVersion ? ", p.version" : string.Empty;
             var today = _todayProvider().ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
             var result = new List<JsonObject>();
-            using var cmd = _keepAlive.CreateCommand();
+            using var cmd = conn.CreateCommand();
             cmd.CommandText =
-                """
+                $"""
                 SELECT
                   p.data,
                   COALESCE(SUM(sb.quantity_micros), 0) AS total_micros,
@@ -192,10 +194,10 @@ public sealed class ProductStore : IDisposable
                     THEN sb.quantity_micros ELSE 0 END), 0) AS sellable_micros,
                   COALESCE(SUM(CASE
                     WHEN sb.quantity_micros > 0 AND sb.expiry_date <> '' AND (length(sb.expiry_date) <> 10 OR sb.expiry_date < $today)
-                    THEN sb.quantity_micros ELSE 0 END), 0) AS expired_micros
+                    THEN sb.quantity_micros ELSE 0 END), 0) AS expired_micros{versionCol}
                 FROM products p
                 LEFT JOIN stock_balances sb ON sb.product_id = p.id
-                GROUP BY p.id, p.data, p.name_en
+                GROUP BY p.id, p.data, p.name_en{versionCol}
                 ORDER BY p.name_en COLLATE NOCASE;
                 """;
             cmd.Parameters.AddWithValue("$today", today);
@@ -206,27 +208,31 @@ public sealed class ProductStore : IDisposable
                 var totalMicros = reader.GetInt64(1);
                 var sellableMicros = reader.GetInt64(2);
                 var expiredMicros = reader.GetInt64(3);
+                var version = hasVersion ? reader.GetInt64(4) : 1L;
                 var node = JsonNode.Parse(json) as JsonObject;
                 if (node is not null)
                 {
                     node["currentStock"] = MicrosToStockDecimal(totalMicros);
                     node["sellableStock"] = MicrosToStockDecimal(sellableMicros);
                     node["expiredStock"] = MicrosToStockDecimal(expiredMicros);
+                    node["version"] = version;
                     result.Add(node);
                 }
             }
             return result;
-        }
+        });
     }
 
     public JsonObject? Get(string id)
     {
-        lock (_gate)
+        return _db.Read(conn =>
         {
+            var hasVersion = HasColumn(conn, "products", "version");
+            var versionCol = hasVersion ? ", p.version" : string.Empty;
             var today = _todayProvider().ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
-            using var cmd = _keepAlive.CreateCommand();
+            using var cmd = conn.CreateCommand();
             cmd.CommandText =
-                """
+                $"""
                 SELECT
                   p.data,
                   COALESCE(SUM(sb.quantity_micros), 0) AS total_micros,
@@ -235,11 +241,11 @@ public sealed class ProductStore : IDisposable
                     THEN sb.quantity_micros ELSE 0 END), 0) AS sellable_micros,
                   COALESCE(SUM(CASE
                     WHEN sb.quantity_micros > 0 AND sb.expiry_date <> '' AND (length(sb.expiry_date) <> 10 OR sb.expiry_date < $today)
-                    THEN sb.quantity_micros ELSE 0 END), 0) AS expired_micros
+                    THEN sb.quantity_micros ELSE 0 END), 0) AS expired_micros{versionCol}
                 FROM products p
                 LEFT JOIN stock_balances sb ON sb.product_id = p.id
                 WHERE p.id = $id
-                GROUP BY p.id, p.data;
+                GROUP BY p.id, p.data{versionCol};
                 """;
             cmd.Parameters.AddWithValue("$id", id);
             cmd.Parameters.AddWithValue("$today", today);
@@ -250,15 +256,17 @@ public sealed class ProductStore : IDisposable
             var totalMicros = reader.GetInt64(1);
             var sellableMicros = reader.GetInt64(2);
             var expiredMicros = reader.GetInt64(3);
+            var version = hasVersion ? reader.GetInt64(4) : 1L;
             var node = JsonNode.Parse(json) as JsonObject;
             if (node is not null)
             {
                 node["currentStock"] = MicrosToStockDecimal(totalMicros);
                 node["sellableStock"] = MicrosToStockDecimal(sellableMicros);
                 node["expiredStock"] = MicrosToStockDecimal(expiredMicros);
+                node["version"] = version;
             }
             return node;
-        }
+        });
     }
 
     private static decimal MicrosToStockDecimal(long totalMicros) =>
@@ -294,7 +302,16 @@ public sealed class ProductStore : IDisposable
 
     public sealed record Conflicts(bool Sku, bool Plu, IReadOnlyList<string> Barcodes);
 
-    public Conflicts CheckConflicts(string? sku, string? plu, IEnumerable<string> barcodeValues, string? excludeId)
+    public Conflicts CheckConflicts(string? sku, string? plu, IEnumerable<string> barcodeValues, string? excludeId) =>
+        _db.Read(conn => CheckConflictsInternal(conn, null, sku, plu, barcodeValues, excludeId));
+
+    private static Conflicts CheckConflictsInternal(
+        SqliteConnection conn,
+        SqliteTransaction? tx,
+        string? sku,
+        string? plu,
+        IEnumerable<string> barcodeValues,
+        string? excludeId)
     {
         var skuHit = false;
         var pluHit = false;
@@ -302,7 +319,8 @@ public sealed class ProductStore : IDisposable
 
         if (!string.IsNullOrWhiteSpace(sku))
         {
-            using var cmd = _keepAlive.CreateCommand();
+            using var cmd = conn.CreateCommand();
+            if (tx is not null) cmd.Transaction = tx;
             cmd.CommandText =
                 "SELECT 1 FROM products WHERE sku = $sku COLLATE NOCASE AND ($ex IS NULL OR id <> $ex) LIMIT 1;";
             cmd.Parameters.AddWithValue("$sku", sku.Trim());
@@ -312,7 +330,8 @@ public sealed class ProductStore : IDisposable
 
         if (!string.IsNullOrWhiteSpace(plu))
         {
-            using var cmd = _keepAlive.CreateCommand();
+            using var cmd = conn.CreateCommand();
+            if (tx is not null) cmd.Transaction = tx;
             cmd.CommandText =
                 "SELECT 1 FROM products WHERE plu = $plu AND ($ex IS NULL OR id <> $ex) LIMIT 1;";
             cmd.Parameters.AddWithValue("$plu", plu.Trim());
@@ -324,7 +343,8 @@ public sealed class ProductStore : IDisposable
         {
             var value = raw?.Trim();
             if (string.IsNullOrEmpty(value)) continue;
-            using var cmd = _keepAlive.CreateCommand();
+            using var cmd = conn.CreateCommand();
+            if (tx is not null) cmd.Transaction = tx;
             cmd.CommandText =
                 "SELECT 1 FROM product_barcodes WHERE barcode = $b AND ($ex IS NULL OR product_id <> $ex) LIMIT 1;";
             cmd.Parameters.AddWithValue("$b", value);
@@ -340,14 +360,8 @@ public sealed class ProductStore : IDisposable
     /// happens inside <see cref="Save"/> so previews can race safely.
     /// Uses the lowest free sequence so a deleted FRU002 is refilled as FRU002.
     /// </summary>
-    public (string Sku, string Plu) PeekNextCodes(string? category)
-    {
-        lock (_gate)
-        {
-            var (sku, plu) = FindNextFreeCodes(category, null);
-            return (sku, plu);
-        }
-    }
+    public (string Sku, string Plu) PeekNextCodes(string? category) =>
+        _db.Read(conn => FindNextFreeCodes(category, null));
 
     public static string CategoryPrefix(string? category)
     {
@@ -434,7 +448,10 @@ public sealed class ProductStore : IDisposable
     }
 
     /// <summary>Create or update a product. Generates SKU/PLU on create when blank.</summary>
-    public JsonObject Save(JsonObject product)
+    public JsonObject Save(
+        JsonObject product,
+        long? expectedVersion = null,
+        bool requireVersionOnUpdate = false)
     {
         var now = DateTimeOffset.UtcNow.ToString("O");
         var id = product["id"]?.GetValue<string>();
@@ -451,81 +468,101 @@ public sealed class ProductStore : IDisposable
         var skuAuto = isCreate && (product["skuAuto"]?.GetValue<bool>() ?? sku.Length == 0);
         var pluAuto = isCreate && (product["pluAuto"]?.GetValue<bool>() ?? plu.Length == 0);
 
-        // On edit, codes are preserved from the row unless the admin changed them.
-        string existingSku = string.Empty;
-        string existingPlu = string.Empty;
-        string createdAt;
-        string internalId;
-
-        if (isCreate)
-        {
-            id = "p" + Guid.NewGuid().ToString("N")[..12];
-            product["id"] = id;
-            createdAt = now;
-            internalId = string.Empty; // allocated in transaction with codes
-        }
-        else
-        {
-            using var existing = GetCommand(
-                "SELECT created_at, internal_id, sku, plu FROM products WHERE id = $id;");
-            existing.Parameters.AddWithValue("$id", id!);
-            using var reader = existing.ExecuteReader();
-            if (!reader.Read())
-                throw new InvalidOperationException($"Product {id} not found");
-            createdAt = reader.GetString(0);
-            internalId = reader.GetString(1);
-            existingSku = reader.GetString(2);
-            existingPlu = reader.GetString(3);
-            product["createdAt"] = createdAt;
-            product["internalId"] = internalId;
-
-            // Preserve codes when name/category change and admin left codes alone.
-            if (string.Equals(sku, existingSku, StringComparison.OrdinalIgnoreCase) ||
-                string.IsNullOrWhiteSpace(sku))
+        // Allocate codes, check conflicts, and persist under one immediate transaction.
+        var (savedId, savedSku, savedPlu, savedVersion, totalStockMicros, sellableStockMicros, expiredStockMicros) =
+            _db.Write((conn, tx) =>
             {
-                sku = existingSku;
-                skuAuto = false;
-            }
-            if (string.Equals(plu, existingPlu, StringComparison.Ordinal) ||
-                string.IsNullOrWhiteSpace(plu))
-            {
-                plu = existingPlu;
-                pluAuto = false;
-            }
-        }
+                var hasVersion = HasColumn(conn, "products", "version", tx);
+                var txId = id;
+                var txSku = sku;
+                var txPlu = plu;
+                var txSkuAuto = skuAuto;
+                var txPluAuto = pluAuto;
+                long currentVersion = 1L;
+                string existingSku = string.Empty;
+                string existingPlu = string.Empty;
+                string createdAt;
+                string internalId;
 
-        var barcodes = ExtractBarcodes(product);
+                if (isCreate)
+                {
+                    txId = "p" + Guid.NewGuid().ToString("N")[..12];
+                    product["id"] = txId;
+                    createdAt = now;
+                    internalId = string.Empty; // allocated in transaction with codes
+                }
+                else
+                {
+                    if (requireVersionOnUpdate && !expectedVersion.HasValue)
+                        throw new InvalidOperationException("INVALID_VERSION:Expected product version is required for update.");
 
-        // Validate manual codes before touching sequences.
-        if (!skuAuto)
-        {
-            var err = ValidateSku(sku);
-            if (err is not null) throw new InvalidOperationException($"INVALID_SKU:{err}");
-        }
-        if (!pluAuto)
-        {
-            var err = ValidatePlu(plu);
-            if (err is not null) throw new InvalidOperationException($"INVALID_PLU:{err}");
-        }
+                    using var existing = conn.CreateCommand();
+                    existing.Transaction = tx;
+                    existing.CommandText = hasVersion
+                        ? "SELECT created_at, internal_id, sku, plu, version FROM products WHERE id = $id;"
+                        : "SELECT created_at, internal_id, sku, plu FROM products WHERE id = $id;";
+                    existing.Parameters.AddWithValue("$id", txId!);
+                    using var reader = existing.ExecuteReader();
+                    if (!reader.Read())
+                        throw new InvalidOperationException($"Product {txId} not found");
+                    createdAt = reader.GetString(0);
+                    internalId = reader.GetString(1);
+                    existingSku = reader.GetString(2);
+                    existingPlu = reader.GetString(3);
+                    if (hasVersion)
+                        currentVersion = reader.GetInt64(4);
+                    product["createdAt"] = createdAt;
+                    product["internalId"] = internalId;
 
-        if (!skuAuto && !pluAuto && barcodes.Count > 0)
-        {
-            var pre = CheckConflicts(sku, plu, barcodes, id);
-            if (pre.Sku) throw new InvalidOperationException("DUPLICATE_SKU");
-            if (pre.Plu) throw new InvalidOperationException("DUPLICATE_PLU");
-            if (pre.Barcodes.Count > 0)
-                throw new InvalidOperationException($"DUPLICATE_BARCODE:{string.Join(",", pre.Barcodes)}");
-        }
+                    if (expectedVersion.HasValue && expectedVersion.Value != currentVersion)
+                    {
+                        throw new InvalidOperationException(
+                            $"CONFLICT_VERSION:Product {txId} was modified elsewhere (version {currentVersion}). Reload before saving.");
+                    }
 
-        // Allocate codes + insert under one immediate transaction (concurrency-safe).
-        long totalStockMicros = 0;
-        long sellableStockMicros = 0;
-        long expiredStockMicros = 0;
-        lock (_gate)
-        {
-            using var tx = _keepAlive.BeginTransaction();
-            try
-            {
+                    // Preserve codes when name/category change and admin left codes alone.
+                    if (string.Equals(txSku, existingSku, StringComparison.OrdinalIgnoreCase) ||
+                        string.IsNullOrWhiteSpace(txSku))
+                    {
+                        txSku = existingSku;
+                        txSkuAuto = false;
+                    }
+                    if (string.Equals(txPlu, existingPlu, StringComparison.Ordinal) ||
+                        string.IsNullOrWhiteSpace(txPlu))
+                    {
+                        txPlu = existingPlu;
+                        txPluAuto = false;
+                    }
+                }
+
+                var barcodes = ExtractBarcodes(product);
+
+                // Validate manual codes before touching sequences.
+                if (!txSkuAuto)
+                {
+                    var err = ValidateSku(txSku);
+                    if (err is not null) throw new InvalidOperationException($"INVALID_SKU:{err}");
+                }
+                if (!txPluAuto)
+                {
+                    var err = ValidatePlu(txPlu);
+                    if (err is not null) throw new InvalidOperationException($"INVALID_PLU:{err}");
+                }
+
+                if (!txSkuAuto && !txPluAuto && barcodes.Count > 0)
+                {
+                    var pre = CheckConflictsInternal(conn, tx, txSku, txPlu, barcodes, txId);
+                    if (pre.Sku) throw new InvalidOperationException("DUPLICATE_SKU");
+                    if (pre.Plu) throw new InvalidOperationException("DUPLICATE_PLU");
+                    if (pre.Barcodes.Count > 0)
+                        throw new InvalidOperationException($"DUPLICATE_BARCODE:{string.Join(",", pre.Barcodes)}");
+                }
+
+                sku = txSku;
+                plu = txPlu;
+                skuAuto = txSkuAuto;
+                pluAuto = txPluAuto;
+                id = txId;
                 if (isCreate)
                 {
                     if (skuAuto && pluAuto)
@@ -643,6 +680,8 @@ public sealed class ProductStore : IDisposable
                     product["internalId"] = internalId;
                     product.Remove("skuAuto");
                     product.Remove("pluAuto");
+                    product.Remove("expectedVersion");
+                    product.Remove("version");
                     product.Remove("currentStock");
                     product.Remove("sellableStock");
                     product.Remove("expiredStock");
@@ -652,17 +691,30 @@ public sealed class ProductStore : IDisposable
                     using (var update = _keepAlive.CreateCommand())
                     {
                         update.Transaction = tx;
-                        update.CommandText =
-                            """
-                            UPDATE products SET
-                              sku = $sku, plu = $plu, name_en = $name, category = $cat,
-                              sell_mode = $mode, is_active = $active, selling_price = $price,
-                              data = $data, updated_at = $updated
-                            WHERE id = $id;
-                            """;
+                        update.CommandText = hasVersion
+                            ? """
+                              UPDATE products SET
+                                sku = $sku, plu = $plu, name_en = $name, category = $cat,
+                                sell_mode = $mode, is_active = $active, selling_price = $price,
+                                data = $data, updated_at = $updated,
+                                version = version + 1
+                              WHERE id = $id AND version = $expectedVer;
+                              """
+                            : """
+                              UPDATE products SET
+                                sku = $sku, plu = $plu, name_en = $name, category = $cat,
+                                sell_mode = $mode, is_active = $active, selling_price = $price,
+                                data = $data, updated_at = $updated
+                              WHERE id = $id;
+                              """;
                         BindProduct(update, product, id!, sku, plu, dataJson, now);
-                        update.ExecuteNonQuery();
+                        if (hasVersion)
+                            update.Parameters.AddWithValue("$expectedVer", currentVersion);
+                        if (update.ExecuteNonQuery() != 1)
+                            throw new InvalidOperationException($"CONFLICT_VERSION:Product {id} changed concurrently.");
                     }
+                    if (hasVersion)
+                        currentVersion += 1;
                 }
 
                 // Refresh barcode unique rows for this product.
@@ -695,22 +747,19 @@ public sealed class ProductStore : IDisposable
                     ins.ExecuteNonQuery();
                 }
 
-                (totalStockMicros, sellableStockMicros, expiredStockMicros) =
-                    ReadProductStockSummary(_keepAlive, tx, id!);
-                tx.Commit();
-            }
-            catch
-            {
-                try { tx.Rollback(); } catch { /* already rolled back */ }
-                throw;
-            }
-        }
+                var (totMicros, sellMicros, expMicros) =
+                    ReadProductStockSummary(conn, tx, txId!);
+                return (txId!, sku, plu, currentVersion, totMicros, sellMicros, expMicros);
+            });
 
         // Strip helper flags from the returned document and attach ledger-derived stock counts.
+        product["id"] = savedId;
         product.Remove("skuAuto");
         product.Remove("pluAuto");
-        product["sku"] = sku;
-        product["plu"] = plu;
+        product.Remove("expectedVersion");
+        product["sku"] = savedSku;
+        product["plu"] = savedPlu;
+        product["version"] = savedVersion;
         product["currentStock"] = MicrosToStockDecimal(totalStockMicros);
         product["sellableStock"] = MicrosToStockDecimal(sellableStockMicros);
         product["expiredStock"] = MicrosToStockDecimal(expiredStockMicros);
@@ -722,20 +771,56 @@ public sealed class ProductStore : IDisposable
         foreach (var draft in drafts) Save(draft);
     }
 
-    public bool Delete(string id)
+    public bool Delete(string id, long? expectedVersion = null, bool requireVersion = false)
     {
-        lock (_gate)
+        return _db.Write((conn, tx) =>
         {
-            using var tx = _keepAlive.BeginTransaction();
-            using var cmd = _keepAlive.CreateCommand();
+            var hasVersion = HasColumn(conn, "products", "version", tx);
+            if (requireVersion && hasVersion && (!expectedVersion.HasValue || expectedVersion.Value < 1))
+                throw new InvalidOperationException("INVALID_VERSION:expectedVersion must be a positive integer.");
+
+            if (expectedVersion.HasValue && expectedVersion.Value < 1)
+                throw new InvalidOperationException("INVALID_VERSION:expectedVersion must be a positive integer.");
+
+            if (hasVersion && expectedVersion.HasValue)
+            {
+                using var check = conn.CreateCommand();
+                check.Transaction = tx;
+                check.CommandText = "SELECT version FROM products WHERE id = $id LIMIT 1;";
+                check.Parameters.AddWithValue("$id", id);
+                var scalar = check.ExecuteScalar();
+                if (scalar is null || scalar == DBNull.Value)
+                    return false;
+
+                var currentVersion = Convert.ToInt64(scalar, CultureInfo.InvariantCulture);
+                if (currentVersion != expectedVersion.Value)
+                {
+                    throw new InvalidOperationException(
+                        $"CONFLICT_VERSION:Product {id} was modified elsewhere (version {currentVersion}). Reload before deleting.");
+                }
+
+                using var del = conn.CreateCommand();
+                del.Transaction = tx;
+                del.CommandText = "DELETE FROM products WHERE id = $id AND version = $ver;";
+                del.Parameters.AddWithValue("$id", id);
+                del.Parameters.AddWithValue("$ver", expectedVersion.Value);
+                var rows = del.ExecuteNonQuery();
+                if (rows == 0)
+                {
+                    throw new InvalidOperationException(
+                        $"CONFLICT_VERSION:Product {id} changed concurrently.");
+                }
+                return true;
+            }
+
+            using var cmd = conn.CreateCommand();
             cmd.Transaction = tx;
             cmd.CommandText = "DELETE FROM products WHERE id = $id;";
             cmd.Parameters.AddWithValue("$id", id);
-            var rows = cmd.ExecuteNonQuery();
+            var fallbackRows = cmd.ExecuteNonQuery();
             // Sequences are NOT decremented — deleted codes are never reused.
-            tx.Commit();
-            return rows > 0;
-        }
+            return fallbackRows > 0;
+        });
     }
 
     private static bool IsPluInWindow(string plu) =>
@@ -860,6 +945,24 @@ public sealed class ProductStore : IDisposable
             }
         }
         return list;
+    }
+
+    private static bool HasColumn(
+        SqliteConnection conn,
+        string tableName,
+        string columnName,
+        SqliteTransaction? tx = null)
+    {
+        using var check = conn.CreateCommand();
+        if (tx is not null) check.Transaction = tx;
+        check.CommandText = $"PRAGMA table_info({tableName});";
+        using var r = check.ExecuteReader();
+        while (r.Read())
+        {
+            if (string.Equals(r.GetString(1), columnName, StringComparison.OrdinalIgnoreCase))
+                return true;
+        }
+        return false;
     }
 
     public void Dispose()
