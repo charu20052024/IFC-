@@ -16,6 +16,24 @@ export const parseCsvNumber = (raw: string): number | undefined => {
   return Number.isFinite(n) ? n : undefined
 }
 
+export const parseCsvPaise = (raw: string): number | undefined => {
+  const normalized = raw?.replace(/[₹,\s]/g, '').trim()
+  if (!normalized) return undefined
+  if (!/^\d+(?:\.\d+)?$/.test(normalized)) return undefined
+  const [wholeText, fractionText = ''] = normalized.split('.')
+  const whole = BigInt(wholeText)
+  const fraction = (fractionText + '00').slice(0, 2)
+  const tenths = fraction.length >= 1 ? Number(fraction[0]) : 0
+  const hundredths = fraction.length >= 2 ? Number(fraction[1]) : 0
+  let paise = whole * 100n + BigInt(tenths * 10 + hundredths)
+  if (fractionText.length > 2) {
+    const thirdDigit = Number(fractionText[2])
+    if (thirdDigit >= 5) paise += 1n
+  }
+  if (paise > BigInt(Number.MAX_SAFE_INTEGER)) return undefined
+  return Number(paise)
+}
+
 export function isDesktopProductMode(override?: boolean): boolean {
   return override ?? isDesktop()
 }
@@ -64,6 +82,7 @@ export function buildCsvImportDraft(
   const sellMode = (values.sellMode?.toLowerCase() as SellMode) || 'count'
   const unit = values.unit || (sellMode === 'weight' ? 'kg' : 'pack')
   const price = parseCsvNumber(values.sellingPrice) ?? 0
+  const sellingPricePaise = parseCsvPaise(values.sellingPrice)
   const parsedCurrentStock = parseCsvNumber(values.currentStock)
 
   return {
@@ -84,6 +103,7 @@ export function buildCsvImportDraft(
     minSaleQty: sellMode === 'weight' ? 0.1 : 1,
     purchaseCost: parseCsvNumber(values.purchaseCost) ?? 0,
     sellingPrice: price,
+    sellingPricePaise,
     mrp: parseCsvNumber(values.mrp),
     taxCategory: (values.taxCategory?.toLowerCase() as TaxCategory) || 'inclusive',
     hsnCode: values.hsnCode || undefined,

@@ -2,6 +2,14 @@ using SmartWeighing.Desktop.Tests;
 
 var tests = new (string Name, Action Run)[]
 {
+    (nameof(DatabaseIntegrityMigrationTests.Migration011_AppliesAtomicallyAndPreserves001Through010), () => RunIntegrity(t => t.Migration011_AppliesAtomicallyAndPreserves001Through010())),
+    (nameof(DatabaseIntegrityMigrationTests.Migration011_RollsBackWhen010PreconditionIsMissing), () => RunIntegrity(t => t.Migration011_RollsBackWhen010PreconditionIsMissing())),
+    (nameof(DatabaseIntegrityMigrationTests.StockMovements_ProtectAccountingAndDeletionButAllowAttribution), () => RunIntegrity(t => t.StockMovements_ProtectAccountingAndDeletionButAllowAttribution())),
+    (nameof(DatabaseIntegrityMigrationTests.PostedSalesProtectAccountingLinesAndPaymentsButAllowAttribution), () => RunIntegrity(t => t.PostedSalesProtectAccountingLinesAndPaymentsButAllowAttribution())),
+    (nameof(DatabaseIntegrityMigrationTests.PurchaseDraftEditConfirmCancelAndLineProtectionWork), () => RunIntegrity(t => t.PurchaseDraftEditConfirmCancelAndLineProtectionWork())),
+    (nameof(DatabaseIntegrityMigrationTests.HeldBillsPreserveHeldEditingAndCompletionTransitions), () => RunIntegrity(t => t.HeldBillsPreserveHeldEditingAndCompletionTransitions())),
+    (nameof(DatabaseIntegrityMigrationTests.ShiftsAndCashMovementsProtectClosedAndHistoricalRecords), () => RunIntegrity(t => t.ShiftsAndCashMovementsProtectClosedAndHistoricalRecords())),
+    (nameof(DatabaseIntegrityMigrationTests.ReturnsAndReturnLinesProtectCompletedReturnRecords), () => RunIntegrity(t => t.ReturnsAndReturnLinesProtectCompletedReturnRecords())),
     (nameof(PurchaseStoreTests.SharedDatabase_CreatesExpectedSchemaAndMigrations_IncludingStockTables), () => RunPurchase(t => t.SharedDatabase_CreatesExpectedSchemaAndMigrations_IncludingStockTables())),
     (nameof(PurchaseStoreTests.SaveSupplier_PersistsAndEnforcesUniqueCode), () => RunPurchase(t => t.SaveSupplier_PersistsAndEnforcesUniqueCode())),
     (nameof(PurchaseStoreTests.SaveDraft_PersistsExactIntegerPaiseAndReconcilesAcrossReopen), () => RunPurchase(t => t.SaveDraft_PersistsExactIntegerPaiseAndReconcilesAcrossReopen())),
@@ -22,6 +30,8 @@ var tests = new (string Name, Action Run)[]
     (nameof(OpeningStockBridgeTests.Dispatch_PostsOpeningStockAndHandlesRpcRetryIdempotently), () => RunOpeningBridge(t => t.Dispatch_PostsOpeningStockAndHandlesRpcRetryIdempotently())),
     (nameof(OpeningStockBridgeTests.Dispatch_RejectsMismatchedRequestIdAndNonNumericFields_AndFiltersOpeningMovements), () => RunOpeningBridge(t => t.Dispatch_RejectsMismatchedRequestIdAndNonNumericFields_AndFiltersOpeningMovements())),
     (nameof(ProductStoreTests.Save_StripsCurrentStockFromStoredJsonAndDefaultsDerivedStockToZero), () => RunProduct(t => t.Save_StripsCurrentStockFromStoredJsonAndDefaultsDerivedStockToZero())),
+    (nameof(ProductStoreTests.Migration010_BackfillsMatchingAndJsonOnlyPricesAtomically), () => RunProduct(t => t.Migration010_BackfillsMatchingAndJsonOnlyPricesAtomically())),
+    (nameof(ProductStoreTests.Migration010_ConflictAndInvalidPricesRollBack), () => RunProduct(t => t.Migration010_ConflictAndInvalidPricesRollBack())),
     (nameof(ProductStoreTests.ListAndGet_DeriveCurrentStockFromStockBalancesAcrossBatchesAndEdits), () => RunProduct(t => t.ListAndGet_DeriveCurrentStockFromStockBalancesAcrossBatchesAndEdits())),
     (nameof(ProductStoreTests.ListAndGet_OverrideLegacyJsonCurrentStockWithLedgerBalance), () => RunProduct(t => t.ListAndGet_OverrideLegacyJsonCurrentStockWithLedgerBalance())),
     (nameof(ProductStoreTests.ListAndGet_DistinguishSellableAndExpiredStockWhilePreservingPhysicalTotal), () => RunProduct(t => t.ListAndGet_DistinguishSellableAndExpiredStockWhilePreservingPhysicalTotal())),
@@ -115,6 +125,12 @@ var tests = new (string Name, Action Run)[]
 static void RunSale(Action<SaleStoreTests> run)
 {
     using var suite = new SaleStoreTests();
+    run(suite);
+}
+
+static void RunIntegrity(Action<DatabaseIntegrityMigrationTests> run)
+{
+    using var suite = new DatabaseIntegrityMigrationTests();
     run(suite);
 }
 

@@ -175,9 +175,9 @@ public sealed class ProductStoreTests : IDisposable
             cmd.CommandText =
                 """
                 INSERT INTO products
-                  (id, internal_id, sku, plu, name_en, category, sell_mode, is_active, selling_price, data, created_at, updated_at)
+                  (id, internal_id, sku, plu, name_en, category, sell_mode, is_active, selling_price, selling_price_paise, data, created_at, updated_at)
                 VALUES
-                  ($id, 'INT-9001', 'VEG099', '1099', 'Legacy Tomato', 'Vegetables', 'weight', 1, 60.0, $data, '2026-12-08T00:00:00Z', '2026-12-08T00:00:00Z');
+                  ($id, 'INT-9001', 'VEG099', '1099', 'Legacy Tomato', 'Vegetables', 'weight', 1, 60.0, 6000, $data, '2026-12-08T00:00:00Z', '2026-12-08T00:00:00Z');
                 """;
             cmd.Parameters.AddWithValue("$id", legacyId);
             cmd.Parameters.AddWithValue("$data", legacyJson);
@@ -194,6 +194,115 @@ public sealed class ProductStoreTests : IDisposable
         purchases.Confirm(draft.Id);
 
         AssertEqual(4m, products.Get(legacyId)!["currentStock"]!.GetValue<decimal>(), "Legacy product reflects confirmed receipt stock");
+    }
+
+    public void Migration010_BackfillsMatchingAndJsonOnlyPricesAtomically()
+    {
+        using var db = new SqliteDatabase(_dbPath);
+        db.Write((conn, tx) =>
+        {
+            using var cmd = conn.CreateCommand();
+            cmd.Transaction = tx;
+            cmd.CommandText =
+                """
+                CREATE TABLE products (
+                  id TEXT PRIMARY KEY,
+                  internal_id TEXT NOT NULL UNIQUE,
+                  sku TEXT NOT NULL,
+                  plu TEXT NOT NULL,
+                  name_en TEXT NOT NULL,
+                  category TEXT NOT NULL,
+                  sell_mode TEXT NOT NULL,
+                  is_active INTEGER NOT NULL DEFAULT 1,
+                  selling_price REAL,
+                  data TEXT NOT NULL,
+                  created_at TEXT NOT NULL,
+                  updated_at TEXT NOT NULL
+                );
+                INSERT INTO products
+                  (id, internal_id, sku, plu, name_en, category, sell_mode, is_active, selling_price, data, created_at, updated_at)
+                VALUES
+                  ('p-match', 'INT-MATCH', 'FRU001', '2001', 'Matching Apple', 'Fruits', 'weight', 1, 60.505,
+                   '{"sellingPrice":60.505}', '2026-12-11T00:00:00Z', '2026-12-11T00:00:00Z'),
+                  ('p-json', 'INT-JSON', 'FRU002', '2002', 'JSON Apple', 'Fruits', 'weight', 1, NULL,
+                   '{"sellingPrice":12.345}', '2026-12-11T00:00:00Z', '2026-12-11T00:00:00Z');
+                """;
+            cmd.ExecuteNonQuery();
+        });
+
+        var products = new ProductStore(db);
+        var match = products.Get("p-match")!;
+        var jsonOnly = products.Get("p-json")!;
+
+        AssertEqual(6051L, match["sellingPricePaise"]!.GetValue<long>(), "Matching JSON/REAL converts with midpoint-away-from-zero");
+        AssertEqual(1235L, jsonOnly["sellingPricePaise"]!.GetValue<long>(), "JSON-only backfill wins with midpoint away from zero");
+        AssertTrue(db.Read(conn =>
+        {
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = "SELECT COUNT(*) FROM schema_migrations WHERE version = $v;";
+            cmd.Parameters.AddWithValue("$v", ProductStore.MigrationVersion010);
+            return Convert.ToInt64(cmd.ExecuteScalar()) == 1;
+        }), "Migration 010 is recorded after successful backfill");
+    }
+
+    public void Migration010_ConflictAndInvalidPricesRollBack()
+    {
+        using var db = new SqliteDatabase(_dbPath);
+        db.Write((conn, tx) =>
+        {
+            using var cmd = conn.CreateCommand();
+            cmd.Transaction = tx;
+            cmd.CommandText =
+                """
+                CREATE TABLE products (
+                  id TEXT PRIMARY KEY,
+                  internal_id TEXT NOT NULL UNIQUE,
+                  sku TEXT NOT NULL,
+                  plu TEXT NOT NULL,
+                  name_en TEXT NOT NULL,
+                  category TEXT NOT NULL,
+                  sell_mode TEXT NOT NULL,
+                  is_active INTEGER NOT NULL DEFAULT 1,
+                  selling_price REAL NOT NULL DEFAULT 0,
+                  data TEXT NOT NULL,
+                  created_at TEXT NOT NULL,
+                  updated_at TEXT NOT NULL
+                );
+                INSERT INTO products
+                  (id, internal_id, sku, plu, name_en, category, sell_mode, is_active, selling_price, data, created_at, updated_at)
+                VALUES
+                  ('p-conflict', 'INT-CONFLICT', 'FRU001', '2001', 'Conflict Apple', 'Fruits', 'weight', 1, 60,
+                   '{"sellingPrice":61}', '2026-12-11T00:00:00Z', '2026-12-11T00:00:00Z'),
+                  ('p-negative', 'INT-NEGATIVE', 'FRU002', '2002', 'Negative Apple', 'Fruits', 'weight', 1, -1,
+                   '{"sellingPrice":-1}', '2026-12-11T00:00:00Z', '2026-12-11T00:00:00Z');
+                """;
+            cmd.ExecuteNonQuery();
+        });
+
+        try
+        {
+            _ = new ProductStore(db);
+            throw new InvalidOperationException("Migration 010 should have stopped on conflicting and negative prices.");
+        }
+        catch (InvalidOperationException ex) when (
+            ex.Message.StartsWith("PRICE_MIGRATION_010_CONFLICT:", StringComparison.Ordinal))
+        {
+            AssertTrue(
+                ex.Message.Contains("PRICE_CONFLICT:", StringComparison.Ordinal),
+                "Conflict diagnostic is reported");
+            AssertTrue(
+                ex.Message.Contains("INVALID_REAL_PRICE:", StringComparison.Ordinal) ||
+                ex.Message.Contains("INVALID_JSON_OR_PRICE:", StringComparison.Ordinal),
+                "Invalid or negative price diagnostic is reported");
+        }
+
+        AssertTrue(!db.Read(conn =>
+        {
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = "SELECT COUNT(*) FROM schema_migrations WHERE version = $v;";
+            cmd.Parameters.AddWithValue("$v", ProductStore.MigrationVersion010);
+            return Convert.ToInt64(cmd.ExecuteScalar()) == 1;
+        }), "Migration 010 is not recorded after rollback");
     }
 
     public void ListAndGet_DistinguishSellableAndExpiredStockWhilePreservingPhysicalTotal()

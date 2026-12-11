@@ -619,6 +619,10 @@ function mapHttpProduct(raw: Record<string, unknown>): Product {
       typeof raw.sellingPrice === 'number' && Number.isFinite(raw.sellingPrice)
         ? raw.sellingPrice
         : 0,
+    sellingPricePaise:
+      typeof raw.sellingPricePaise === 'number' && Number.isSafeInteger(raw.sellingPricePaise)
+        ? raw.sellingPricePaise
+        : undefined,
     taxCategory: 'exclusive',
     reorderThreshold: 0,
     batchTracking: Boolean(raw.batchTracking),

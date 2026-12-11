@@ -20,6 +20,7 @@ import {
 import type { CartItem, PaymentMethod } from '../components/BillingPanel'
 import { toPosProduct, type Product } from '../components/productTypes'
 import type { Product as CatalogueProduct } from '../products/types'
+import { rupeesToPaise } from '../formatCurrency'
 
 export type PosStorageMode = 'desktop-webview' | 'browser-http' | 'desktop-unavailable'
 
@@ -132,10 +133,7 @@ function roundDivHalfAwayFromZero(numerator: bigint, denominator: bigint): numbe
   return Number(neg ? -rounded : rounded)
 }
 
-export function rupeesToPaise(rupees: number): number {
-  if (!Number.isFinite(rupees)) return 0
-  return Math.round((rupees + Number.EPSILON) * 100)
-}
+export { rupeesToPaise } from '../formatCurrency'
 
 export function paiseToRupees(paise: number): number {
   return paise / 100
@@ -149,6 +147,7 @@ export function qtyToMicros(qty: number): number {
 export function computePosTotalsPaise(
   lines: readonly {
     price: number
+    sellingPricePaise?: number
     quantity: number
     pricingBaseQty?: number
     sellMode?: 'weight' | 'count' | 'prepack'
@@ -170,7 +169,10 @@ export function computePosTotalsPaise(
 
   for (const line of lines) {
     const qtyMicros = BigInt(Math.max(0, qtyToMicros(line.quantity)))
-    const unitPricePaise = BigInt(Math.max(0, rupeesToPaise(line.price)))
+    const unitPricePaise = BigInt(
+      line.sellingPricePaise != null && Number.isSafeInteger(line.sellingPricePaise)
+        ? Math.max(0, line.sellingPricePaise)
+        : rupeesToPaise(line.price))
     const baseMicros =
       line.sellMode !== 'prepack' && line.pricingBaseQty && line.pricingBaseQty > 0
         ? BigInt(Math.max(1, qtyToMicros(line.pricingBaseQty)))

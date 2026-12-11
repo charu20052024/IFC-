@@ -1378,7 +1378,13 @@ public sealed class SaleStore
     {
         using var cmd = conn.CreateCommand();
         if (tx is not null) cmd.Transaction = tx;
-        cmd.CommandText = "SELECT id, name_en, sku, is_active, selling_price, data FROM products WHERE id = $id;";
+        cmd.CommandText =
+            """
+            SELECT id, name_en, sku, is_active,
+                   selling_price_paise, selling_price, data
+            FROM products
+            WHERE id = $id;
+            """;
         cmd.Parameters.AddWithValue("$id", productId);
         using var r = cmd.ExecuteReader();
         if (!r.Read())
@@ -1388,12 +1394,14 @@ public sealed class SaleStore
         var name = r.GetString(1);
         var sku = r.GetString(2);
         var isActive = r.GetInt64(3) == 1;
-        var colPrice = Convert.ToDecimal(r.GetDouble(4), CultureInfo.InvariantCulture);
-        var dataJson = r.GetString(5);
+        var paisePrice = r.GetInt64(4);
+        var colPrice = r.GetDouble(5);
+        var dataJson = r.GetString(6);
 
         var unit = "kg";
         var sellMode = "weight";
-        var effectivePrice = colPrice;
+        var effectivePricePaise = paisePrice;
+        var effectivePrice = Convert.ToDecimal(colPrice, CultureInfo.InvariantCulture);
         var pricingBaseQty = 1m;
         var isPrepack = false;
 
@@ -1411,13 +1419,14 @@ public sealed class SaleStore
                     sellMode = "weight";
                 isPrepack = sellMode == "prepack";
 
-                if (obj["sellingPrice"] is JsonValue sp && TryReadDecimal(sp, out var parsedSp))
-                    effectivePrice = parsedSp;
-
                 if (isPrepack)
                 {
                     if (obj["pricePerPack"] is JsonValue pp && TryReadDecimal(pp, out var parsedPp))
+                    {
                         effectivePrice = parsedPp;
+                        effectivePricePaise = PurchaseStore.RupeesToPaise(
+                            parsedPp < 0m ? 0m : parsedPp);
+                    }
                     if (obj["prepackWeight"]?.GetValue<decimal?>() is { } pw &&
                         obj["prepackUnit"]?.GetValue<string>() is { Length: > 0 } pu)
                     {
@@ -1449,7 +1458,7 @@ public sealed class SaleStore
             unit,
             sellMode,
             isActive,
-            PurchaseStore.RupeesToPaise(effectivePrice),
+            effectivePricePaise,
             baseQtyMicros);
     }
 

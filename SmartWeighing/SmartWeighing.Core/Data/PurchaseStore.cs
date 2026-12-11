@@ -179,6 +179,42 @@ public sealed class PurchaseStore
     public static long RupeesToPaise(decimal rupees) =>
         checked((long)decimal.Round(rupees * 100m, 0, MidpointRounding.AwayFromZero));
 
+    public static bool TryParseRupeesToPaise(
+        string? raw,
+        out long paise)
+    {
+        paise = 0;
+        if (string.IsNullOrWhiteSpace(raw))
+            return false;
+
+        var normalized = raw.Trim()
+            .Replace(",", string.Empty, StringComparison.Ordinal)
+            .Replace("₹", string.Empty, StringComparison.Ordinal);
+
+        if (!decimal.TryParse(
+                normalized,
+                NumberStyles.AllowLeadingSign |
+                NumberStyles.AllowDecimalPoint |
+                NumberStyles.AllowThousands,
+                CultureInfo.InvariantCulture,
+                out var rupees))
+            return false;
+
+        if (rupees < 0m)
+            return false;
+
+        try
+        {
+            paise = RupeesToPaise(rupees);
+            return true;
+        }
+        catch (OverflowException)
+        {
+            paise = 0;
+            return false;
+        }
+    }
+
     public static long QtyToMicros(decimal qty) =>
         checked((long)decimal.Round(qty * QtyMicrosPerUnit, 0, MidpointRounding.AwayFromZero));
 

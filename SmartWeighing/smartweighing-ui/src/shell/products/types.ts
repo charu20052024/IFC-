@@ -62,6 +62,7 @@ export interface Product {
   nonScaleConversion?: NonScaleConversion
   purchaseCost: number
   sellingPrice: number
+  sellingPricePaise?: number
   mrp?: number
   taxCategory: TaxCategory
   hsnCode?: string

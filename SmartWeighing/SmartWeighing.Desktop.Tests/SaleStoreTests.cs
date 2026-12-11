@@ -738,6 +738,7 @@ public sealed class SaleStoreTests : IDisposable
             // Change Tomato catalogue sellingPrice from Rs 60 to Rs 85 after both bills are held.
             var existingProd = products.Get(tomatoId)!;
             existingProd["sellingPrice"] = 85m;
+            existingProd["sellingPricePaise"] = 8500L;
             products.Save(existingProd);
 
             // Resume Bill A: status stays 'held', snapshot Rs 60 preserved while current price Rs 85 flagged.

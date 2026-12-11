@@ -14,6 +14,8 @@ namespace SmartWeighing.Desktop.Data;
 /// </summary>
 public sealed class ProductStore : IDisposable
 {
+    public const string MigrationVersion010 = "010_product_selling_price_paise";
+
     private static readonly JsonSerializerOptions JsonOpts = new()
     {
         PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
@@ -76,6 +78,7 @@ public sealed class ProductStore : IDisposable
             EnsureSchema(_keepAlive);
             db.RecordMigration("001_products_baseline");
             SeedSequencesFromExisting(_keepAlive);
+            EnsureMigration010();
         }
     }
 
@@ -130,6 +133,260 @@ public sealed class ProductStore : IDisposable
             CREATE INDEX IF NOT EXISTS ix_stock_balances_product ON stock_balances(product_id);
             """;
         cmd.ExecuteNonQuery();
+    }
+
+    private void EnsureMigration010()
+    {
+        _db.Write((conn, tx) =>
+        {
+            using var check = conn.CreateCommand();
+            check.Transaction = tx;
+            check.CommandText =
+                "SELECT 1 FROM schema_migrations WHERE version = $version;";
+            check.Parameters.AddWithValue("$version", MigrationVersion010);
+            if (check.ExecuteScalar() is not null)
+                return;
+
+            if (!HasColumn(conn, "products", "selling_price_paise", tx))
+            {
+                using var alter = conn.CreateCommand();
+                alter.Transaction = tx;
+                alter.CommandText =
+                    "ALTER TABLE products ADD COLUMN selling_price_paise INTEGER;";
+                alter.ExecuteNonQuery();
+
+                using var constraint = conn.CreateCommand();
+                constraint.Transaction = tx;
+                constraint.CommandText =
+                    """
+                    CREATE TRIGGER IF NOT EXISTS trg_products_selling_price_paise_nonnegative
+                    BEFORE INSERT ON products
+                    WHEN NEW.selling_price_paise IS NOT NULL
+                      AND NEW.selling_price_paise < 0
+                    BEGIN
+                        SELECT RAISE(ABORT, 'INVALID_SELLING_PRICE_PAISE');
+                    END;
+
+                    CREATE TRIGGER IF NOT EXISTS trg_products_selling_price_paise_update_nonnegative
+                    BEFORE UPDATE OF selling_price_paise ON products
+                    WHEN NEW.selling_price_paise IS NOT NULL
+                      AND NEW.selling_price_paise < 0
+                    BEGIN
+                        SELECT RAISE(ABORT, 'INVALID_SELLING_PRICE_PAISE');
+                    END;
+                    """;
+                constraint.ExecuteNonQuery();
+            }
+
+            using var rows = conn.CreateCommand();
+            rows.Transaction = tx;
+            rows.CommandText =
+                """
+                SELECT id, sku, selling_price, data
+                FROM products
+                ORDER BY id;
+                """;
+
+            var conflicts = new List<string>();
+            using (var reader = rows.ExecuteReader())
+            {
+                while (reader.Read())
+                {
+                    var productId = reader.GetString(0);
+                    var sku = reader.GetString(1);
+                    decimal? realPrice = null;
+                    if (!reader.IsDBNull(2))
+                    {
+                        var realText = reader.GetDouble(2).ToString("R", CultureInfo.InvariantCulture);
+                        if (!decimal.TryParse(
+                                realText,
+                                NumberStyles.AllowLeadingSign |
+                                NumberStyles.AllowDecimalPoint |
+                                NumberStyles.AllowExponent,
+                                CultureInfo.InvariantCulture,
+                                out var parsedReal))
+                        {
+                            conflicts.Add($"INVALID_REAL_PRICE:{productId}:{sku}");
+                            continue;
+                        }
+                        realPrice = parsedReal;
+                    }
+
+                    long? jsonPaise = null;
+                    long? realPaise = null;
+                    var jsonPresent = false;
+                    var jsonValid = true;
+
+                    try
+                    {
+                        var dataJson = reader.GetString(3);
+                        if (JsonNode.Parse(dataJson) is JsonObject data)
+                        {
+                            if (data.ContainsKey("sellingPrice"))
+                            {
+                                jsonPresent = true;
+                                var jsonPrice = data["sellingPrice"];
+                                if (jsonPrice is JsonValue jsonValue)
+                                {
+                                    if (jsonValue.TryGetValue<decimal>(out var decimalPrice))
+                                    {
+                                        if (decimalPrice < 0m)
+                                            jsonValid = false;
+                                        else
+                                        {
+                                            try
+                                            {
+                                                jsonPaise = PurchaseStore.RupeesToPaise(decimalPrice);
+                                            }
+                                            catch (OverflowException)
+                                            {
+                                                jsonValid = false;
+                                            }
+                                        }
+                                    }
+                                    else if (jsonValue.TryGetValue<double>(out var doublePrice))
+                                    {
+                                        if (!double.IsFinite(doublePrice) || doublePrice < 0d)
+                                            jsonValid = false;
+                                        else
+                                        {
+                                            var decimalText = doublePrice.ToString("R", CultureInfo.InvariantCulture);
+                                            if (!decimal.TryParse(
+                                                    decimalText,
+                                                    NumberStyles.AllowLeadingSign |
+                                                    NumberStyles.AllowDecimalPoint |
+                                                    NumberStyles.AllowExponent,
+                                                    CultureInfo.InvariantCulture,
+                                                    out var parsedDoubleDecimal))
+                                            {
+                                                jsonValid = false;
+                                            }
+                                            else
+                                            {
+                                                try
+                                                {
+                                                    jsonPaise = PurchaseStore.RupeesToPaise(parsedDoubleDecimal);
+                                                }
+                                                catch (OverflowException)
+                                                {
+                                                    jsonValid = false;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    else
+                                    {
+                                        jsonValid = false;
+                                    }
+                                }
+                                else
+                                {
+                                    jsonValid = false;
+                                }
+                            }
+                        }
+                        else
+                        {
+                            jsonValid = false;
+                        }
+                    }
+                    catch (Exception ex) when (
+                        ex is JsonException ||
+                        ex is FormatException ||
+                        ex is InvalidOperationException)
+                    {
+                        jsonValid = false;
+                    }
+
+                    if (!jsonValid)
+                    {
+                        conflicts.Add(
+                            $"INVALID_JSON_OR_PRICE:{productId}:{sku}");
+                        continue;
+                    }
+
+                    if (realPrice.HasValue)
+                    {
+                        if (realPrice.Value < 0m)
+                        {
+                            conflicts.Add(
+                                $"INVALID_REAL_PRICE:{productId}:{sku}");
+                            continue;
+                        }
+
+                        try
+                        {
+                            realPaise = PurchaseStore.RupeesToPaise(realPrice.Value);
+                        }
+                        catch (OverflowException)
+                        {
+                            conflicts.Add(
+                                $"OVERFLOW_REAL_PRICE:{productId}:{sku}");
+                            continue;
+                        }
+                    }
+
+                    long resolvedPaise;
+                    if (jsonPresent && jsonPaise.HasValue && realPaise.HasValue)
+                    {
+                        if (jsonPaise.Value != realPaise.Value)
+                        {
+                            conflicts.Add(
+                                $"PRICE_CONFLICT:{productId}:{sku}:json={jsonPaise.Value}:real={realPaise.Value}");
+                            continue;
+                        }
+                        resolvedPaise = jsonPaise.Value;
+                    }
+                    else if (jsonPresent && jsonPaise.HasValue)
+                    {
+                        resolvedPaise = jsonPaise.Value;
+                    }
+                    else if (!jsonPresent && realPaise.HasValue)
+                    {
+                        resolvedPaise = realPaise.Value;
+                    }
+                    else
+                    {
+                        conflicts.Add(
+                            $"MISSING_PRICE:{productId}:{sku}");
+                        continue;
+                    }
+
+                    using var update = conn.CreateCommand();
+                    update.Transaction = tx;
+                    update.CommandText =
+                        """
+                        UPDATE products
+                        SET selling_price_paise = $paise
+                        WHERE id = $id
+                          AND selling_price_paise IS NULL;
+                        """;
+                    update.Parameters.AddWithValue("$paise", resolvedPaise);
+                    update.Parameters.AddWithValue("$id", productId);
+                    update.ExecuteNonQuery();
+                }
+            }
+
+            if (conflicts.Count > 0)
+                throw new InvalidOperationException(
+                    $"PRICE_MIGRATION_010_CONFLICT:" +
+                    string.Join("|", conflicts));
+
+            using var missing = conn.CreateCommand();
+            missing.Transaction = tx;
+            missing.CommandText =
+                """
+                SELECT COUNT(*)
+                FROM products
+                WHERE selling_price_paise IS NULL;
+                """;
+            var missingCount = Convert.ToInt64(missing.ExecuteScalar(), CultureInfo.InvariantCulture);
+            if (missingCount != 0)
+                throw new InvalidOperationException(
+                    $"PRICE_MIGRATION_010_CONFLICT:{missingCount} products have no backfilled paise price.");
+
+            _db.RecordMigration(MigrationVersion010, tx);
+        });
     }
 
     /// <summary>
@@ -188,6 +445,7 @@ public sealed class ProductStore : IDisposable
                 $"""
                 SELECT
                   p.data,
+                  p.selling_price_paise,
                   COALESCE(SUM(sb.quantity_micros), 0) AS total_micros,
                   COALESCE(SUM(CASE
                     WHEN sb.quantity_micros > 0 AND (sb.expiry_date = '' OR (length(sb.expiry_date) = 10 AND sb.expiry_date >= $today))
@@ -197,7 +455,7 @@ public sealed class ProductStore : IDisposable
                     THEN sb.quantity_micros ELSE 0 END), 0) AS expired_micros{versionCol}
                 FROM products p
                 LEFT JOIN stock_balances sb ON sb.product_id = p.id
-                GROUP BY p.id, p.data, p.name_en{versionCol}
+                GROUP BY p.id, p.data, p.selling_price_paise, p.name_en{versionCol}
                 ORDER BY p.name_en COLLATE NOCASE;
                 """;
             cmd.Parameters.AddWithValue("$today", today);
@@ -205,13 +463,16 @@ public sealed class ProductStore : IDisposable
             while (reader.Read())
             {
                 var json = reader.GetString(0);
-                var totalMicros = reader.GetInt64(1);
-                var sellableMicros = reader.GetInt64(2);
-                var expiredMicros = reader.GetInt64(3);
-                var version = hasVersion ? reader.GetInt64(4) : 1L;
+                var sellingPricePaise = reader.GetInt64(1);
+                var totalMicros = reader.GetInt64(2);
+                var sellableMicros = reader.GetInt64(3);
+                var expiredMicros = reader.GetInt64(4);
+                var version = hasVersion ? reader.GetInt64(5) : 1L;
                 var node = JsonNode.Parse(json) as JsonObject;
                 if (node is not null)
                 {
+                    node["sellingPricePaise"] = sellingPricePaise;
+                    node["sellingPrice"] = (decimal)sellingPricePaise / 100m;
                     node["currentStock"] = MicrosToStockDecimal(totalMicros);
                     node["sellableStock"] = MicrosToStockDecimal(sellableMicros);
                     node["expiredStock"] = MicrosToStockDecimal(expiredMicros);
@@ -235,6 +496,7 @@ public sealed class ProductStore : IDisposable
                 $"""
                 SELECT
                   p.data,
+                  p.selling_price_paise,
                   COALESCE(SUM(sb.quantity_micros), 0) AS total_micros,
                   COALESCE(SUM(CASE
                     WHEN sb.quantity_micros > 0 AND (sb.expiry_date = '' OR (length(sb.expiry_date) = 10 AND sb.expiry_date >= $today))
@@ -245,7 +507,7 @@ public sealed class ProductStore : IDisposable
                 FROM products p
                 LEFT JOIN stock_balances sb ON sb.product_id = p.id
                 WHERE p.id = $id
-                GROUP BY p.id, p.data{versionCol};
+                GROUP BY p.id, p.data, p.selling_price_paise{versionCol};
                 """;
             cmd.Parameters.AddWithValue("$id", id);
             cmd.Parameters.AddWithValue("$today", today);
@@ -253,13 +515,16 @@ public sealed class ProductStore : IDisposable
             if (!reader.Read()) return null;
 
             var json = reader.GetString(0);
-            var totalMicros = reader.GetInt64(1);
-            var sellableMicros = reader.GetInt64(2);
-            var expiredMicros = reader.GetInt64(3);
-            var version = hasVersion ? reader.GetInt64(4) : 1L;
+            var sellingPricePaise = reader.GetInt64(1);
+            var totalMicros = reader.GetInt64(2);
+            var sellableMicros = reader.GetInt64(3);
+            var expiredMicros = reader.GetInt64(4);
+            var version = hasVersion ? reader.GetInt64(5) : 1L;
             var node = JsonNode.Parse(json) as JsonObject;
             if (node is not null)
             {
+                node["sellingPricePaise"] = sellingPricePaise;
+                node["sellingPrice"] = (decimal)sellingPricePaise / 100m;
                 node["currentStock"] = MicrosToStockDecimal(totalMicros);
                 node["sellableStock"] = MicrosToStockDecimal(sellableMicros);
                 node["expiredStock"] = MicrosToStockDecimal(expiredMicros);
@@ -461,7 +726,7 @@ public sealed class ProductStore : IDisposable
         var category = product["category"]?.GetValue<string>()?.Trim() ?? string.Empty;
         var sellMode = product["sellMode"]?.GetValue<string>() ?? "weight";
         var isActive = product["isActive"]?.GetValue<bool>() ?? true;
-        var price = ReadDouble(product["sellingPrice"]);
+        var (pricePaise, price) = ResolveSellingPrice(product);
 
         var sku = product["sku"]?.GetValue<string>()?.Trim() ?? string.Empty;
         var plu = product["plu"]?.GetValue<string>()?.Trim() ?? string.Empty;
@@ -626,6 +891,7 @@ public sealed class ProductStore : IDisposable
                     product["category"] = category;
                     product["sellMode"] = sellMode;
                     product["isActive"] = isActive;
+                    product["sellingPricePaise"] = pricePaise;
                     product["sellingPrice"] = price;
                     product.Remove("skuAuto");
                     product.Remove("pluAuto");
@@ -641,9 +907,9 @@ public sealed class ProductStore : IDisposable
                         insert.CommandText =
                             """
                             INSERT INTO products
-                              (id, internal_id, sku, plu, name_en, category, sell_mode, is_active, selling_price, data, created_at, updated_at)
+                              (id, internal_id, sku, plu, name_en, category, sell_mode, is_active, selling_price, selling_price_paise, data, created_at, updated_at)
                             VALUES
-                              ($id, $iid, $sku, $plu, $name, $cat, $mode, $active, $price, $data, $created, $updated);
+                              ($id, $iid, $sku, $plu, $name, $cat, $mode, $active, $price, $pricePaise, $data, $created, $updated);
                             """;
                         BindProduct(insert, product, id!, sku, plu, dataJson, now);
                         try
@@ -675,6 +941,7 @@ public sealed class ProductStore : IDisposable
                     product["category"] = category;
                     product["sellMode"] = sellMode;
                     product["isActive"] = isActive;
+                    product["sellingPricePaise"] = pricePaise;
                     product["sellingPrice"] = price;
                     product["createdAt"] = createdAt;
                     product["internalId"] = internalId;
@@ -696,6 +963,7 @@ public sealed class ProductStore : IDisposable
                               UPDATE products SET
                                 sku = $sku, plu = $plu, name_en = $name, category = $cat,
                                 sell_mode = $mode, is_active = $active, selling_price = $price,
+                                selling_price_paise = $pricePaise,
                                 data = $data, updated_at = $updated,
                                 version = version + 1
                               WHERE id = $id AND version = $expectedVer;
@@ -704,6 +972,7 @@ public sealed class ProductStore : IDisposable
                               UPDATE products SET
                                 sku = $sku, plu = $plu, name_en = $name, category = $cat,
                                 sell_mode = $mode, is_active = $active, selling_price = $price,
+                                selling_price_paise = $pricePaise,
                                 data = $data, updated_at = $updated
                               WHERE id = $id;
                               """;
@@ -861,6 +1130,7 @@ public sealed class ProductStore : IDisposable
         cmd.Parameters.AddWithValue("$mode", product["sellMode"]?.GetValue<string>() ?? "weight");
         cmd.Parameters.AddWithValue("$active", (product["isActive"]?.GetValue<bool>() ?? true) ? 1 : 0);
         cmd.Parameters.AddWithValue("$price", ReadDouble(product["sellingPrice"]));
+        cmd.Parameters.AddWithValue("$pricePaise", ResolveSellingPrice(product).Paise);
         cmd.Parameters.AddWithValue("$data", dataJson);
         cmd.Parameters.AddWithValue("$created", product["createdAt"]?.GetValue<string>() ?? now);
         cmd.Parameters.AddWithValue("$updated", now);
@@ -875,6 +1145,59 @@ public sealed class ProductStore : IDisposable
             if (v.TryGetValue<long>(out var l)) return l;
         }
         return fallback;
+    }
+
+    private static (long Paise, decimal Price) ResolveSellingPrice(JsonObject product)
+    {
+        if (product["sellingPricePaise"] is JsonValue paiseValue &&
+            paiseValue.TryGetValue<long>(out var suppliedPaise))
+        {
+            if (suppliedPaise < 0)
+                throw new InvalidOperationException("INVALID_SELLING_PRICE:Selling price cannot be negative.");
+            return (suppliedPaise, (decimal)suppliedPaise / 100m);
+        }
+
+        decimal price;
+        if (product["sellingPrice"] is JsonValue priceValue)
+        {
+            if (priceValue.TryGetValue<decimal>(out var decimalPrice))
+                price = decimalPrice;
+            else if (priceValue.TryGetValue<double>(out var doublePrice))
+            {
+                if (!double.IsFinite(doublePrice))
+                    throw new InvalidOperationException("INVALID_SELLING_PRICE:Selling price must be a finite number.");
+                var decimalText = doublePrice.ToString("R", CultureInfo.InvariantCulture);
+                if (!decimal.TryParse(
+                        decimalText,
+                        NumberStyles.AllowLeadingSign |
+                        NumberStyles.AllowDecimalPoint |
+                        NumberStyles.AllowExponent,
+                        CultureInfo.InvariantCulture,
+                        out price))
+                    throw new InvalidOperationException("INVALID_SELLING_PRICE:Selling price must be numeric.");
+            }
+            else if (priceValue.TryGetValue<long>(out var longPrice))
+                price = longPrice;
+            else
+                throw new InvalidOperationException("INVALID_SELLING_PRICE:Selling price must be numeric.");
+        }
+        else
+        {
+            price = 0m;
+        }
+
+        if (price < 0m)
+            throw new InvalidOperationException("INVALID_SELLING_PRICE:Selling price cannot be negative.");
+
+        try
+        {
+            var paise = PurchaseStore.RupeesToPaise(price);
+            return (paise, (decimal)paise / 100m);
+        }
+        catch (OverflowException)
+        {
+            throw new InvalidOperationException("INVALID_SELLING_PRICE:Selling price exceeds the supported paise range.");
+        }
     }
 
     private SqliteCommand GetCommand(string text)

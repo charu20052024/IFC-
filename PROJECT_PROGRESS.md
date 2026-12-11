@@ -1139,4 +1139,117 @@
 - **Required transaction rules:** One transaction for purchase confirm, stock movement/balance update and status; one transaction for sale invoice/payment/FEFO stock ledger/audit/print-job enqueue; one compensating transaction for returns/void/adjustment; print/reprint dispatch outside database transactions. Retries must resolve idempotency before returning success.
 - **Indexes:** Search indexes on product name/SKU/PLU/category/barcode; purchase/sale/return/stock-movement date and status indexes; stock by product/batch/expiry; shift/terminal/status; audit occurred/type/actor/terminal; and report ranges. Primary foreign-key join indexes and all unique constraints remain mandatory.
 - **Next development milestone:** Stop expanding shared deployment. Complete the blueprint M0 hardware/store discovery gate, then implement/verify the next local M2/M3 vertical slice: product search/PLU/barcode → validated stable weight capture snapshot → exact price/tax calculation → cart/held bill → atomic sale/payment/stock/audit/print job → invoice/return and local backup, with a real scale adapter only after a documented, tested device profile exists. Before implementation, finish or confirm effective-dated price/tax, cost valuation, open-shift enforcement, return/void, label, and backup policy decisions. This milestone restores product-first priorities while preserving every existing shared-database implementation for later use.
+
+## 47. Phase A — Authoritative Product Price in Paise (`2026-12-11`)
+
+- **Status:** **Implemented in source code; automated verification reported successful**
+- **Scope:** Added migration 010 and synchronized product price reads/writes around integer paise for the existing single-computer SQLite POS. This phase did not implement database immutability triggers or hardware/network functionality.
+- **Migration:** Added `010_product_selling_price_paise` in `SmartWeighing.Core/Data/ProductStore.cs`.
+  - Adds nullable `products.selling_price_paise INTEGER`.
+  - Uses an SQLite trigger to reject negative paise values.
+  - Backfills only when legacy JSON `data.sellingPrice` and REAL `products.selling_price` are valid and consistent.
+  - Supports JSON-only and REAL-only values only when the other representation is genuinely absent.
+  - Stops the migration atomically on malformed JSON, invalid or missing prices, JSON/REAL conflicts or paise overflow.
+  - Does not silently assign zero to unresolved existing products.
+  - Records migration 010 only after all required backfill work succeeds.
+  - Preserves migrations `001` through `009`, existing product metadata, stock history and historical sale-line paise snapshots.
+- **Authoritative product price:** `selling_price_paise` is the new authoritative product price column.
+  - [ProductStore.cs](./SmartWeighing/SmartWeighing.Core/Data/ProductStore.cs) now synchronizes paise with the compatibility REAL and JSON fields for product create/edit and bulk save operations.
+  - [PurchaseStore.cs](./SmartWeighing/SmartWeighing.Core/Data/PurchaseStore.cs) provides the shared decimal-to-paise conversion policy using `decimal.Round(rupees * 100m, 0, MidpointRounding.AwayFromZero)`.
+  - [SaleStore.cs](./SmartWeighing/SmartWeighing.Core/Data/SaleStore.cs) reads `selling_price_paise` during checkout instead of falling back to JSON/REAL for normal operation.
+  - [LocalPurchaseApiServer.cs](./SmartWeighing/SmartWeighing.Desktop/Data/LocalPurchaseApiServer.cs) and the desktop bridge return paise-compatible product mapping.
+  - [ProductForm.tsx](./SmartWeighing/smartweighing-ui/src/shell/products/ProductForm.tsx), [desktopStockMode.ts](./SmartWeighing/smartweighing-ui/src/shell/products/desktopStockMode.ts), [BulkImportExport.tsx](./SmartWeighing/smartweighing-ui/src/shell/products/BulkImportExport.tsx), [mock-data.ts](./SmartWeighing/smartweighing-ui/src/shell/products/mock-data.ts), [posCheckoutService.ts](./SmartWeighing/smartweighing-ui/src/shell/services/posCheckoutService.ts), and [pos-billing.tsx](./SmartWeighing/smartweighing-ui/src/shell/pages/pos-billing.tsx) now carry paise through product and held-bill flows while preserving legacy decimal fields for compatibility.
+- **Existing compatibility fields:** Legacy `products.selling_price` and `products.data.sellingPrice` remain present and are synchronized with the paise value. Historical held-bill snapshots and posted sale-line `unit_price_paise`, pricing-base quantity and line-total values remain unchanged.
+- **Tests added:** Added isolated migration tests in [ProductStoreTests.cs](./SmartWeighing/SmartWeighing.Desktop.Tests/ProductStoreTests.cs) for matching JSON/REAL backfill, JSON-only backfill, conflict rollback, invalid/negative price rollback and midpoint-away-from-zero paise conversion.
+- **Automated verification reported:**
+  - `.NET Release build`: **successful, 0 errors**
+  - Windows test executable: **110 passed, 0 failed**
+  - Frontend Vitest suite: **74 passed, 0 failed**
+  - Frontend production build: **successful**
+  - `git diff --check`: **passed**
+  - Existing offline NuGet vulnerability metadata warnings (`NU1900`) were reported because `https://api.nuget.org/v3/index.json` could not be reached
+- **Scope note:** These are reported automated test results. They are not physical scale/printer/scanner verification, live-store acceptance, or production-deployment verification.
+- **Database status:**
+  - Migration 010 is implemented in source code only.
+  - The live business database has **not** been migrated.
+  - The live database still requires a controlled backup and migration at the next authorized release step.
+  - Existing migrations `001`–`009` remain recorded and preserved.
+  - SQLite remains the database for the current single-computer product.
+- **Remaining work:**
+  1. Review the Phase A implementation and migration safety.
+  2. Implement Phase B database integrity protections, including stock-movement and posted-transaction protections, after review.
+  3. Implement Phase C regression coverage and complete backup/restore verification.
+  4. Prepare the controlled release package and live migration checklist.
+  5. Back up, migrate and verify the actual database in the controlled release process.
+
+## 48. Phase B — Database Integrity Protections (`2026-12-11`)
+
+- **Status:** **Implemented in isolated databases; automated verification reported successful**
+- **Scope:** Added migration `011_database_integrity_protections` and SQLite triggers that protect historical financial, inventory and shift records without blocking existing draft, held-cart, confirmation, cancellation, attribution or close-shift workflows.
+- **Migration:** Added [DatabaseIntegrityMigration.cs](./SmartWeighing/SmartWeighing.Core/Data/DatabaseIntegrityMigration.cs).
+  - Migration version: `011_database_integrity_protections`
+  - Requires migration `010_product_selling_price_paise` before installing integrity triggers.
+  - Runs atomically under `SqliteDatabase.Write`.
+  - Records migration 011 only after all required trigger DDL succeeds.
+  - Validates required inventory, sales, purchase, return, cart and shift tables before creating triggers.
+  - Migration and trigger installation failures roll back without a partial migration record.
+- **Stock movement protections:**
+  - Blocks updates to movement type, product, snapshots, quantity, lot, cost, source document, reason or timestamp.
+  - Allows attribution-only updates through `actor_user_id`, `actor_name` and `approved_by_user_id`.
+  - Blocks deletion of historical stock movements.
+- **Sales protections:**
+  - Blocks posted sale accounting updates and deletion.
+  - Allows attribution-only updates.
+  - Blocks sale-line updates/deletion and payment updates/deletion.
+  - Initial sale, line and payment inserts remain allowed inside normal checkout transactions.
+- **Purchase protections:**
+  - Preserves `draft → draft`, `draft → received` and `draft → cancelled` workflows.
+  - Protects accounting fields after received or cancelled status.
+  - Blocks invalid status transitions and posted/cancelled purchase deletion.
+  - Purchase-line insert/update/delete operations remain allowed only while both OLD and NEW purchase parents are draft where applicable.
+- **Return protections:**
+  - Allows normal return creation.
+  - Blocks return and return-line updates/deletes.
+  - Preserves attribution-only return updates.
+- **Held-bill protections:**
+  - Preserves held-bill editing.
+  - Preserves `held → held`, `held → completed` and `held → discarded` transitions.
+  - Blocks mutations of completed/discarded carts.
+  - Blocks cart deletion.
+  - Cart-line insert/update/delete operations require a held OLD/NEW parent cart.
+- **Shift and cash protections:**
+  - Preserves open-shift updates and `open → closed` transitions.
+  - Blocks reopening closed shifts, closed-shift accounting mutation and shift deletion.
+  - Allows closed-shift attribution updates.
+  - Blocks cash-movement accounting updates/deletion while allowing attribution updates.
+- **Database initializer:** [DatabaseInitializer.cs](./SmartWeighing/SmartWeighing.Core/Data/DatabaseInitializer.cs) now runs migration 011 after migrations 001–010 and the existing terminal initialization.
+- **Tests added:** Added [DatabaseIntegrityMigrationTests.cs](./SmartWeighing/SmartWeighing.Desktop.Tests/DatabaseIntegrityMigrationTests.cs) with isolated temporary database coverage for:
+  - Migration 011 application and migration 001–010 preservation
+  - Migration rollback when migration 010 is missing
+  - Stock-movement accounting, attribution and deletion
+  - Posted sale, sale-line and payment protection
+  - Purchase draft edit/cancel and posted protection
+  - Held-bill editing, completion/discard and cart-line protection
+  - Shift opening/closure and closed-shift protection
+  - Cash-movement protection
+  - Return and return-line protection
+- **Automated verification reported:**
+  - `.NET Release build`: **successful, 0 errors**
+  - Windows test executable: **118 passed, 0 failed**
+  - Frontend Vitest suite: **74 passed, 0 failed**
+  - Frontend production build: **successful**
+  - `git diff --check`: **passed**
+  - Existing offline NuGet vulnerability metadata warnings (`NU1900`) were reported because `https://api.nuget.org/v3/index.json` could not be reached
+- **Scope note:** These are automated temporary-database test results. They do not represent live migration, live-store acceptance or physical hardware verification.
+- **Database status:**
+  - Migration 011 is implemented in source code only.
+  - The live business database has **not** been migrated.
+  - Migration 010 and migration 011 both remain unexecuted against the live business database.
+  - SQLite remains the database for the single-computer POS.
+- **Remaining work:**
+  1. Complete Phase C backup/restore and final regression verification.
+  2. Review the migration against a controlled copy of the live database.
+  3. Prepare an atomic release backup and migration procedure.
+  4. Stop the application before controlled migration.
+  5. Run migrations 010 and 011 on the live database only through the authorized release process.
 6m 25s·119 tk/s

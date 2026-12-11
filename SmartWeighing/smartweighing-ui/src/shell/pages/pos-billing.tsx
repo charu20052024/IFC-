@@ -36,6 +36,7 @@ import {
   createUnavailablePosCheckoutService,
   fetchDesktopPosProducts,
   resolvePosSession,
+  rupeesToPaise,
   validatePosCartStock,
   type PosCheckoutService,
   type PosSaleDto,
@@ -356,6 +357,9 @@ const PosBilling = (props: PosBillingProps) => {
       const product = products.find((p) => p.id === item.productId)
       return {
         price: item.heldUnitPrice ?? product?.price ?? 0,
+        sellingPricePaise: item.heldUnitPrice != null
+          ? rupeesToPaise(item.heldUnitPrice)
+          : product?.sellingPricePaise,
         quantity: item.weightKg,
         pricingBaseQty: item.heldPricingBaseQty ?? product?.pricingBaseQty,
         sellMode: item.heldSellMode ?? product?.sellMode,

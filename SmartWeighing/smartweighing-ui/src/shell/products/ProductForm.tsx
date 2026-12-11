@@ -19,6 +19,7 @@ import {
   isDesktopProductMode,
   resolveProductFormStock,
 } from './desktopStockMode'
+import { rupeesToPaise } from '../formatCurrency'
 import type {
   Barcode,
   BarcodeType,
@@ -420,6 +421,7 @@ const ProductForm = ({
       nonScaleConversion: nonScale,
       purchaseCost,
       sellingPrice,
+      sellingPricePaise: rupeesToPaise(sellingPrice),
       mrp,
       taxCategory,
       hsnCode: hsnCode.trim() || undefined,

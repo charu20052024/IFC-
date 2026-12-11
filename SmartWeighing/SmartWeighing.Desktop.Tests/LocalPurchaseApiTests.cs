@@ -1227,6 +1227,7 @@ public sealed class LocalPurchaseApiTests : IDisposable
 
             // Change Mango catalogue price to Rs 120 -> GET reports priceChanged = true, snapshot still Rs 100.
             mangoObj["sellingPrice"] = 120.0;
+            mangoObj["sellingPricePaise"] = 12000L;
             products.Save(mangoObj);
 
             var listRes = server.HandleRequest(MakeReq("GET", "/api/pos/held-bills"));

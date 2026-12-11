@@ -3,11 +3,14 @@
    Lightweight catalogue product used by billing and the weighing scale.
    ========================================================================== */
 
+import { rupeesToPaise } from '../formatCurrency'
+
 export interface Product {
   id: string
   name: string
   category: string
   price: number
+  sellingPricePaise?: number
   unit: string
   plu?: string
   barcode?: string
@@ -25,6 +28,7 @@ export function toPosProduct(p: {
   shortLabel: string
   category: string
   sellingPrice: number
+  sellingPricePaise?: number
   unit: string
   plu: string
   barcodes: { type: string; value: string; isPrimary: boolean }[]
@@ -63,6 +67,10 @@ export function toPosProduct(p: {
     name: p.nameEn,
     category: p.category,
     price,
+    sellingPricePaise:
+      p.sellMode === 'prepack' && p.pricePerPack != null
+        ? rupeesToPaise(p.pricePerPack)
+        : p.sellingPricePaise,
     unit,
     plu: primaryPlu,
     barcode: primaryBarcode,

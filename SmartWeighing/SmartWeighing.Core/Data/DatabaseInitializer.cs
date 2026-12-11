@@ -14,7 +14,7 @@ public sealed record InitializedDatabaseContext(
 
 /// <summary>
 /// Single authoritative orchestrator that initializes SQLite schema/migrations
-/// (001 through 009) in their required dependency order without rewriting
+/// (001 through 010) in their required dependency order without rewriting
 /// existing migration history or silently replacing failed databases.
 /// </summary>
 public static class DatabaseInitializer
@@ -33,6 +33,7 @@ public static class DatabaseInitializer
             var sales = new SaleStore(db, todayProvider: todayProvider);
             var auth = new AuthStore(db, utcNow: utcNowProvider);
             var terminals = new TerminalStore(db, utcNow: utcNowProvider);
+            DatabaseIntegrityMigration.EnsureMigration011(db);
             var sessions = new AuthSessionManager(auth, utcNow: utcNowProvider, terminalId: terminalId);
 
             return new InitializedDatabaseContext(db, products, purchases, sales, auth, terminals, sessions);

@@ -1339,6 +1339,10 @@ public sealed class LocalPurchaseApiServer : IDisposable
             var pricePerPack = ReadNullableDecimal(obj["pricePerPack"]);
             var barcodes = obj["barcodes"]?.DeepClone() as JsonArray ?? new JsonArray();
             var sellingPrice = ReadDecimal(obj["sellingPrice"]);
+            var sellingPricePaise = obj["sellingPricePaise"] is JsonValue paiseValue &&
+                                     paiseValue.TryGetValue<long>(out var parsedPaise)
+                ? parsedPaise
+                : PurchaseStore.RupeesToPaise(sellingPrice);
             var purchaseCost = ReadDecimal(obj["purchaseCost"]);
             var currentStock = ReadDecimal(obj["currentStock"]);
             var sellableStock = ReadDecimal(obj["sellableStock"], fallback: currentStock);
@@ -1364,6 +1368,7 @@ public sealed class LocalPurchaseApiServer : IDisposable
                 pricePerPack,
                 barcodes,
                 sellingPrice,
+                sellingPricePaise,
                 purchaseCost,
                 currentStock,
                 sellableStock,
