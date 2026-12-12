@@ -130,6 +130,7 @@ export interface PurchaseReturnLine {
 
 export interface PurchaseReturn {
   id: string
+  returnNumber: string
   date: string
   receiptId: string
   receiptNumber: string
@@ -151,6 +152,28 @@ export interface ReturnInput {
   receiptId: string
   lines: { receiptItemId: string; quantity: number }[]
   reason: string
+}
+
+export interface PurchaseReturnLineState {
+  item: ReceiptItem
+  line: ReceiptItem
+  returnedQty: number
+  onHandQty: number
+  returnableQty: number
+}
+
+export interface PurchaseReturnContext {
+  receipt: PurchaseReceipt
+  lineStates: PurchaseReturnLineState[]
+  returns: PurchaseReturn[]
+  totalReturnedQuantity: number
+  totalReturnedValue: number
+}
+
+export interface PostPurchaseReturnResult {
+  returnRecord: PurchaseReturn
+  alreadyCommitted: boolean
+  context: PurchaseReturnContext
 }
 
 export interface MovementFilter {

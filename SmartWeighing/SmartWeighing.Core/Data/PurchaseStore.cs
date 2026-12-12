@@ -88,6 +88,62 @@ public sealed record PurchaseReceiptRecord(
     string? ConfirmedAt = null,
     long Version = 1);
 
+public sealed record PurchaseReturnLineInput(
+    string PurchaseLineId,
+    long QuantityMicros);
+
+public sealed record PostPurchaseReturnInput(
+    string IdempotencyKey,
+    string ReceiptId,
+    string Reason,
+    IReadOnlyList<PurchaseReturnLineInput> Lines);
+
+public sealed record PurchaseReturnLineRecord(
+    string Id,
+    int LineIndex,
+    string PurchaseLineId,
+    string ProductId,
+    string ProductName,
+    string Sku,
+    string Unit,
+    long QuantityMicros,
+    long UnitCostPaise,
+    long LineValuePaise,
+    string BatchNumber,
+    string ExpiryDate);
+
+public sealed record PurchaseReturnRecord(
+    string Id,
+    string ReturnNumber,
+    string PurchaseId,
+    string ReceiptNumber,
+    string SupplierId,
+    string SupplierName,
+    string IdempotencyKey,
+    string Reason,
+    long TotalQuantityMicros,
+    long TotalValuePaise,
+    string CreatedAt,
+    IReadOnlyList<PurchaseReturnLineRecord> Lines,
+    IReadOnlyList<string> MovementIds);
+
+public sealed record PurchaseReturnLineStateRecord(
+    PurchaseLineRecord Line,
+    long ReturnedQtyMicros,
+    long OnHandQtyMicros,
+    long ReturnableQtyMicros);
+
+public sealed record PurchaseReturnContextRecord(
+    PurchaseReceiptRecord Receipt,
+    IReadOnlyList<PurchaseReturnLineStateRecord> LineStates,
+    IReadOnlyList<PurchaseReturnRecord> Returns,
+    long TotalReturnedQuantityMicros,
+    long TotalReturnedValuePaise);
+
+public sealed record PostPurchaseReturnResult(
+    PurchaseReturnRecord ReturnRecord,
+    bool AlreadyCommitted);
+
 public sealed record StockMovementRecord(
     string Id,
     string MovementType,
@@ -173,6 +229,7 @@ public sealed class PurchaseStore
             EnsureSchema(_db.Connection);
             _db.RecordMigration("002_purchases_draft_schema");
             _db.RecordMigration("003_purchases_confirmation_stock");
+            _db.RecordMigration("012_purchase_returns");
         }
     }
 
@@ -299,6 +356,73 @@ public sealed class PurchaseStore
             );
             CREATE INDEX IF NOT EXISTS ix_purchase_lines_purchase ON purchase_lines(purchase_id);
             CREATE INDEX IF NOT EXISTS ix_purchase_lines_product ON purchase_lines(product_id);
+
+            CREATE TABLE IF NOT EXISTS purchase_returns (
+              id                     TEXT PRIMARY KEY,
+              return_number          TEXT NOT NULL UNIQUE,
+              purchase_id            TEXT NOT NULL REFERENCES purchases(id),
+              supplier_id            TEXT NOT NULL REFERENCES suppliers(id),
+              idempotency_key        TEXT NOT NULL UNIQUE,
+              reason                 TEXT NOT NULL,
+              total_quantity_micros  INTEGER NOT NULL CHECK (total_quantity_micros > 0),
+              total_value_paise      INTEGER NOT NULL DEFAULT 0 CHECK (total_value_paise >= 0),
+              created_at             TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS ix_purchase_returns_purchase ON purchase_returns(purchase_id);
+            CREATE INDEX IF NOT EXISTS ix_purchase_returns_created ON purchase_returns(created_at);
+
+            CREATE TABLE IF NOT EXISTS purchase_return_lines (
+              id                 TEXT PRIMARY KEY,
+              return_id          TEXT NOT NULL REFERENCES purchase_returns(id) ON DELETE CASCADE,
+              line_index         INTEGER NOT NULL CHECK (line_index >= 0),
+              purchase_line_id   TEXT NOT NULL REFERENCES purchase_lines(id),
+              product_id         TEXT NOT NULL REFERENCES products(id),
+              product_name       TEXT NOT NULL,
+              sku                TEXT NOT NULL,
+              unit               TEXT NOT NULL,
+              quantity_micros    INTEGER NOT NULL CHECK (quantity_micros > 0),
+              unit_cost_paise    INTEGER NOT NULL CHECK (unit_cost_paise >= 0),
+              line_value_paise   INTEGER NOT NULL CHECK (line_value_paise >= 0),
+              batch_number       TEXT NOT NULL DEFAULT '',
+              expiry_date        TEXT NOT NULL DEFAULT '',
+              UNIQUE (return_id, line_index)
+            );
+            CREATE INDEX IF NOT EXISTS ix_purchase_return_lines_return ON purchase_return_lines(return_id);
+            CREATE INDEX IF NOT EXISTS ix_purchase_return_lines_purchase_line ON purchase_return_lines(purchase_line_id);
+
+            CREATE TRIGGER IF NOT EXISTS trg_purchase_returns_no_update
+            BEFORE UPDATE ON purchase_returns
+            BEGIN
+                SELECT RAISE(ABORT, 'PURCHASE_RETURN_UPDATE_PROHIBITED');
+            END;
+
+            CREATE TRIGGER IF NOT EXISTS trg_purchase_returns_no_delete
+            BEFORE DELETE ON purchase_returns
+            BEGIN
+                SELECT RAISE(ABORT, 'PURCHASE_RETURN_DELETE_PROHIBITED');
+            END;
+
+            CREATE TRIGGER IF NOT EXISTS trg_purchase_return_lines_no_update
+            BEFORE UPDATE ON purchase_return_lines
+            BEGIN
+                SELECT RAISE(ABORT, 'PURCHASE_RETURN_LINE_UPDATE_PROHIBITED');
+            END;
+
+            CREATE TRIGGER IF NOT EXISTS trg_purchase_return_lines_no_delete
+            BEFORE DELETE ON purchase_return_lines
+            BEGIN
+                SELECT RAISE(ABORT, 'PURCHASE_RETURN_LINE_DELETE_PROHIBITED');
+            END;
+
+            CREATE TRIGGER IF NOT EXISTS trg_purchase_returns_received_only
+            BEFORE INSERT ON purchase_returns
+            WHEN NOT EXISTS (
+                SELECT 1 FROM purchases
+                WHERE id = NEW.purchase_id AND status = 'received'
+            )
+            BEGIN
+                SELECT RAISE(ABORT, 'PURCHASE_RETURN_REQUIRES_RECEIVED_RECEIPT');
+            END;
             """;
         cmd.ExecuteNonQuery();
 
@@ -964,6 +1088,283 @@ public sealed class PurchaseStore
             AuthStore.StampStockMovementsByDocument(conn, tx, "purchase_receipt", receipt.Id, actor);
 
             return ReadReceipt(conn, tx, receiptId)!;
+        });
+    }
+
+    public PurchaseReturnContextRecord? GetPurchaseReturnContext(string receiptIdOrNumber)
+    {
+        if (string.IsNullOrWhiteSpace(receiptIdOrNumber)) return null;
+        var key = receiptIdOrNumber.Trim();
+        return _db.Read(conn => ReadPurchaseReturnContext(conn, null, key));
+    }
+
+    /// <summary>
+    /// Atomically posts a partial or full supplier return against a received purchase:
+    /// validates cumulative line limits, reverses the exact purchase lot, uses the
+    /// original unit cost snapshot, writes append-only ledger movements, and preserves
+    /// idempotency through the request key.
+    /// </summary>
+    public PostPurchaseReturnResult PostPurchaseReturn(
+        PostPurchaseReturnInput input,
+        AuthenticatedActor? actor = null)
+    {
+        ArgumentNullException.ThrowIfNull(input);
+
+        var idempotencyKey = input.IdempotencyKey?.Trim() ?? string.Empty;
+        if (string.IsNullOrEmpty(idempotencyKey))
+            throw new InvalidOperationException("INVALID_REQUEST_ID:Return request ID is required");
+
+        var receiptKey = input.ReceiptId?.Trim() ?? string.Empty;
+        if (string.IsNullOrEmpty(receiptKey))
+            throw new InvalidOperationException("RECEIPT_NOT_FOUND");
+
+        var reason = input.Reason?.Trim() ?? string.Empty;
+        if (string.IsNullOrEmpty(reason))
+            throw new InvalidOperationException("INVALID_REASON:Return reason is required");
+
+        if (input.Lines is null || input.Lines.Count == 0)
+            throw new InvalidOperationException("EMPTY_RETURN_LINES:Select at least one item to return");
+
+        var normalizedLines = new List<PurchaseReturnLineInput>(input.Lines.Count);
+        var quantitiesByLine = new Dictionary<string, long>(StringComparer.Ordinal);
+        for (var i = 0; i < input.Lines.Count; i++)
+        {
+            var line = input.Lines[i];
+            var lineId = line.PurchaseLineId?.Trim() ?? string.Empty;
+            if (string.IsNullOrEmpty(lineId))
+                throw new InvalidOperationException($"INVALID_LINE:Line {i + 1}: purchase line ID is required");
+            if (line.QuantityMicros <= 0)
+                throw new InvalidOperationException($"INVALID_QUANTITY:Line {i + 1}: return quantity must be greater than 0");
+            quantitiesByLine[lineId] = checked(quantitiesByLine.GetValueOrDefault(lineId) + line.QuantityMicros);
+        }
+        foreach (var pair in quantitiesByLine)
+        {
+            normalizedLines.Add(new PurchaseReturnLineInput(pair.Key, pair.Value));
+        }
+
+        return _db.Write((conn, tx) =>
+        {
+            var existing = ReadPurchaseReturnByIdempotencyKey(conn, tx, idempotencyKey);
+            if (existing is not null)
+            {
+                if (!string.Equals(existing.PurchaseId, receiptKey, StringComparison.Ordinal) &&
+                    !string.Equals(existing.ReceiptNumber, receiptKey, StringComparison.OrdinalIgnoreCase))
+                {
+                    throw new InvalidOperationException(
+                        "CONFLICT_REQUEST_ID:Return request ID was already used for a different purchase return.");
+                }
+                if (!MatchesPurchaseReturnPayload(existing, reason, normalizedLines))
+                {
+                    throw new InvalidOperationException(
+                        "CONFLICT_REQUEST_ID:Return request ID was already used with different return details.");
+                }
+                return new PostPurchaseReturnResult(existing, AlreadyCommitted: true);
+            }
+
+            var context = ReadPurchaseReturnContext(conn, tx, receiptKey)
+                ?? throw new InvalidOperationException("RECEIPT_NOT_FOUND");
+            if (!string.Equals(context.Receipt.Status, "received", StringComparison.Ordinal))
+                throw new InvalidOperationException(
+                    $"INVALID_STATUS:Purchase returns require a received receipt (current status: {context.Receipt.Status})");
+
+            var stateByLineId = context.LineStates.ToDictionary(s => s.Line.Id, StringComparer.Ordinal);
+            var runningReturned = context.LineStates.ToDictionary(
+                s => s.Line.Id,
+                s => s.ReturnedQtyMicros,
+                StringComparer.Ordinal);
+
+            var now = DateTimeOffset.UtcNow.ToString("O");
+            var returnId = "pret-" + Guid.NewGuid().ToString("N")[..12];
+            var returnNumber = NextPurchaseReturnNumber(conn, tx);
+
+            var pending = new List<(PurchaseLineRecord Line, long Qty)>(normalizedLines.Count);
+            long totalQuantity = 0;
+            long totalValue = 0;
+
+            foreach (var req in normalizedLines)
+            {
+                if (!stateByLineId.TryGetValue(req.PurchaseLineId, out var state))
+                {
+                    throw new InvalidOperationException(
+                        $"INVALID_LINE:Purchase line '{req.PurchaseLineId}' does not belong to receipt {context.Receipt.ReceiptNumber}");
+                }
+
+                var line = state.Line;
+                var remaining = checked(line.ReceivedQtyMicros - runningReturned[line.Id]);
+                if (req.QuantityMicros > remaining)
+                {
+                    throw new InvalidOperationException(
+                        $"OVER_RETURN:{line.ProductName}: return quantity {FormatQtyDecimal(req.QuantityMicros)} {line.Unit} exceeds remaining returnable {FormatQtyDecimal(remaining)} {line.Unit}.");
+                }
+
+                var onHand = ReadBalance(conn, tx, line.ProductId, line.BatchNumber, line.ExpiryDate)
+                    ?.QuantityMicros ?? 0L;
+                if (onHand < req.QuantityMicros)
+                {
+                    throw new InvalidOperationException(
+                        $"INSUFFICIENT_STOCK:{line.ProductName}: requested return {FormatQtyDecimal(req.QuantityMicros)} {line.Unit} exceeds on-hand lot quantity {FormatQtyDecimal(onHand)} {line.Unit}.");
+                }
+
+                var lineValue = RoundDivHalfAwayFromZero(
+                    (BigInteger)req.QuantityMicros * line.UnitCostPaise,
+                    QtyMicrosPerUnit);
+                pending.Add((line, req.QuantityMicros));
+                runningReturned[line.Id] = checked(runningReturned[line.Id] + req.QuantityMicros);
+                totalQuantity = checked(totalQuantity + req.QuantityMicros);
+                totalValue = checked(totalValue + lineValue);
+            }
+
+            using (var ins = conn.CreateCommand())
+            {
+                ins.Transaction = tx;
+                ins.CommandText =
+                    """
+                    INSERT INTO purchase_returns (
+                      id, return_number, purchase_id, supplier_id, idempotency_key,
+                      reason, total_quantity_micros, total_value_paise, created_at
+                    ) VALUES (
+                      $id, $number, $purchaseId, $supplierId, $idem,
+                      $reason, $qty, $value, $created
+                    );
+                    """;
+                ins.Parameters.AddWithValue("$id", returnId);
+                ins.Parameters.AddWithValue("$number", returnNumber);
+                ins.Parameters.AddWithValue("$purchaseId", context.Receipt.Id);
+                ins.Parameters.AddWithValue("$supplierId", context.Receipt.SupplierId);
+                ins.Parameters.AddWithValue("$idem", idempotencyKey);
+                ins.Parameters.AddWithValue("$reason", reason);
+                ins.Parameters.AddWithValue("$qty", totalQuantity);
+                ins.Parameters.AddWithValue("$value", totalValue);
+                ins.Parameters.AddWithValue("$created", now);
+                ins.ExecuteNonQuery();
+            }
+
+            var lineRecords = new List<PurchaseReturnLineRecord>(pending.Count);
+            var movementIds = new List<string>(pending.Count);
+            for (var i = 0; i < pending.Count; i++)
+            {
+                var line = pending[i].Line;
+                var qty = pending[i].Qty;
+                var lineValue = RoundDivHalfAwayFromZero(
+                    (BigInteger)qty * line.UnitCostPaise,
+                    QtyMicrosPerUnit);
+                var returnLineId = $"{returnId}-line-{i + 1}";
+
+                using (var insLine = conn.CreateCommand())
+                {
+                    insLine.Transaction = tx;
+                    insLine.CommandText =
+                        """
+                        INSERT INTO purchase_return_lines (
+                          id, return_id, line_index, purchase_line_id, product_id,
+                          product_name, sku, unit, quantity_micros, unit_cost_paise,
+                          line_value_paise, batch_number, expiry_date
+                        ) VALUES (
+                          $id, $returnId, $index, $purchaseLineId, $productId,
+                          $productName, $sku, $unit, $qty, $unitCost,
+                          $value, $batch, $expiry
+                        );
+                        """;
+                    insLine.Parameters.AddWithValue("$id", returnLineId);
+                    insLine.Parameters.AddWithValue("$returnId", returnId);
+                    insLine.Parameters.AddWithValue("$index", i);
+                    insLine.Parameters.AddWithValue("$purchaseLineId", line.Id);
+                    insLine.Parameters.AddWithValue("$productId", line.ProductId);
+                    insLine.Parameters.AddWithValue("$productName", line.ProductName);
+                    insLine.Parameters.AddWithValue("$sku", line.Sku);
+                    insLine.Parameters.AddWithValue("$unit", line.Unit);
+                    insLine.Parameters.AddWithValue("$qty", qty);
+                    insLine.Parameters.AddWithValue("$unitCost", line.UnitCostPaise);
+                    insLine.Parameters.AddWithValue("$value", lineValue);
+                    insLine.Parameters.AddWithValue("$batch", line.BatchNumber);
+                    insLine.Parameters.AddWithValue("$expiry", line.ExpiryDate);
+                    insLine.ExecuteNonQuery();
+                }
+
+                var movementId = "mov-" + Guid.NewGuid().ToString("N")[..12];
+                using (var insMov = conn.CreateCommand())
+                {
+                    insMov.Transaction = tx;
+                    insMov.CommandText =
+                        """
+                        INSERT INTO stock_movements (
+                          id, movement_type, product_id, product_name, sku, unit,
+                          signed_qty_micros, batch_number, expiry_date,
+                          unit_cost_paise, total_value_paise,
+                          source_type, source_document_id, source_line_id,
+                          reason, created_at
+                        ) VALUES (
+                          $id, 'purchase-return', $productId, $productName, $sku, $unit,
+                          $qty, $batch, $expiry,
+                          $unitCost, $value,
+                          'purchase_return', $documentId, $lineId,
+                          $reason, $created
+                        );
+                        """;
+                    insMov.Parameters.AddWithValue("$id", movementId);
+                    insMov.Parameters.AddWithValue("$productId", line.ProductId);
+                    insMov.Parameters.AddWithValue("$productName", line.ProductName);
+                    insMov.Parameters.AddWithValue("$sku", line.Sku);
+                    insMov.Parameters.AddWithValue("$unit", line.Unit);
+                    insMov.Parameters.AddWithValue("$qty", -qty);
+                    insMov.Parameters.AddWithValue("$batch", line.BatchNumber);
+                    insMov.Parameters.AddWithValue("$expiry", line.ExpiryDate);
+                    insMov.Parameters.AddWithValue("$unitCost", line.UnitCostPaise);
+                    insMov.Parameters.AddWithValue("$value", -lineValue);
+                    insMov.Parameters.AddWithValue("$documentId", returnId);
+                    insMov.Parameters.AddWithValue("$lineId", returnLineId);
+                    insMov.Parameters.AddWithValue("$reason", reason);
+                    insMov.Parameters.AddWithValue("$created", now);
+                    insMov.ExecuteNonQuery();
+                }
+
+                var balance = ReadBalance(conn, tx, line.ProductId, line.BatchNumber, line.ExpiryDate)!;
+                var newQty = checked(balance.QuantityMicros - qty);
+                using (var upd = conn.CreateCommand())
+                {
+                    upd.Transaction = tx;
+                    upd.CommandText =
+                        """
+                        UPDATE stock_balances
+                        SET quantity_micros = $qty, updated_at = $now
+                        WHERE product_id = $productId
+                          AND batch_number = $batch
+                          AND expiry_date = $expiry
+                          AND quantity_micros = $oldQty;
+                        """;
+                    upd.Parameters.AddWithValue("$qty", newQty);
+                    upd.Parameters.AddWithValue("$now", now);
+                    upd.Parameters.AddWithValue("$productId", line.ProductId);
+                    upd.Parameters.AddWithValue("$batch", line.BatchNumber);
+                    upd.Parameters.AddWithValue("$expiry", line.ExpiryDate);
+                    upd.Parameters.AddWithValue("$oldQty", balance.QuantityMicros);
+                    if (upd.ExecuteNonQuery() != 1)
+                        throw new InvalidOperationException(
+                            $"INSUFFICIENT_STOCK:Concurrent stock update changed lot for {line.ProductName}");
+                }
+
+                movementIds.Add(movementId);
+                lineRecords.Add(new PurchaseReturnLineRecord(
+                    returnLineId,
+                    i,
+                    line.Id,
+                    line.ProductId,
+                    line.ProductName,
+                    line.Sku,
+                    line.Unit,
+                    qty,
+                    line.UnitCostPaise,
+                    lineValue,
+                    line.BatchNumber,
+                    line.ExpiryDate));
+            }
+
+            AuthStore.StampRowAttribution(conn, tx, "purchase_returns", returnId, actor);
+            foreach (var movementId in movementIds)
+                AuthStore.StampRowAttribution(conn, tx, "stock_movements", movementId, actor);
+
+            var committed = ReadPurchaseReturnById(conn, tx, returnId)!;
+            return new PostPurchaseReturnResult(committed, AlreadyCommitted: false);
         });
     }
 
@@ -2037,6 +2438,15 @@ public sealed class PurchaseStore
         return (subtotalPaise, discountPaise, taxTotalPaise, grandTotalPaise, lineResults);
     }
 
+    private static string NextPurchaseReturnNumber(SqliteConnection conn, SqliteTransaction tx)
+    {
+        using var get = conn.CreateCommand();
+        get.Transaction = tx;
+        get.CommandText = "SELECT COUNT(*) FROM purchase_returns;";
+        var count = Convert.ToInt64(get.ExecuteScalar(), CultureInfo.InvariantCulture);
+        return $"PR-{count + 1:D4}";
+    }
+
     private static string NextReceiptNumber(SqliteConnection conn, SqliteTransaction tx)
     {
         using var get = conn.CreateCommand();
@@ -2055,6 +2465,198 @@ public sealed class PurchaseStore
         set.ExecuteNonQuery();
 
         return $"GRN-{next:D4}";
+    }
+
+    private static PurchaseReturnContextRecord? ReadPurchaseReturnContext(
+        SqliteConnection conn,
+        SqliteTransaction? tx,
+        string receiptIdOrNumber)
+    {
+        using var receiptCmd = conn.CreateCommand();
+        if (tx is not null) receiptCmd.Transaction = tx;
+        receiptCmd.CommandText =
+            """
+            SELECT id FROM purchases
+            WHERE id = $key OR receipt_number = $key
+            LIMIT 1;
+            """;
+        receiptCmd.Parameters.AddWithValue("$key", receiptIdOrNumber);
+        var receiptId = receiptCmd.ExecuteScalar() as string;
+        if (receiptId is null) return null;
+
+        var receipt = ReadReceipt(conn, tx, receiptId);
+        if (receipt is null) return null;
+
+        var returnedByLine = new Dictionary<string, long>(StringComparer.Ordinal);
+        using (var sumCmd = conn.CreateCommand())
+        {
+            if (tx is not null) sumCmd.Transaction = tx;
+            sumCmd.CommandText =
+                """
+                SELECT prl.purchase_line_id, SUM(prl.quantity_micros)
+                FROM purchase_return_lines prl
+                JOIN purchase_returns pr ON pr.id = prl.return_id
+                WHERE pr.purchase_id = $purchaseId
+                GROUP BY prl.purchase_line_id;
+                """;
+            sumCmd.Parameters.AddWithValue("$purchaseId", receipt.Id);
+            using var r = sumCmd.ExecuteReader();
+            while (r.Read())
+                returnedByLine[r.GetString(0)] = r.GetInt64(1);
+        }
+
+        var lineStates = new List<PurchaseReturnLineStateRecord>(receipt.Items.Count);
+        foreach (var line in receipt.Items)
+        {
+            var returned = returnedByLine.GetValueOrDefault(line.Id);
+            var onHand = ReadBalance(conn, tx!, line.ProductId, line.BatchNumber, line.ExpiryDate)?.QuantityMicros ?? 0L;
+            var returnable = Math.Max(0L, line.ReceivedQtyMicros - returned);
+            returnable = Math.Min(returnable, Math.Max(0L, onHand));
+            lineStates.Add(new PurchaseReturnLineStateRecord(line, returned, onHand, returnable));
+        }
+
+        var returns = new List<PurchaseReturnRecord>();
+        using (var returnCmd = conn.CreateCommand())
+        {
+            if (tx is not null) returnCmd.Transaction = tx;
+            returnCmd.CommandText =
+                "SELECT id FROM purchase_returns WHERE purchase_id = $purchaseId ORDER BY created_at DESC, rowid DESC;";
+            returnCmd.Parameters.AddWithValue("$purchaseId", receipt.Id);
+            var ids = new List<string>();
+            using (var r = returnCmd.ExecuteReader())
+            {
+                while (r.Read()) ids.Add(r.GetString(0));
+            }
+            foreach (var id in ids)
+            {
+                var record = ReadPurchaseReturnById(conn, tx, id);
+                if (record is not null) returns.Add(record);
+            }
+        }
+
+        var totalReturnedQty = returns.Sum(r => r.TotalQuantityMicros);
+        var totalReturnedValue = returns.Sum(r => r.TotalValuePaise);
+        return new PurchaseReturnContextRecord(
+            receipt,
+            lineStates,
+            returns,
+            totalReturnedQty,
+            totalReturnedValue);
+    }
+
+    private static PurchaseReturnRecord? ReadPurchaseReturnByIdempotencyKey(
+        SqliteConnection conn,
+        SqliteTransaction tx,
+        string idempotencyKey)
+    {
+        using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = "SELECT id FROM purchase_returns WHERE idempotency_key = $key LIMIT 1;";
+        cmd.Parameters.AddWithValue("$key", idempotencyKey);
+        var id = cmd.ExecuteScalar() as string;
+        return id is null ? null : ReadPurchaseReturnById(conn, tx, id);
+    }
+
+    private static PurchaseReturnRecord? ReadPurchaseReturnById(
+        SqliteConnection conn,
+        SqliteTransaction? tx,
+        string returnId)
+    {
+        using var cmd = conn.CreateCommand();
+        if (tx is not null) cmd.Transaction = tx;
+        cmd.CommandText =
+            """
+            SELECT
+              pr.id, pr.return_number, pr.purchase_id, p.receipt_number,
+              pr.supplier_id, s.name, pr.idempotency_key, pr.reason,
+              pr.total_quantity_micros, pr.total_value_paise, pr.created_at
+            FROM purchase_returns pr
+            JOIN purchases p ON p.id = pr.purchase_id
+            JOIN suppliers s ON s.id = pr.supplier_id
+            WHERE pr.id = $id
+            LIMIT 1;
+            """;
+        cmd.Parameters.AddWithValue("$id", returnId);
+        using var r = cmd.ExecuteReader();
+        if (!r.Read()) return null;
+
+        var id = r.GetString(0);
+        var number = r.GetString(1);
+        var purchaseId = r.GetString(2);
+        var receiptNumber = r.GetString(3);
+        var supplierId = r.GetString(4);
+        var supplierName = r.GetString(5);
+        var idem = r.GetString(6);
+        var reason = r.GetString(7);
+        var totalQty = r.GetInt64(8);
+        var totalValue = r.GetInt64(9);
+        var created = r.GetString(10);
+        r.Close();
+
+        var lines = new List<PurchaseReturnLineRecord>();
+        using var lineCmd = conn.CreateCommand();
+        if (tx is not null) lineCmd.Transaction = tx;
+        lineCmd.CommandText =
+            """
+            SELECT id, line_index, purchase_line_id, product_id, product_name, sku, unit,
+                   quantity_micros, unit_cost_paise, line_value_paise, batch_number, expiry_date
+            FROM purchase_return_lines
+            WHERE return_id = $returnId
+            ORDER BY line_index ASC;
+            """;
+        lineCmd.Parameters.AddWithValue("$returnId", id);
+        using var lr = lineCmd.ExecuteReader();
+        while (lr.Read())
+        {
+            lines.Add(new PurchaseReturnLineRecord(
+                lr.GetString(0), lr.GetInt32(1), lr.GetString(2), lr.GetString(3),
+                lr.GetString(4), lr.GetString(5), lr.GetString(6), lr.GetInt64(7),
+                lr.GetInt64(8), lr.GetInt64(9), lr.GetString(10), lr.GetString(11)));
+        }
+        lr.Close();
+
+        var movementIds = new List<string>();
+        using var movementCmd = conn.CreateCommand();
+        if (tx is not null) movementCmd.Transaction = tx;
+        movementCmd.CommandText =
+            """
+            SELECT id FROM stock_movements
+            WHERE source_type = 'purchase_return' AND source_document_id = $returnId
+            ORDER BY created_at ASC, rowid ASC;
+            """;
+        movementCmd.Parameters.AddWithValue("$returnId", id);
+        using var mr = movementCmd.ExecuteReader();
+        while (mr.Read()) movementIds.Add(mr.GetString(0));
+
+        return new PurchaseReturnRecord(
+            id, number, purchaseId, receiptNumber, supplierId, supplierName,
+            idem, reason, totalQty, totalValue, created, lines, movementIds);
+    }
+
+    private static bool MatchesPurchaseReturnPayload(
+        PurchaseReturnRecord existing,
+        string reason,
+        IReadOnlyList<PurchaseReturnLineInput> lines)
+    {
+        if (!string.Equals(existing.Reason, reason, StringComparison.Ordinal) ||
+            existing.Lines.Count != lines.Count)
+        {
+            return false;
+        }
+
+        var quantities = lines
+            .GroupBy(l => l.PurchaseLineId, StringComparer.Ordinal)
+            .ToDictionary(g => g.Key, g => g.Sum(l => l.QuantityMicros), StringComparer.Ordinal);
+        if (quantities.Count != existing.Lines.Count)
+            return false;
+
+        foreach (var line in existing.Lines)
+        {
+            if (!quantities.TryGetValue(line.PurchaseLineId, out var quantity) ||
+                quantity != line.QuantityMicros)
+                return false;
+        }
+        return true;
     }
 
     private static PurchaseReceiptRecord? ReadReceipt(

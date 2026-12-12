@@ -60,6 +60,19 @@ public static class AuthBridgeMapper
         "reports.read_all",
     ];
 
+    private static readonly string[] DashboardReadPermissions =
+    [
+        .. OrdersReadPermissions,
+        .. InventoryReadPermissions,
+        .. ProductReadPermissions,
+        "users.manage",
+        "audit.read",
+    ];
+
+    private static readonly string[] ReportsAllPermissions = ["reports.read_all"];
+    private static readonly string[] ReportsStockPermissions = ["reports.read_stock", "reports.read_all"];
+    private static readonly string[] ReportsOwnPermissions = ["reports.read_own", "reports.read_all"];
+
     public static void AuthorizeOperation(
         AuthSessionManager sessions,
         AuthenticatedActor actor,
@@ -84,6 +97,7 @@ public static class AuthBridgeMapper
             case "supplier.list":
             case "purchase.list":
             case "purchase.get":
+            case "purchase.getReturnContext":
                 sessions.EnsureAnyPermission(actor, PurchaseReadPermissions, "purchase", operation, operation);
                 break;
 
@@ -91,6 +105,7 @@ public static class AuthBridgeMapper
             case "purchase.saveDraft":
             case "purchase.cancelDraft":
             case "purchase.confirm":
+            case "purchase.postReturn":
                 sessions.EnsurePermission(actor, "purchases.write", "purchase", operation, operation);
                 break;
 
@@ -163,10 +178,46 @@ public static class AuthBridgeMapper
                 sessions.EnsurePermission(actor, "device.configure", "terminal", operation, operation);
                 break;
 
+            case "dashboard.get":
+                sessions.EnsureAnyPermission(actor, DashboardReadPermissions, "dashboard", operation, operation);
+                break;
+
             default:
                 sessions.RecordPermissionDenied(actor, "unknown_operation", "system", operation, operation);
                 throw new InvalidOperationException($"FORBIDDEN_PERMISSION:Operation '{operation}' is not permitted.");
         }
+    }
+
+    public static ReportsScope AuthorizeReports(
+        AuthSessionManager sessions,
+        AuthenticatedActor actor,
+        string reportType)
+    {
+        ArgumentNullException.ThrowIfNull(sessions);
+        ArgumentNullException.ThrowIfNull(actor);
+
+        var type = (reportType ?? string.Empty).Trim().ToLowerInvariant();
+        var required = type switch
+        {
+            "stock" or "expiry" => ReportsStockPermissions,
+            "sales" or "shifts" or "returns" or "discounts" => ReportsOwnPermissions,
+            "purchases" => ReportsAllPermissions,
+            _ => null,
+        };
+
+        if (required is null)
+        {
+            sessions.RecordPermissionDenied(actor, "reports.read_all", "reports", type, "reports.get");
+            throw new InvalidOperationException($"INVALID_REPORT_TYPE:Unknown report type '{type}'.");
+        }
+
+        sessions.EnsureAnyPermission(actor, required, "reports", type, "reports.get");
+
+        return new ReportsScope(
+            actor.Permissions.Contains("reports.read_all", StringComparer.Ordinal),
+            actor.Permissions.Contains("reports.read_stock", StringComparer.Ordinal),
+            actor.Permissions.Contains("reports.read_own", StringComparer.Ordinal),
+            actor.UserId);
     }
 
     public static BootstrapOwnerInput ParseBootstrapOwnerInput(JsonElement el) =>

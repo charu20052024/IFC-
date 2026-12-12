@@ -139,6 +139,7 @@ internal static class DesktopBridgeMessageRouting
             type.StartsWith("supplier.", StringComparison.Ordinal) ||
             type.StartsWith("inventory.", StringComparison.Ordinal) ||
             type.StartsWith("pos.", StringComparison.Ordinal) ||
+            type.StartsWith("dashboard.", StringComparison.Ordinal) ||
             (mode == DesktopOperatingMode.Remote && type.StartsWith("terminal.", StringComparison.Ordinal)))
         {
             return DesktopBridgeMessageRoute.SelectedRouter;

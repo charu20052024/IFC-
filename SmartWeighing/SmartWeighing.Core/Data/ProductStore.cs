@@ -484,6 +484,47 @@ public sealed class ProductStore : IDisposable
         });
     }
 
+    /// <summary>
+    /// Counts products at or below their configured minimum alert using the same
+    /// sellable-stock rule as the catalogue UI. Products without a minimum alert
+    /// are ignored rather than assigned an invented threshold.
+    /// </summary>
+    public (int LowStockCount, int TrackedCount) CountLowStock()
+    {
+        var lowStockCount = 0;
+        var trackedCount = 0;
+
+        foreach (var product in List())
+        {
+            var minimum = ReadNullableDecimal(product["minStockAlert"]);
+            if (minimum is null)
+                continue;
+
+            trackedCount++;
+            var sellable = ReadNullableDecimal(product["sellableStock"])
+                ?? ReadNullableDecimal(product["currentStock"])
+                ?? 0m;
+            if (sellable <= minimum.Value)
+                lowStockCount++;
+        }
+
+        return (lowStockCount, trackedCount);
+    }
+
+    private static decimal? ReadNullableDecimal(JsonNode? node)
+    {
+        if (node is not JsonValue value)
+            return null;
+
+        if (value.TryGetValue<decimal>(out var decimalValue))
+            return decimalValue;
+        if (value.TryGetValue<double>(out var doubleValue) && double.IsFinite(doubleValue))
+            return (decimal)doubleValue;
+        if (value.TryGetValue<long>(out var longValue))
+            return longValue;
+        return null;
+    }
+
     public JsonObject? Get(string id)
     {
         return _db.Read(conn =>

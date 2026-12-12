@@ -147,7 +147,7 @@ public sealed class CoreFoundationTests : IDisposable
                 cmd.CommandText = "SELECT COUNT(*) FROM schema_migrations;";
                 return Convert.ToInt64(cmd.ExecuteScalar(), CultureInfo.InvariantCulture);
             });
-            AssertEqual(11L, migrations, "Migrations 001-011 must remain recorded");
+            AssertEqual(12L, migrations, "Migrations 001-012 must remain recorded");
 
             var stock = ctx3.Products.Get(productId)?["currentStock"]?.GetValue<decimal>() ?? -1m;
             AssertEqual(8m, stock, "Stock balance must be preserved across re-initializations");

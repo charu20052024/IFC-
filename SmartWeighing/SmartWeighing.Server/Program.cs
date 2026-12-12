@@ -76,6 +76,8 @@ public static class Program
         app.MapPurchaseEndpoints();
         app.MapInventoryEndpoints();
         app.MapPosEndpoints();
+        app.MapDashboardEndpoints();
+        app.MapReportsEndpoints();
 
         return app;
     }

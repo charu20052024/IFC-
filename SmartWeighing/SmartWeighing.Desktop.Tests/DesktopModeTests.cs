@@ -269,12 +269,65 @@ public sealed class DesktopModeTests : IDisposable
             "Business-data messages use the mode-selected router.");
         AssertEqual(
             DesktopBridgeMessageRoute.SelectedRouter,
+            DesktopBridgeMessageRouting.Classify("product.list", DesktopOperatingMode.Local),
+            "Local product messages still use the local router.");
+        AssertEqual(
+            DesktopBridgeMessageRoute.SelectedRouter,
             DesktopBridgeMessageRouting.Classify("terminal.list", DesktopOperatingMode.Remote),
             "Terminal management messages use the mode-selected router.");
         AssertEqual(
             DesktopBridgeMessageRoute.Unsupported,
             DesktopBridgeMessageRouting.Classify("terminal.list", DesktopOperatingMode.Local),
             "Local mode does not change its existing terminal command contract.");
+        AssertEqual(
+            DesktopBridgeMessageRoute.Unsupported,
+            DesktopBridgeMessageRouting.Classify("unknown.message", DesktopOperatingMode.Local),
+            "Unsupported messages remain unsupported in local mode.");
+        AssertEqual(
+            DesktopBridgeMessageRoute.Unsupported,
+            DesktopBridgeMessageRouting.Classify("unknown.message", DesktopOperatingMode.Remote),
+            "Unsupported messages remain unsupported in remote mode.");
+    }
+
+    public void BridgeRouting_DashboardUsesSelectedRouterInLocalAndRemoteModes()
+    {
+        AssertEqual(
+            DesktopBridgeMessageRoute.SelectedRouter,
+            DesktopBridgeMessageRouting.Classify("dashboard.get", DesktopOperatingMode.Local),
+            "Dashboard messages use the local desktop router.");
+        AssertEqual(
+            DesktopBridgeMessageRoute.SelectedRouter,
+            DesktopBridgeMessageRouting.Classify("dashboard.get", DesktopOperatingMode.Remote),
+            "Dashboard messages use the remote router.");
+    }
+
+    public void DashboardPermissionMapping_AllowsReadPermissionUnionAndRejectsUnknownPermission()
+    {
+        using var db = new SqliteDatabase(Path.Combine(_tempDir, "dashboard-permission.db"));
+        var sessions = new AuthSessionManager(new AuthStore(db));
+        var owner = sessions.BootstrapOwnerAndCreateSession(
+            new BootstrapOwnerInput("dashboard_owner", "Dashboard Owner", "DashboardOwner!123"));
+
+        foreach (var permission in new[] { "pos.sell", "reports.read_stock", "audit.read", "users.manage" })
+        {
+            var actor = new AuthenticatedActor(
+                owner.Actor.UserId,
+                owner.Actor.Username,
+                owner.Actor.DisplayName,
+                ["cashier"],
+                [permission]);
+            AuthBridgeMapper.AuthorizeOperation(sessions, actor, "dashboard.get");
+        }
+
+        var deniedActor = new AuthenticatedActor(
+            owner.Actor.UserId,
+            owner.Actor.Username,
+            owner.Actor.DisplayName,
+            [],
+            ["pos.discount_override"]);
+        AssertThrows<InvalidOperationException>(
+            () => AuthBridgeMapper.AuthorizeOperation(sessions, deniedActor, "dashboard.get"),
+            "FORBIDDEN_PERMISSION:");
     }
 
     public void RemoteMode_LogoutClearsSessionAndShutdownDisposesRemoteClient()

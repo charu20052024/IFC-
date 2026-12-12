@@ -50,6 +50,8 @@ public sealed class LocalPurchaseApiServer : IDisposable
     private readonly Func<AuthStore> _getAuth;
     private readonly Func<AuthSessionManager> _getSessions;
     private readonly Func<SaleStore>? _getSales;
+    private readonly Func<DashboardStore>? _getDashboard;
+    private readonly Func<ReportsStore>? _getReports;
     private readonly HashSet<string> _allowedOrigins;
     private readonly object _lifecycleLock = new();
 
@@ -65,13 +67,17 @@ public sealed class LocalPurchaseApiServer : IDisposable
         Func<AuthSessionManager> getSessions,
         int port = DefaultPort,
         IEnumerable<string>? allowedOrigins = null,
-        Func<SaleStore>? getSales = null)
+        Func<SaleStore>? getSales = null,
+        Func<DashboardStore>? getDashboard = null,
+        Func<ReportsStore>? getReports = null)
     {
         _listProducts = listProducts ?? throw new ArgumentNullException(nameof(listProducts));
         _getPurchases = getPurchases ?? throw new ArgumentNullException(nameof(getPurchases));
         _getAuth = getAuth ?? throw new ArgumentNullException(nameof(getAuth));
         _getSessions = getSessions ?? throw new ArgumentNullException(nameof(getSessions));
         _getSales = getSales;
+        _getDashboard = getDashboard;
+        _getReports = getReports;
 
         if (port is <= 0 or > 65535)
             throw new ArgumentOutOfRangeException(nameof(port), "Port must be between 1 and 65535.");
@@ -260,6 +266,27 @@ public sealed class LocalPurchaseApiServer : IDisposable
                 authRequired = true,
                 needsBootstrap = _getAuth().NeedsOwnerBootstrap(),
             }, headers);
+        }
+
+        if (path == "/api/dashboard")
+        {
+            if (method != "GET") return MethodNotAllowed(headers);
+            var (dashboardActor, _) = RequireAuthenticatedActor(authorizationHeader, method, path);
+            AuthBridgeMapper.AuthorizeOperation(_getSessions(), dashboardActor, "dashboard.get");
+            var dashboard = _getDashboard
+                ?? throw new InvalidOperationException("DASHBOARD_UNAVAILABLE:Dashboard data is not available in this host.");
+            return JsonOk(200, DashboardBridgeDispatcher.ToDto(dashboard().GetSummary()), headers);
+        }
+
+        if (path == "/api/reports")
+        {
+            if (method != "GET") return MethodNotAllowed(headers);
+            var (reportsActor, _) = RequireAuthenticatedActor(authorizationHeader, method, path);
+            var reportQuery = ReportsBridgeDispatcher.ParseQuery(query);
+            var scope = AuthBridgeMapper.AuthorizeReports(_getSessions(), reportsActor, reportQuery.Type);
+            var reports = _getReports
+                ?? throw new InvalidOperationException("REPORTS_UNAVAILABLE:Report data is not available in this host.");
+            return JsonOk(200, ReportsBridgeDispatcher.ToDto(reports().GetReport(reportQuery, scope)), headers);
         }
 
         if (path == "/api/auth/status")
@@ -546,10 +573,53 @@ public sealed class LocalPurchaseApiServer : IDisposable
             return JsonOk(200, new { receipt = PurchaseBridgeMapper.ToReceiptDto(saved) }, headers);
         }
 
+        if (path == "/api/purchases/returns")
+        {
+            if (method != "POST") return MethodNotAllowed(headers);
+            AuthBridgeMapper.AuthorizeOperation(sessions, actor, "purchase.postReturn");
+            var root = ParseJsonObject(body);
+            var inputEl = root.TryGetProperty("purchaseReturn", out var nested) &&
+                           nested.ValueKind == JsonValueKind.Object
+                ? nested
+                : root;
+            var input = PurchaseBridgeMapper.ParsePostPurchaseReturnInput(inputEl);
+            var purchases = _getPurchases();
+            var result = purchases.PostPurchaseReturn(input, actor);
+            sessions.RecordSensitiveOperationSuccess(actor, "purchase.postReturn", "purchase_return", result.ReturnRecord.Id);
+            var freshContext = purchases.GetPurchaseReturnContext(result.ReturnRecord.PurchaseId)!;
+            return JsonOk(
+                result.AlreadyCommitted ? 200 : 201,
+                new
+                {
+                    result = new
+                    {
+                        returnRecord = PurchaseBridgeMapper.ToPurchaseReturnDto(result.ReturnRecord),
+                        alreadyCommitted = result.AlreadyCommitted,
+                        context = PurchaseBridgeMapper.ToPurchaseReturnContextDto(freshContext),
+                    },
+                },
+                headers);
+        }
+
         const string purchasePrefix = "/api/purchases/";
         if (path.StartsWith(purchasePrefix, StringComparison.Ordinal))
         {
             var rest = path[purchasePrefix.Length..];
+            if (rest.EndsWith("/return-context", StringComparison.Ordinal))
+            {
+                var contextId = Uri.UnescapeDataString(rest[..^"/return-context".Length]);
+                if (string.IsNullOrWhiteSpace(contextId) || contextId.Contains('/'))
+                    return JsonError(404, "RECEIPT_NOT_FOUND", headers);
+                if (method != "GET") return MethodNotAllowed(headers);
+                AuthBridgeMapper.AuthorizeOperation(sessions, actor, "purchase.getReturnContext");
+                var context = _getPurchases().GetPurchaseReturnContext(contextId);
+                if (context is null)
+                    return JsonError(404, "RECEIPT_NOT_FOUND", headers);
+                return JsonOk(200, new
+                {
+                    context = PurchaseBridgeMapper.ToPurchaseReturnContextDto(context),
+                }, headers);
+            }
             if (rest.EndsWith("/confirm", StringComparison.Ordinal))
             {
                 var confirmId = Uri.UnescapeDataString(rest[..^"/confirm".Length]);

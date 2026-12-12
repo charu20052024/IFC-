@@ -1,6 +1,6 @@
 # Project Progress
 
-**Last Updated:** 2026-12-11<br>
+**Last Updated:** 2026-12-12<br>
 **Repository Root:** `IFC-` (confirmed project root; no nested `weighpos/` directory)  
 **Blueprint Source of Truth:** [Growth_Enzyme_Weighing_Scale_Product_Blueprint.md](./Growth_Enzyme_Weighing_Scale_Product_Blueprint.md)
 
@@ -1411,4 +1411,113 @@
   - The SQLite native package warning should be remediated and retested before production release.
   - Live personal/customer/sales details were not inspected or exported.
 - **Live database unchanged:** This Phase D session used read-only SQLite connections and read-only process/package/file checks. It did not execute migration SQL, create or alter triggers, insert/update/delete records, or replace the live database. The live database file length and timestamp remained unchanged.
-6m 25s·119 tk/s
+
+---
+
+## 51. Dashboard Live Metrics Vertical Slice (`2026-12-11`)
+
+- **Scope:** Replaced the static Dashboard placeholders with real SQLite-backed metrics. No reports, settings, migrations, schema changes, hardware, or deployment work was started.
+- **Backend aggregation (`SmartWeighing.Core/Data/DashboardStore.cs`, new):**
+  - Sales Today: completed sales `grand_total_paise` for the business date minus returns `total_refund_paise`, exposed as gross/refunds/net; net is floored at zero.
+  - Items Sold: completed `sale_lines.quantity_micros` minus `return_lines.quantity_micros`; net is floored at zero.
+  - Low Stock: delegates to the catalogue low-stock rule (`minStockAlert` present and `sellableStock ?? currentStock <= minimum`); no invented threshold.
+  - Gross Margin: net revenue minus historical cost from `stock_movements` (`unit_cost_paise`, `total_value_paise`), with return cost reversed proportionally against the original sale-line lot allocations. If cost snapshots or quantities are incomplete, returns `available=false` with a clear reason instead of substituting current purchase cost.
+  - Recent Activity: latest sales, returns, received purchases, and grouped wastage/adjustments, capped at 8 and ordered by timestamp. No customer names or PII are exposed.
+- **Low-stock helper (`ProductStore.CountLowStock`):** Returns `(LowStockCount, TrackedCount)` using the same rule as `ProductTable.tsx`; products without a minimum alert are ignored.
+- **Bridges and APIs:**
+  - Added `dashboard.get` permission mapping using the union of orders, inventory, and product read permissions plus `users.manage` / `audit.read`.
+  - Added `DashboardBridgeDispatcher` DTO mapping with integer paise/micros.
+  - Wired `dashboard.get` through `DesktopBridgeRouter`, `LocalPurchaseApiServer` (`GET /api/dashboard`), `RemoteBridgeRouter`, and server `GET /api/dashboard`.
+  - `InitializedDatabaseContext` now constructs and exposes `DashboardStore`; `MainWindow` passes it to the local bridge and loopback API.
+- **Frontend:**
+  - Added `shell/services/dashboardService.ts` with desktop WebView2, loopback HTTP, and desktop-unavailable modes; normalizes integer values and activity arrays.
+  - Replaced `DashboardPage.tsx` placeholders with real metrics, loading/error/retry states, recent activity rendering, empty state with POS CTA, and permission-aware quick actions.
+  - Added dashboard activity/error styling in `dashboard.css`.
+- **Tests added:**
+  - `SmartWeighing.Desktop.Tests/DashboardStoreTests.cs`: sale/return/low-stock/margin/activity aggregation and empty-date behavior.
+  - `SmartWeighing.Desktop.Tests/LocalPurchaseApiTests.cs`: authenticated `GET /api/dashboard` shape and missing-bearer rejection.
+  - `smartweighing-ui/src/shell/services/dashboardService.test.ts`: normalization, WebView2 dispatch, loopback HTTP, and unavailable-host handling.
+- **Verification Results:**
+  - `dotnet build SmartWeighing.Desktop.Tests.csproj`: **PASSED**, `0 errors` (`NU1903` SQLitePCLRaw vulnerability warning remains pre-existing).
+  - Backend test runner: **122 passed, 0 failed**, including both new `GetSummary_*` tests and `HttpApi_DashboardReturnsAuthenticatedSummaryAndRejectsMissingBearer`.
+  - `npm test`: **13 files passed, 79 tests passed, 0 failed**.
+  - `npm run lint`: **0 errors**; no new Dashboard warnings.
+  - `npm run build`: **PASSED** (`tsc -b` + `vite build`; existing chunk-size warning only).
+- **Remaining limitations:**
+  - Live interactive WPF + WebView2 / Chrome smoke testing of the new Dashboard has not been recorded.
+  - Recent activity currently exposes non-PII operational details only and is intentionally capped at 8 entries.
+  - Dashboard reflects the current business date; no date-picker or report-range selection is included in this slice.
+  - The pre-existing `SQLitePCLRaw.lib.e_sqlite3 2.1.11` vulnerability warning still requires a controlled dependency upgrade and regression test before release.
+
+## 52. Reports Vertical Slice (`2026-12-12`)
+
+- **Scope:** Replaced the Reports placeholder with real SQLite-backed reports for sales, purchases, stock valuation, shifts, returns, discounts, and expiry/wastage. Added date/payment/status/source/category filters, totals, generic tables, CSV export, permission-aware report choices, and Local/Remote bridge plus loopback/server API support.
+- **Backend report data layer (`ReportsStore.cs`, new):**
+  - Integer-paise money and integer-micro quantity calculations; no floating-point financial aggregation.
+  - Date presets are resolved in the UI, while the store accepts exact `yyyy-MM-dd` dates, validates both endpoints, defaults omitted ranges to the current month, and ignores dates for stock.
+  - `reports.read_all` sees all rows; `reports.read_stock` is limited to stock/expiry; `reports.read_own` is limited to the actor's sales, returns, shifts, and sales-source discounts. Purchases require `read_all`.
+  - Full-scope reports pass an empty actor filter; owner/admin reports no longer hide rows with other or `NULL` actor attribution.
+  - Stock uses `products LEFT JOIN stock_balances`; `includeZeroStock` includes products without balance rows, and lots count only real balance rows. Value uses recorded `stock_balances.avg_unit_cost_paise` with no inferred tax basis.
+  - Expiry combines manual wastage, returned stock, and expired on-hand lots. Manual wastage date filtering uses UTC ledger timestamps and is disclosed in the report note.
+  - Row payloads are capped at 2,000 using `LIMIT 2001`; totals aggregate the full filtered set and `Truncated` flags the capped result.
+- **Bridge and API integration:**
+  - `ReportsBridgeDispatcher` provides `reports.get`, JSON/dictionary query parsing, and a column-ordered generic DTO.
+  - `AuthBridgeMapper.AuthorizeReports` maps report types to permissions, records denials, and rejects unknown report types.
+  - Wired through `DesktopBridgeRouter`, authenticated loopback `GET /api/reports`, `RemoteBridgeRouter`, and server `GET /api/reports`.
+- **Frontend:**
+  - `reportsService.ts` supports desktop WebView2, loopback HTTP, and unavailable modes; normalizes columns/rows/metrics safely and builds filter-aligned CSV files with money/quantity formatting and spreadsheet-formula protection.
+  - `ReportsPage.tsx` adds permission-aware report tabs, Today/Yesterday/This Week/This Month/Custom date presets, conditional filters, loading/error/retry/empty states, metric cards, a generic table, truncation warnings, report notes, and CSV download.
+  - Wired `ReportsPage` into `pages.tsx`; added responsive report/filter/table styling in `reports.css`.
+  - Rebuilt and synced packaged assets to `SmartWeighing.Desktop/wwwroot` (`index-CgsPmkNn.js`, `index-6rJdIZVD.css`).
+- **Tests added:**
+  - `SmartWeighing.Desktop.Tests/ReportsStoreTests.cs`: all report families, filtering/totals, stock/expiry composition, date/payment/permission validation, scope enforcement, and 2,001-row truncation.
+  - `LocalPurchaseApiTests.HttpApi_ReportsReturnsAuthenticatedStockReportAndRejectsMissingBearer`: authenticated report endpoint shape and missing-bearer rejection.
+  - `smartweighing-ui/src/shell/services/reportsService.test.ts`: normalization, date presets, query strings, CSV escaping/precision, WebView2 dispatch, HTTP loading, and unavailable-host behavior.
+- **Verification Results:**
+  - Backend Release test runner: **129 passed, 0 failed**; existing `NU1903` SQLitePCLRaw warning remains.
+  - `npm test`: **14 files passed, 85 tests passed, 0 failed**.
+  - `npm run lint`: **0 errors**; existing warnings only, no new ReportsPage warnings.
+  - `npm run build` / `npm run build:desktop`: **PASSED** (`tsc -b` + `vite build`; existing >500 kB chunk-size warning only).
+- **Remaining limitations:**
+  - Live interactive WPF + WebView2 / Chrome smoke testing of Reports has not been recorded.
+  - CSV export contains the first 2,000 rows when truncation occurs; totals still cover the full result, and the UI explains how to narrow filters.
+  - Store-wide stock valuation tax basis remains unconfirmed (recorded lot cost is shown, with no tax inferred).
+  - The pre-existing `SQLitePCLRaw.lib.e_sqlite3 2.1.11` vulnerability warning still requires a controlled dependency upgrade and regression test before release.
+
+## 53. Purchase Returns Vertical Slice (`2026-12-12`)
+
+- **Status:** Implemented in source code and verified in isolated databases and frontend test suites.
+- **Scope:** Added partial and full supplier returns linked only to `received` purchase receipts. Returns are constrained by cumulative received quantity and current on-hand quantity in the original receipt lot. The workflow records exact integer-paise valuation and integer-micro quantities, reverses the matching lot through a negative `purchase-return` stock movement, posts append-only audit/attribution history, and supports idempotent retries.
+- **Blueprint rules implemented:**
+  - Purchase return context is read-only until an operator posts a return against a received receipt.
+  - Returned quantities cannot exceed the original received quantity for a purchase line.
+  - Returned quantities cannot exceed the current on-hand balance of the original batch/expiry lot.
+  - Partial returns retain the remaining returnable balance; full returns reconcile only the final remaining quantity.
+  - Lot reversal uses the purchase line's original unit-cost snapshot and integer-paise quantity valuation.
+  - Draft, cancelled or unknown receipts are rejected; mismatched idempotency reuse is rejected.
+  - Posted purchase-return headers and lines are append-only and purchase-return movements are protected by existing stock-ledger immutability rules.
+  - The native actor is stamped on the purchase return and stock movements; request payload user/actor fields are not trusted.
+- **Persistence and bridge/API parity:**
+  - Migration `012_purchase_returns` tables/triggers are applied by [PurchaseStore.cs](./SmartWeighing/SmartWeighing.Core/Data/PurchaseStore.cs).
+  - `GetPurchaseReturnContext`, `PostPurchaseReturn`, cumulative line state and lot-balance checks are implemented in the purchase store.
+  - [PurchaseBridgeMapper.cs](./SmartWeighing/SmartWeighing.Core/Data/PurchaseBridgeMapper.cs) provides shared Local/Remote DTO and decimal-to-micro conversion shapes.
+  - Added `purchase.getReturnContext` and `purchase.postReturn` to `DesktopBridgeRouter`, `RemoteBridgeRouter`, authenticated `PurchaseEndpoints`, and `LocalPurchaseApiServer`.
+  - Added `GET /api/purchases/{id}/return-context` and `POST /api/purchases/returns`.
+  - Added `purchase.postReturn` to `purchases.write` authorization in `AuthBridgeMapper`.
+- **Frontend:**
+  - [ReceiptForm.tsx](./SmartWeighing/smartweighing-ui/src/features/purchases/components/ReceiptForm.tsx) now loads received-return context and exposes per-line partial quantities, on-hand/returnable quantities, supplier reason capture, posted-return receipts and idempotent retry behavior.
+  - [purchaseService.ts](./SmartWeighing/smartweighing-ui/src/features/purchases/services/purchaseService.ts) supports return context/post operations in Desktop WebView2 and loopback HTTP modes, while browser-memory preview remains desktop-required.
+  - Purchase return types and responsive styling were added without changing unrelated purchase, POS or report workflows.
+- **Tests added:**
+  - `PurchaseStoreTests.PostPurchaseReturn_PartialAndFull_ReturnOriginalLotsWithPaiseValuationAndIdempotency`
+  - `PurchaseStoreTests.PostPurchaseReturn_RejectsOverReturnAndMismatchedIdempotencyWithoutStockMutation`
+  - `PurchaseStoreTests.PostPurchaseReturn_RejectsDraftAndInsufficientLotWithoutPartialWrites`
+  - Updated the existing database re-initialization migration count assertion for migrations `001` through `012`.
+- **Verification:**
+  - Desktop test executable: **132 passed, 0 failed**
+  - Frontend Vitest suite: **14 files passed, 85 tests passed**
+  - Server and frontend production builds: **passed**
+  - Existing `NU1903` SQLitePCLRaw package vulnerability warning remains; no dependency was changed.
+- **Limitations:**
+  - No live database was modified, migrated or backed up.
+  - No commit, push, deployment or live-store UI smoke test was performed.

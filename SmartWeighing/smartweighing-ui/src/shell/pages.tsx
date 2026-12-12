@@ -10,6 +10,7 @@ import PurchasesPageImpl from './pages/purchases'
 import InventoryPageImpl from './pages/inventory'
 import OrdersPageImpl from './pages/orders'
 import SalesReturnsPageImpl from './pages/sales-returns'
+import ReportsPageImpl from './pages/ReportsPage'
 
 interface PlaceholderPageProps {
   title: string
@@ -45,9 +46,7 @@ export const WastagePage = () => (
   <PlaceholderPage title="Wastage" subtitle="Record damaged and expired stock write-offs" />
 )
 
-export const ReportsPage = () => (
-  <PlaceholderPage title="Reports" subtitle="Generate business and compliance reports" />
-)
+export const ReportsPage = ReportsPageImpl
 
 export const SettingsPage = () => (
   <PlaceholderPage title="Settings" subtitle="Application preferences and user configuration" />

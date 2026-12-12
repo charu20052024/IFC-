@@ -16,6 +16,9 @@ import {
 import { MOCK_SUPPLIERS } from '../data/suppliers'
 import type {
   PurchaseReceipt,
+  PurchaseReturnContext,
+  PostPurchaseReturnResult,
+  ReturnInput,
   ReceiptDraftInput,
   ReceiptFilter,
   ReceiptItem,
@@ -91,6 +94,8 @@ export interface PurchaseService {
   ) => Promise<PurchaseMutationResult>
   confirmReceipt: (id: string) => Promise<PurchaseMutationResult>
   cancelDraft: (id: string) => Promise<PurchaseMutationResult>
+  getReturnContext: (id: string) => Promise<PurchaseReturnContext | null>
+  postReturn: (input: ReturnInput & { idempotencyKey: string }) => Promise<PostPurchaseReturnResult>
 }
 
 export { DEFAULT_DESKTOP_API_BASE_URL }
@@ -758,6 +763,26 @@ export function createPurchaseService(
         validation: { valid: true, fieldErrors: {}, summary: [] },
       }
     },
+    getReturnContext: async (id) => {
+      const receipt = receipts.get(id)
+      if (!receipt || receipt.status !== 'received') return null
+      return {
+        receipt: cloneReceipt(receipt),
+        lineStates: receipt.items.map((item) => ({
+          item: { ...item },
+          line: { ...item },
+          returnedQty: 0,
+          onHandQty: item.receivedQty,
+          returnableQty: 0,
+        })),
+        returns: [],
+        totalReturnedQuantity: 0,
+        totalReturnedValue: 0,
+      }
+    },
+    postReturn: async () => {
+      throw new Error('DESKTOP_REQUIRED:Purchase returns require the desktop SQLite connection')
+    },
   }
 }
 
@@ -894,6 +919,29 @@ export function createDesktopPurchaseService(
         if (mapped) return mapped
         throw err
       }
+    },
+
+    getReturnContext: async (id) => {
+      const res = await callDotnet<{ context: PurchaseReturnContext | null }>(
+        'purchase.getReturnContext',
+        { id }
+      )
+      return res.context
+    },
+
+    postReturn: async (input) => {
+      const res = await callDotnet<{ result: PostPurchaseReturnResult }>(
+        'purchase.postReturn',
+        {
+          purchaseReturn: {
+            idempotencyKey: input.idempotencyKey,
+            receiptId: input.receiptId,
+            reason: input.reason,
+            lines: input.lines,
+          },
+        }
+      )
+      return res.result
     },
   }
 }
@@ -1160,6 +1208,48 @@ export function createHttpPurchaseService(
         }
         throw err
       }
+    },
+
+    getReturnContext: async (id) => {
+      try {
+        const res = await fetchApiJson<{ context: PurchaseReturnContext | null }>(
+          baseUrl,
+          `/api/purchases/${encodeURIComponent(id)}/return-context`,
+          {
+            method: 'GET',
+            headers: { Accept: 'application/json' },
+          },
+          { fetchFn, timeoutMs }
+        )
+        return res.data.context
+      } catch (err) {
+        if (err instanceof HttpDomainError && err.message === 'RECEIPT_NOT_FOUND') return null
+        throw err
+      }
+    },
+
+    postReturn: async (input) => {
+      const res = await fetchApiJson<{ result: PostPurchaseReturnResult }>(
+        baseUrl,
+        '/api/purchases/returns',
+        {
+          method: 'POST',
+          headers: {
+            Accept: 'application/json',
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            purchaseReturn: {
+              idempotencyKey: input.idempotencyKey,
+              receiptId: input.receiptId,
+              reason: input.reason,
+              lines: input.lines,
+            },
+          }),
+        },
+        { fetchFn, timeoutMs }
+      )
+      return res.data.result
     },
   }
 }

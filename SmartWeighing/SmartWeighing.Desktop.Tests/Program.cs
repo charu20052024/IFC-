@@ -28,6 +28,9 @@ var tests = new (string Name, Action Run)[]
     (nameof(PurchaseStoreTests.PostOpeningStock_RejectsMismatchedRequestIdReuseWithoutAlteringStock), () => RunPurchase(t => t.PostOpeningStock_RejectsMismatchedRequestIdReuseWithoutAlteringStock())),
     (nameof(PurchaseStoreTests.PostOpeningStock_RejectsInvalidInputsAndRollsBackTransaction), () => RunPurchase(t => t.PostOpeningStock_RejectsInvalidInputsAndRollsBackTransaction())),
     (nameof(PurchaseStoreTests.PostStockAdjustment_WritesOffExpiredLotViaWastageAndAppliesCountVarianceWithRollbackAndIdempotency), () => RunPurchase(t => t.PostStockAdjustment_WritesOffExpiredLotViaWastageAndAppliesCountVarianceWithRollbackAndIdempotency())),
+    (nameof(PurchaseStoreTests.PostPurchaseReturn_PartialAndFull_ReturnOriginalLotsWithPaiseValuationAndIdempotency), () => RunPurchase(t => t.PostPurchaseReturn_PartialAndFull_ReturnOriginalLotsWithPaiseValuationAndIdempotency())),
+    (nameof(PurchaseStoreTests.PostPurchaseReturn_RejectsOverReturnAndMismatchedIdempotencyWithoutStockMutation), () => RunPurchase(t => t.PostPurchaseReturn_RejectsOverReturnAndMismatchedIdempotencyWithoutStockMutation())),
+    (nameof(PurchaseStoreTests.PostPurchaseReturn_RejectsDraftAndInsufficientLotWithoutPartialWrites), () => RunPurchase(t => t.PostPurchaseReturn_RejectsDraftAndInsufficientLotWithoutPartialWrites())),
     (nameof(OpeningStockBridgeTests.Dispatch_PostsOpeningStockAndHandlesRpcRetryIdempotently), () => RunOpeningBridge(t => t.Dispatch_PostsOpeningStockAndHandlesRpcRetryIdempotently())),
     (nameof(OpeningStockBridgeTests.Dispatch_RejectsMismatchedRequestIdAndNonNumericFields_AndFiltersOpeningMovements), () => RunOpeningBridge(t => t.Dispatch_RejectsMismatchedRequestIdAndNonNumericFields_AndFiltersOpeningMovements())),
     (nameof(ProductStoreTests.Save_StripsCurrentStockFromStoredJsonAndDefaultsDerivedStockToZero), () => RunProduct(t => t.Save_StripsCurrentStockFromStoredJsonAndDefaultsDerivedStockToZero())),
@@ -36,6 +39,12 @@ var tests = new (string Name, Action Run)[]
     (nameof(ProductStoreTests.ListAndGet_DeriveCurrentStockFromStockBalancesAcrossBatchesAndEdits), () => RunProduct(t => t.ListAndGet_DeriveCurrentStockFromStockBalancesAcrossBatchesAndEdits())),
     (nameof(ProductStoreTests.ListAndGet_OverrideLegacyJsonCurrentStockWithLedgerBalance), () => RunProduct(t => t.ListAndGet_OverrideLegacyJsonCurrentStockWithLedgerBalance())),
     (nameof(ProductStoreTests.ListAndGet_DistinguishSellableAndExpiredStockWhilePreservingPhysicalTotal), () => RunProduct(t => t.ListAndGet_DistinguishSellableAndExpiredStockWhilePreservingPhysicalTotal())),
+    (nameof(DashboardStoreTests.GetSummary_AggregatesSalesReturnsItemsLowStockMarginAndRecentActivity), () => RunDashboard(t => t.GetSummary_AggregatesSalesReturnsItemsLowStockMarginAndRecentActivity())),
+    (nameof(DashboardStoreTests.GetSummary_EmptyBusinessDate_ReturnsZeroesAndUnavailableMargin), () => RunDashboard(t => t.GetSummary_EmptyBusinessDate_ReturnsZeroesAndUnavailableMargin())),
+    (nameof(ReportsStoreTests.GetReport_SalesPurchasesReturnsShiftsAndDiscounts_ApplyFiltersAndTotals), () => RunReports(t => t.GetReport_SalesPurchasesReturnsShiftsAndDiscounts_ApplyFiltersAndTotals())),
+    (nameof(ReportsStoreTests.GetReport_StockAndExpiry_ComposeOnHandWastageAndReturnWaste), () => RunReports(t => t.GetReport_StockAndExpiry_ComposeOnHandWastageAndReturnWaste())),
+    (nameof(ReportsStoreTests.GetReport_ValidatesDatesPaymentAndPermissions_AndDefaultsCurrentMonth), () => RunReports(t => t.GetReport_ValidatesDatesPaymentAndPermissions_AndDefaultsCurrentMonth())),
+    (nameof(ReportsStoreTests.GetReport_TruncatesRowsAt2000_ButKeepsWholeFilteredTotals), () => RunReports(t => t.GetReport_TruncatesRowsAt2000_ButKeepsWholeFilteredTotals())),
     (nameof(SaleStoreTests.FinalizeSale_SelectsNonExpiredLotsByFefoDeductsLedgerAndProjectsProductsStock), () => RunSale(t => t.FinalizeSale_SelectsNonExpiredLotsByFefoDeductsLedgerAndProjectsProductsStock())),
     (nameof(SaleStoreTests.FinalizeSale_RejectsExpiredOnlyStockAndCumulativeInsufficientCartWithoutPartialWrites), () => RunSale(t => t.FinalizeSale_RejectsExpiredOnlyStockAndCumulativeInsufficientCartWithoutPartialWrites())),
     (nameof(SaleStoreTests.FinalizeSale_RetriesIdempotentlyAndRejectsMismatchedKeyOrInvalidInputs), () => RunSale(t => t.FinalizeSale_RetriesIdempotentlyAndRejectsMismatchedKeyOrInvalidInputs())),
@@ -63,6 +72,8 @@ var tests = new (string Name, Action Run)[]
     (nameof(LocalPurchaseApiTests.HttpApi_OrdersFiltersStatusDetailAndBridgeParity_DoNotMutateStock), () => RunApi(t => t.HttpApi_OrdersFiltersStatusDetailAndBridgeParity_DoNotMutateStock())),
     (nameof(LocalPurchaseApiTests.HttpApi_HeldBillsCrudRepriceConcurrencyAndAtomicCheckout), () => RunApi(t => t.HttpApi_HeldBillsCrudRepriceConcurrencyAndAtomicCheckout())),
     (nameof(LocalPurchaseApiTests.HttpApi_ShiftsOpenMovementsCashVsCardTrackingCloseAndBridgeParity), () => RunApi(t => t.HttpApi_ShiftsOpenMovementsCashVsCardTrackingCloseAndBridgeParity())),
+    (nameof(LocalPurchaseApiTests.HttpApi_DashboardReturnsAuthenticatedSummaryAndRejectsMissingBearer), () => RunApi(t => t.HttpApi_DashboardReturnsAuthenticatedSummaryAndRejectsMissingBearer())),
+    (nameof(LocalPurchaseApiTests.HttpApi_ReportsReturnsAuthenticatedStockReportAndRejectsMissingBearer), () => RunApi(t => t.HttpApi_ReportsReturnsAuthenticatedStockReportAndRejectsMissingBearer())),
     (nameof(AuthStoreTests.EmptyDatabaseMigration_CreatesSchemaSeedsSixRolesAndRecordsMigration008), () => RunAuth(t => t.EmptyDatabaseMigration_CreatesSchemaSeedsSixRolesAndRecordsMigration008())),
     (nameof(AuthStoreTests.ExistingPopulatedDatabaseMigration_PreservesOperationalRecordsAndAddsNullableAttributionColumns), () => RunAuth(t => t.ExistingPopulatedDatabaseMigration_PreservesOperationalRecordsAndAddsNullableAttributionColumns())),
     (nameof(AuthStoreTests.PasswordHashing_UsesPbkdf2Sha256WithMin310kIterationsRandomSaltAndConstantTimeVerify), () => RunAuth(t => t.PasswordHashing_UsesPbkdf2Sha256WithMin310kIterationsRandomSaltAndConstantTimeVerify())),
@@ -109,6 +120,8 @@ var tests = new (string Name, Action Run)[]
     (nameof(DesktopModeTests.RemoteMode_MissingSecretFailsClosedWithoutLocalFallback), () => RunDesktopMode(t => t.RemoteMode_MissingSecretFailsClosedWithoutLocalFallback())),
     (nameof(DesktopModeTests.RemoteMode_ServerUnavailableDoesNotFallBackToLocalRouter), () => RunDesktopMode(t => t.RemoteMode_ServerUnavailableDoesNotFallBackToLocalRouter())),
     (nameof(DesktopModeTests.BridgeRouting_KeepsHardwareMessagesLocalAndBusinessMessagesOnSelectedRouter), () => RunDesktopMode(t => t.BridgeRouting_KeepsHardwareMessagesLocalAndBusinessMessagesOnSelectedRouter())),
+    (nameof(DesktopModeTests.BridgeRouting_DashboardUsesSelectedRouterInLocalAndRemoteModes), () => RunDesktopMode(t => t.BridgeRouting_DashboardUsesSelectedRouterInLocalAndRemoteModes())),
+    (nameof(DesktopModeTests.DashboardPermissionMapping_AllowsReadPermissionUnionAndRejectsUnknownPermission), () => RunDesktopMode(t => t.DashboardPermissionMapping_AllowsReadPermissionUnionAndRejectsUnknownPermission())),
     (nameof(DesktopModeTests.RemoteMode_LogoutClearsSessionAndShutdownDisposesRemoteClient), () => RunDesktopMode(t => t.RemoteMode_LogoutClearsSessionAndShutdownDisposesRemoteClient())),
     (nameof(DesktopModeTests.RemoteStartup_AllowsUnauthenticatedLoginAndOwnerBootstrapStates), () => RunDesktopMode(t => t.RemoteStartup_AllowsUnauthenticatedLoginAndOwnerBootstrapStates())),
     (nameof(DesktopModeTests.WindowShutdown_CancelsInflightDispatchAndRejectsLateCallbacks), () => RunDesktopModeAsync(t => t.WindowShutdown_CancelsInflightDispatchAndRejectsLateCallbacks())),
@@ -144,6 +157,18 @@ static void RunPurchase(Action<PurchaseStoreTests> run)
 static void RunProduct(Action<ProductStoreTests> run)
 {
     using var suite = new ProductStoreTests();
+    run(suite);
+}
+
+static void RunDashboard(Action<DashboardStoreTests> run)
+{
+    using var suite = new DashboardStoreTests();
+    run(suite);
+}
+
+static void RunReports(Action<ReportsStoreTests> run)
+{
+    using var suite = new ReportsStoreTests();
     run(suite);
 }
 

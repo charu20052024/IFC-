@@ -249,6 +249,100 @@ public static class PurchaseBridgeMapper
         productExpiredStock,
     };
 
+    public static PostPurchaseReturnInput ParsePostPurchaseReturnInput(JsonElement el)
+    {
+        var lines = new List<PurchaseReturnLineInput>();
+        if (el.TryGetProperty("lines", out var arr) && arr.ValueKind == JsonValueKind.Array)
+        {
+            var lineNo = 0;
+            foreach (var item in arr.EnumerateArray())
+            {
+                lineNo++;
+                if (item.ValueKind != JsonValueKind.Object)
+                    throw new InvalidOperationException($"INVALID_LINE:Line {lineNo} must be an object");
+
+                var lineId = GetStringOrEmpty(item, "receiptItemId");
+                if (string.IsNullOrWhiteSpace(lineId))
+                    lineId = GetStringOrEmpty(item, "purchaseLineId");
+                var quantity = GetRequiredFiniteDecimal(item, "quantity", "INVALID_QUANTITY", $"Line {lineNo}: quantity");
+                lines.Add(new PurchaseReturnLineInput(lineId, PurchaseStore.QtyToMicros(quantity)));
+            }
+        }
+
+        return new PostPurchaseReturnInput(
+            IdempotencyKey: GetStringOrEmpty(el, "idempotencyKey"),
+            ReceiptId: GetStringOrEmpty(el, "receiptId"),
+            Reason: GetStringOrEmpty(el, "reason"),
+            Lines: lines);
+    }
+
+    public static object ToPurchaseReturnLineDto(PurchaseReturnLineRecord l) => new
+    {
+        id = l.Id,
+        receiptItemId = l.PurchaseLineId,
+        purchaseLineId = l.PurchaseLineId,
+        productId = l.ProductId,
+        productName = l.ProductName,
+        sku = l.Sku,
+        unit = l.Unit,
+        quantity = (decimal)l.QuantityMicros / PurchaseStore.QtyMicrosPerUnit,
+        unitCost = (decimal)l.UnitCostPaise / 100m,
+        lineValue = (decimal)l.LineValuePaise / 100m,
+        batchNumber = l.BatchNumber,
+        expiryDate = l.ExpiryDate,
+    };
+
+    public static object ToPurchaseReturnDto(PurchaseReturnRecord r) => new
+    {
+        id = r.Id,
+        returnNumber = r.ReturnNumber,
+        date = r.CreatedAt,
+        receiptId = r.PurchaseId,
+        purchaseId = r.PurchaseId,
+        receiptNumber = r.ReceiptNumber,
+        supplierId = r.SupplierId,
+        supplierName = r.SupplierName,
+        idempotencyKey = r.IdempotencyKey,
+        reason = r.Reason,
+        totalQuantity = (decimal)r.TotalQuantityMicros / PurchaseStore.QtyMicrosPerUnit,
+        totalValue = (decimal)r.TotalValuePaise / 100m,
+        lines = r.Lines.Select(ToPurchaseReturnLineDto).ToList(),
+        movementIds = r.MovementIds,
+    };
+
+    public static object ToPurchaseReturnContextDto(PurchaseReturnContextRecord c) => new
+    {
+        receipt = ToReceiptDto(c.Receipt),
+        lineStates = c.LineStates.Select(s => new
+        {
+            item = ToReceiptLineObject(s.Line),
+            line = ToReceiptLineObject(s.Line),
+            returnedQty = (decimal)s.ReturnedQtyMicros / PurchaseStore.QtyMicrosPerUnit,
+            onHandQty = (decimal)s.OnHandQtyMicros / PurchaseStore.QtyMicrosPerUnit,
+            returnableQty = (decimal)s.ReturnableQtyMicros / PurchaseStore.QtyMicrosPerUnit,
+        }).ToList(),
+        returns = c.Returns.Select(ToPurchaseReturnDto).ToList(),
+        totalReturnedQuantity = (decimal)c.TotalReturnedQuantityMicros / PurchaseStore.QtyMicrosPerUnit,
+        totalReturnedValue = (decimal)c.TotalReturnedValuePaise / 100m,
+    };
+
+    private static object ToReceiptLineObject(PurchaseLineRecord line) => new
+    {
+        id = line.Id,
+        productId = line.ProductId,
+        productName = line.ProductName,
+        sku = line.Sku,
+        unit = line.Unit,
+        orderedQty = (decimal)line.OrderedQtyMicros / PurchaseStore.QtyMicrosPerUnit,
+        receivedQty = (decimal)line.ReceivedQtyMicros / PurchaseStore.QtyMicrosPerUnit,
+        unitCost = (decimal)line.UnitCostPaise / 100m,
+        taxRate = (decimal)line.TaxRateScaled / 10_000m,
+        batchNumber = line.BatchNumber,
+        expiryDate = line.ExpiryDate,
+        lineTotal = (decimal)line.LineTotalPaise / 100m,
+        taxAmount = (decimal)line.TaxAmountPaise / 100m,
+    };
+
     private static string GetStringOrEmpty(JsonElement el, string name) =>
         el.TryGetProperty(name, out var prop) && prop.ValueKind == JsonValueKind.String
             ? prop.GetString() ?? string.Empty
@@ -264,5 +358,21 @@ public static class PurchaseBridgeMapper
         if (!el.TryGetProperty(name, out var prop) || prop.ValueKind != JsonValueKind.Number)
             return 0m;
         return prop.GetDecimal();
+    }
+
+    private static decimal GetRequiredFiniteDecimal(
+        JsonElement el,
+        string name,
+        string prefix,
+        string label)
+    {
+        if (!el.TryGetProperty(name, out var prop) ||
+            prop.ValueKind != JsonValueKind.Number)
+        {
+            throw new InvalidOperationException($"{prefix}:{label} must be a valid number");
+        }
+
+        var value = prop.GetDecimal();
+        return value;
     }
 }

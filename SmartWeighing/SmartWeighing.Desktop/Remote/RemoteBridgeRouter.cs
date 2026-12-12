@@ -45,6 +45,12 @@ public sealed class RemoteBridgeRouter : IBridgeRouter
         if (type.StartsWith("pos.", StringComparison.Ordinal))
             return await DispatchPosAsync(type, payload, cancellationToken).ConfigureAwait(false);
 
+        if (type.StartsWith("dashboard.", StringComparison.Ordinal))
+            return await DispatchDashboardAsync(type, payload, cancellationToken).ConfigureAwait(false);
+
+        if (type.StartsWith("reports.", StringComparison.Ordinal))
+            return await DispatchReportsAsync(type, payload, cancellationToken).ConfigureAwait(false);
+
         throw new InvalidOperationException($"Unhandled message type: {type}");
     }
 
@@ -339,6 +345,22 @@ public sealed class RemoteBridgeRouter : IBridgeRouter
                     ct).ConfigureAwait(false);
             }
 
+            case "purchase.getReturnContext":
+            {
+                var id = RequireString(payload, "id");
+                return await _api.GetAsync(
+                    $"/api/purchases/{Uri.EscapeDataString(id)}/return-context",
+                    includeBearer: true,
+                    ct).ConfigureAwait(false);
+            }
+
+            case "purchase.postReturn":
+                return await _api.PostAsync(
+                    "/api/purchases/returns",
+                    payload,
+                    includeBearer: true,
+                    ct).ConfigureAwait(false);
+
             default:
                 throw new InvalidOperationException($"Unknown method {type}");
         }
@@ -517,6 +539,44 @@ public sealed class RemoteBridgeRouter : IBridgeRouter
                     payload,
                     includeBearer: true,
                     ct).ConfigureAwait(false);
+            }
+
+            default:
+                throw new InvalidOperationException($"Unknown method {type}");
+        }
+    }
+
+    private async Task<object> DispatchDashboardAsync(string type, JsonElement payload, CancellationToken ct)
+    {
+        switch (type)
+        {
+            case "dashboard.get":
+                return await _api.GetAsync("/api/dashboard", includeBearer: true, ct).ConfigureAwait(false);
+
+            default:
+                throw new InvalidOperationException($"Unknown method {type}");
+        }
+    }
+
+    private async Task<object> DispatchReportsAsync(string type, JsonElement payload, CancellationToken ct)
+    {
+        switch (type)
+        {
+            case "reports.get":
+            {
+                var includeZero = payload.TryGetProperty("includeZeroStock", out var iz) &&
+                                  iz.ValueKind == JsonValueKind.True;
+                var q = BuildQuery(
+                    ("type", TryGetString(payload, "type", out var reportType) ? reportType : null),
+                    ("dateFrom", TryGetString(payload, "dateFrom", out var df) ? df : null),
+                    ("dateTo", TryGetString(payload, "dateTo", out var dt) ? dt : null),
+                    ("search", TryGetString(payload, "search", out var search) ? search : null),
+                    ("paymentMethod", TryGetString(payload, "paymentMethod", out var pm) ? pm : null),
+                    ("status", TryGetString(payload, "status", out var status) ? status : null),
+                    ("source", TryGetString(payload, "source", out var source) ? source : null),
+                    ("category", TryGetString(payload, "category", out var category) ? category : null),
+                    ("includeZeroStock", includeZero ? "true" : null));
+                return await _api.GetAsync($"/api/reports{q}", includeBearer: true, ct).ConfigureAwait(false);
             }
 
             default:

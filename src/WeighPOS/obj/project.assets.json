@@ -3213,19 +3213,19 @@
     ]
   },
   "packageFolders": {
-    "C:\\Users\\Victus\\.nuget\\packages\\": {}
+    "C:\\Users\\LOQ\\.nuget\\packages\\": {}
   },
   "project": {
     "version": "1.0.0",
     "restore": {
-      "projectUniqueName": "C:\\Users\\Victus\\OneDrive\\Desktop\\Weigh_measure\\IFC-\\src\\WeighPOS\\WeighPOS.csproj",
+      "projectUniqueName": "C:\\Users\\LOQ\\OneDrive\\Desktop\\ifc\\IFC-\\src\\WeighPOS\\WeighPOS.csproj",
       "projectName": "WeighPOS",
-      "projectPath": "C:\\Users\\Victus\\OneDrive\\Desktop\\Weigh_measure\\IFC-\\src\\WeighPOS\\WeighPOS.csproj",
-      "packagesPath": "C:\\Users\\Victus\\.nuget\\packages\\",
-      "outputPath": "C:\\Users\\Victus\\OneDrive\\Desktop\\Weigh_measure\\IFC-\\src\\WeighPOS\\obj\\",
+      "projectPath": "C:\\Users\\LOQ\\OneDrive\\Desktop\\ifc\\IFC-\\src\\WeighPOS\\WeighPOS.csproj",
+      "packagesPath": "C:\\Users\\LOQ\\.nuget\\packages\\",
+      "outputPath": "C:\\Users\\LOQ\\OneDrive\\Desktop\\ifc\\IFC-\\src\\WeighPOS\\obj\\",
       "projectStyle": "PackageReference",
       "configFilePaths": [
-        "C:\\Users\\Victus\\AppData\\Roaming\\NuGet\\NuGet.Config"
+        "C:\\Users\\LOQ\\AppData\\Roaming\\NuGet\\NuGet.Config"
       ],
       "originalTargetFrameworks": [
         "net10.0-windows"

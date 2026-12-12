@@ -119,6 +119,45 @@ internal static class PurchaseEndpoints
             ctx.Sessions.RecordSensitiveOperationSuccess(actor, "purchase.confirmed", "purchase", confirmed.Id);
             return ServerRequestHelpers.JsonOk(200, new { receipt = PurchaseBridgeMapper.ToReceiptDto(confirmed) });
         });
+
+        app.MapGet("/api/purchases/{id}/return-context", (string id, HttpRequest req, InitializedDatabaseContext ctx, ServerOptions opts, TerminalAuthRateLimiter limiter) =>
+        {
+            var (actor, _) = ServerRequestHelpers.RequireAuthenticatedActor(req, ctx, opts, limiter);
+            AuthBridgeMapper.AuthorizeOperation(ctx.Sessions, actor, "purchase.getReturnContext");
+            var context = ctx.Purchases.GetPurchaseReturnContext(Uri.UnescapeDataString(id));
+            if (context is null)
+                return ServerRequestHelpers.JsonOk(404, new { ok = false, error = "RECEIPT_NOT_FOUND" });
+            return ServerRequestHelpers.JsonOk(200, new
+            {
+                context = PurchaseBridgeMapper.ToPurchaseReturnContextDto(context),
+            });
+        });
+
+        app.MapPost("/api/purchases/returns", async (HttpRequest req, InitializedDatabaseContext ctx, ServerOptions opts, TerminalAuthRateLimiter limiter) =>
+        {
+            var (actor, _) = ServerRequestHelpers.RequireAuthenticatedActor(req, ctx, opts, limiter);
+            AuthBridgeMapper.AuthorizeOperation(ctx.Sessions, actor, "purchase.postReturn");
+            var root = await ServerRequestHelpers.ReadJsonObjectAsync(req);
+            var inputEl = root.TryGetProperty("purchaseReturn", out var nested) &&
+                           nested.ValueKind == JsonValueKind.Object
+                ? nested
+                : root;
+            var input = PurchaseBridgeMapper.ParsePostPurchaseReturnInput(inputEl);
+            var result = ctx.Purchases.PostPurchaseReturn(input, actor);
+            ctx.Sessions.RecordSensitiveOperationSuccess(actor, "purchase.postReturn", "purchase_return", result.ReturnRecord.Id);
+            var freshContext = ctx.Purchases.GetPurchaseReturnContext(result.ReturnRecord.PurchaseId)!;
+            return ServerRequestHelpers.JsonOk(
+                result.AlreadyCommitted ? 200 : 201,
+                new
+                {
+                    result = new
+                    {
+                        returnRecord = PurchaseBridgeMapper.ToPurchaseReturnDto(result.ReturnRecord),
+                        alreadyCommitted = result.AlreadyCommitted,
+                        context = PurchaseBridgeMapper.ToPurchaseReturnContextDto(freshContext),
+                    },
+                });
+        });
     }
 
     private static async Task<long?> ReadOptionalExpectedVersionAsync(HttpRequest req)

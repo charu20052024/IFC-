@@ -44,6 +44,8 @@ public sealed class LocalPurchaseApiTests : IDisposable
         var sales = new SaleStore(db);
         var auth = new AuthStore(db);
         var sessions = new AuthSessionManager(auth);
+        var dashboard = new DashboardStore(db, products);
+        var reports = new ReportsStore(db);
         var bootstrapped = sessions.BootstrapOwnerAndCreateSession(
             new BootstrapOwnerInput("test_owner", "Test Owner", "TestOwnerPass!99"),
             clientKind: "test-http");
@@ -55,7 +57,9 @@ public sealed class LocalPurchaseApiTests : IDisposable
             getAuth: () => auth,
             getSessions: () => sessions,
             port: port,
-            getSales: () => sales);
+            getSales: () => sales,
+            getDashboard: () => dashboard,
+            getReports: () => reports);
         return (db, products, purchases, server);
     }
 
@@ -68,6 +72,8 @@ public sealed class LocalPurchaseApiTests : IDisposable
         var sales = new SaleStore(db, todayProvider: () => fixedToday);
         var auth = new AuthStore(db);
         var sessions = new AuthSessionManager(auth);
+        var dashboard = new DashboardStore(db, products, () => fixedToday);
+        var reports = new ReportsStore(db, () => fixedToday);
         var bootstrapped = sessions.BootstrapOwnerAndCreateSession(
             new BootstrapOwnerInput("test_owner", "Test Owner", "TestOwnerPass!99"),
             clientKind: "test-http");
@@ -78,7 +84,9 @@ public sealed class LocalPurchaseApiTests : IDisposable
             getPurchases: () => purchases,
             getAuth: () => auth,
             getSessions: () => sessions,
-            getSales: () => sales);
+            getSales: () => sales,
+            getDashboard: () => dashboard,
+            getReports: () => reports);
         return (db, products, purchases, sales, server);
     }
 
@@ -1460,6 +1468,66 @@ public sealed class LocalPurchaseApiTests : IDisposable
             using var bListReq = JsonDocument.Parse("{\"requestId\":\"bs-1\"}");
             var bListJson = JsonSerializer.Serialize(PosBridgeDispatcher.Dispatch("pos.listShifts", bListReq.RootElement, products, sales));
             AssertEqual(1, JsonDocument.Parse(bListJson).RootElement.GetProperty("shifts").GetArrayLength(), "Bridge pos.listShifts returns 1 closed shift");
+        }
+    }
+
+    public void HttpApi_DashboardReturnsAuthenticatedSummaryAndRejectsMissingBearer()
+    {
+        var (db, _, _, server) = CreateFixture();
+        using (db)
+        using (server)
+        {
+            var res = server.HandleRequest(MakeReq("GET", "/api/dashboard"));
+            AssertEqual(200, res.StatusCode, "GET /api/dashboard succeeds for an authenticated actor");
+
+            using var doc = JsonDocument.Parse(res.Body);
+            var root = doc.RootElement;
+            AssertTrue(!string.IsNullOrWhiteSpace(root.GetProperty("businessDate").GetString()),
+                "Dashboard includes a business date");
+            AssertEqual(0, root.GetProperty("sales").GetProperty("count").GetInt32(),
+                "Empty database has no sales");
+            AssertEqual(0L, root.GetProperty("sales").GetProperty("netPaise").GetInt64(),
+                "Empty database has zero net paise");
+            AssertTrue(!root.GetProperty("grossMargin").GetProperty("available").GetBoolean(),
+                "Gross margin is unavailable without sales");
+            AssertEqual(0, root.GetProperty("recentActivity").GetArrayLength(),
+                "Empty database has no recent activity");
+
+            var unauthorized = server.HandleRequest(MakeReq("GET", "/api/dashboard", authorization: ""));
+            AssertEqual(401, unauthorized.StatusCode, "Missing bearer token is rejected");
+        }
+    }
+
+    public void HttpApi_ReportsReturnsAuthenticatedStockReportAndRejectsMissingBearer()
+    {
+        var (db, _, _, server) = CreateFixture();
+        using (db)
+        using (server)
+        {
+            var res = server.HandleRequest(MakeReq(
+                "GET",
+                "/api/reports",
+                query: new Dictionary<string, string> { ["type"] = "stock" }));
+            AssertEqual(200, res.StatusCode, "GET /api/reports succeeds for an authenticated actor");
+
+            using var doc = JsonDocument.Parse(res.Body);
+            var root = doc.RootElement;
+            AssertEqual("stock", root.GetProperty("type").GetString(),
+                "Reports endpoint returns the requested report type");
+            AssertTrue(root.GetProperty("columns").GetArrayLength() > 0,
+                "Stock report includes column metadata");
+            AssertEqual(0, root.GetProperty("rows").GetArrayLength(),
+                "Empty database has no stock rows");
+            AssertTrue(root.GetProperty("metrics").GetArrayLength() > 0,
+                "Stock report includes totals");
+
+            var unauthorized = server.HandleRequest(
+                MakeReq(
+                    "GET",
+                    "/api/reports",
+                    query: new Dictionary<string, string> { ["type"] = "stock" },
+                    authorization: ""));
+            AssertEqual(401, unauthorized.StatusCode, "Missing bearer token is rejected");
         }
     }
 }

@@ -943,6 +943,118 @@ public sealed class PurchaseStoreTests : IDisposable
         AssertEqual(3.0m, products.Get(curdId)!["sellableStock"]!.GetValue<decimal>(), "Stock balance rolled back to 3.0 on SQL failure");
     }
 
+    public void PostPurchaseReturn_PartialAndFull_ReturnOriginalLotsWithPaiseValuationAndIdempotency()
+    {
+        var (db, products, purchases) = OpenStores();
+        using (db)
+        {
+            var tomatoId = SaveSampleProduct(products, "Tomato", "Vegetables", "kg", batchTracking: true)["id"]!.GetValue<string>();
+            var supplier = purchases.SaveSupplier(new SupplierInput(null, "PR-FARM", "Return Farm"));
+            var draft = purchases.SaveDraft(new PurchaseDraftInput(
+                null, supplier.Id, "SUP-PR-1", "2026-12-12", "2026-12-12",
+                "", "Partial return test", "exclusive", 0,
+                [
+                    new PurchaseLineInput(
+                        tomatoId, 2_000_000, 2_000_000,
+                        PurchaseStore.RupeesToPaise(60m), 0,
+                        "LOT-PR-1", "")
+                ]));
+            var received = purchases.Confirm(draft.Id);
+            var lineId = received.Items[0].Id;
+
+            var partial = purchases.PostPurchaseReturn(new PostPurchaseReturnInput(
+                "purchase-return-1", received.Id, "Damaged on arrival",
+                [new PurchaseReturnLineInput(lineId, 500_000)]));
+
+            AssertTrue(!partial.AlreadyCommitted, "Initial purchase return is committed");
+            AssertEqual("PR-0001", partial.ReturnRecord.ReturnNumber, "Purchase return number");
+            AssertEqual(500_000L, partial.ReturnRecord.TotalQuantityMicros, "Partial return quantity");
+            AssertEqual(3_000L, partial.ReturnRecord.TotalValuePaise, "Partial return value in paise");
+            AssertEqual(1, partial.ReturnRecord.MovementIds.Count, "One lot reversal movement");
+            AssertEqual(1_500_000L, purchases.ListBalances(tomatoId)[0].QuantityMicros, "Partial return deducts original lot");
+
+            var retry = purchases.PostPurchaseReturn(new PostPurchaseReturnInput(
+                "  purchase-return-1  ", received.ReceiptNumber, "  Damaged on arrival  ",
+                [new PurchaseReturnLineInput(lineId, 500_000)]));
+            AssertTrue(retry.AlreadyCommitted, "Matching retry is already committed");
+            AssertEqual(partial.ReturnRecord.Id, retry.ReturnRecord.Id, "Retry preserves return ID");
+            AssertEqual(1_500_000L, purchases.ListBalances(tomatoId)[0].QuantityMicros, "Retry does not deduct twice");
+
+            var full = purchases.PostPurchaseReturn(new PostPurchaseReturnInput(
+                "purchase-return-2", received.Id, "Remaining goods rejected",
+                [new PurchaseReturnLineInput(lineId, 1_500_000)]));
+            AssertEqual(1_500_000L, full.ReturnRecord.TotalQuantityMicros, "Full remainder return quantity");
+            AssertEqual(9_000L, full.ReturnRecord.TotalValuePaise, "Full remainder value in paise");
+            AssertEqual(0L, purchases.ListBalances(tomatoId)[0].QuantityMicros, "Full return clears lot");
+
+            var context = purchases.GetPurchaseReturnContext(received.Id)!;
+            AssertEqual(2_000_000L, context.TotalReturnedQuantityMicros, "Context records total cumulative returned quantity");
+            AssertEqual(12_000L, context.TotalReturnedValuePaise, "Context records total cumulative paise value");
+            AssertEqual(0L, context.LineStates[0].ReturnableQtyMicros, "No quantity remains returnable");
+        }
+    }
+
+    public void PostPurchaseReturn_RejectsOverReturnAndMismatchedIdempotencyWithoutStockMutation()
+    {
+        var (db, products, purchases) = OpenStores();
+        using (db)
+        {
+            var onionId = SaveSampleProduct(products, "Onion", "Vegetables", "kg")["id"]!.GetValue<string>();
+            var supplier = purchases.SaveSupplier(new SupplierInput(null, "PR-ONION", "Onion Supplier"));
+            var draft = purchases.SaveDraft(new PurchaseDraftInput(
+                null, supplier.Id, "SUP-PR-2", "2026-12-12", "2026-12-12",
+                "", "Over return test", "exclusive", 0,
+                [new PurchaseLineInput(onionId, 1_000_000, 1_000_000, 5_000, 0)]));
+            var received = purchases.Confirm(draft.Id);
+            var lineId = received.Items[0].Id;
+
+            var over = AssertThrowsInvalidOp(() => purchases.PostPurchaseReturn(new PostPurchaseReturnInput(
+                "purchase-return-over", received.Id, "Too much",
+                [new PurchaseReturnLineInput(lineId, 1_000_001)])), "Over received quantity");
+            AssertTrue(over.Message.StartsWith("OVER_RETURN:", StringComparison.Ordinal), "Over return rejected");
+            AssertEqual(1_000_000L, purchases.ListBalances(onionId)[0].QuantityMicros, "Over return leaves stock intact");
+
+            purchases.PostPurchaseReturn(new PostPurchaseReturnInput(
+                "purchase-return-conflict", received.Id, "Original reason",
+                [new PurchaseReturnLineInput(lineId, 100_000)]));
+            var conflict = AssertThrowsInvalidOp(() => purchases.PostPurchaseReturn(new PostPurchaseReturnInput(
+                "purchase-return-conflict", received.Id, "Different reason",
+                [new PurchaseReturnLineInput(lineId, 100_000)])), "Mismatched idempotency reuse");
+            AssertTrue(conflict.Message.StartsWith("CONFLICT_REQUEST_ID:", StringComparison.Ordinal), "Mismatch conflict rejected");
+            AssertEqual(900_000L, purchases.ListBalances(onionId)[0].QuantityMicros, "Conflict leaves original return stock change only");
+        }
+    }
+
+    public void PostPurchaseReturn_RejectsDraftAndInsufficientLotWithoutPartialWrites()
+    {
+        var (db, products, purchases) = OpenStores();
+        using (db)
+        {
+            var milkId = SaveSampleProduct(products, "Milk", "Dairy", "litre", expiryTracking: true, batchTracking: true)["id"]!.GetValue<string>();
+            var supplier = purchases.SaveSupplier(new SupplierInput(null, "PR-MILK", "Milk Supplier"));
+            var draft = purchases.SaveDraft(new PurchaseDraftInput(
+                null, supplier.Id, "SUP-PR-3", "2026-12-12", "2026-12-12",
+                "", "Draft return test", "exclusive", 0,
+                [new PurchaseLineInput(milkId, 2_000_000, 2_000_000, 4_000, 0, "LOT-MILK", "2027-01-31")]));
+
+            var draftError = AssertThrowsInvalidOp(() => purchases.PostPurchaseReturn(new PostPurchaseReturnInput(
+                "purchase-return-draft", draft.Id, "Should fail",
+                [new PurchaseReturnLineInput(draft.Items[0].Id, 100_000)])), "Draft receipt return");
+            AssertTrue(draftError.Message.StartsWith("INVALID_STATUS:", StringComparison.Ordinal), "Draft receipt rejected");
+
+            var received = purchases.Confirm(draft.Id);
+            purchases.PostStockAdjustment(new StockAdjustmentInput(
+                "return-insufficient-adjustment", "wastage", milkId, -500_000, 4_000,
+                "Expired milk removed", "LOT-MILK", "2027-01-31"));
+
+            var insufficient = AssertThrowsInvalidOp(() => purchases.PostPurchaseReturn(new PostPurchaseReturnInput(
+                "purchase-return-insufficient", received.Id, "Exceeded remaining lot",
+                [new PurchaseReturnLineInput(received.Items[0].Id, 1_600_000)])), "Insufficient lot");
+            AssertTrue(insufficient.Message.StartsWith("INSUFFICIENT_STOCK:", StringComparison.Ordinal), "Insufficient lot rejected");
+            AssertEqual(1_500_000L, purchases.ListBalances(milkId)[0].QuantityMicros, "Failed return leaves adjusted lot unchanged");
+        }
+    }
+
     private static void AssertThrowsPrefix(Action act, string expectedPrefix)
     {
         try

@@ -7,7 +7,9 @@ public sealed record InitializedDatabaseContext(
     SaleStore Sales,
     AuthStore Auth,
     TerminalStore Terminals,
-    AuthSessionManager Sessions) : IDisposable
+    AuthSessionManager Sessions,
+    DashboardStore Dashboard,
+    ReportsStore Reports) : IDisposable
 {
     public void Dispose() => Database.Dispose();
 }
@@ -35,8 +37,19 @@ public static class DatabaseInitializer
             var terminals = new TerminalStore(db, utcNow: utcNowProvider);
             DatabaseIntegrityMigration.EnsureMigration011(db);
             var sessions = new AuthSessionManager(auth, utcNow: utcNowProvider, terminalId: terminalId);
+            var dashboard = new DashboardStore(db, products, todayProvider);
+            var reports = new ReportsStore(db, todayProvider);
 
-            return new InitializedDatabaseContext(db, products, purchases, sales, auth, terminals, sessions);
+            return new InitializedDatabaseContext(
+                db,
+                products,
+                purchases,
+                sales,
+                auth,
+                terminals,
+                sessions,
+                dashboard,
+                reports);
         }
         catch
         {

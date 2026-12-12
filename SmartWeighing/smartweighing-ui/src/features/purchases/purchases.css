@@ -390,6 +390,93 @@
   color: var(--color-primary-active);
 }
 
+.purchase-return {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 16px 20px;
+}
+
+.purchase-return__notice {
+  padding: 10px 12px;
+  border: 1px solid #BBF7D0;
+  border-radius: var(--radius-control);
+  background: var(--color-success-soft);
+  color: var(--color-secondary);
+  font-size: 12px;
+}
+
+.purchase-return__notice--error {
+  border-color: #FECACA;
+  background: var(--color-danger-soft);
+  color: var(--color-danger-hover);
+}
+
+.purchase-return__summary {
+  display: flex;
+  gap: 24px;
+  font-size: 12px;
+  color: var(--color-text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.purchase-return__summary strong {
+  color: var(--color-text);
+  font-weight: 500;
+}
+
+.purchase-return__lines {
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-control);
+  overflow: hidden;
+}
+
+.purchase-return__line {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 220px;
+  align-items: center;
+  gap: 16px;
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--color-border);
+}
+
+.purchase-return__line:last-child {
+  border-bottom: 0;
+}
+
+.purchase-return__line > div:first-child {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 13px;
+}
+
+.purchase-return__line > div:first-child span {
+  font-size: 12px;
+  color: var(--color-text-muted);
+}
+
+.purchase-return__quantity {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.purchase-return__footer {
+  display: grid;
+  grid-template-columns: minmax(240px, 1fr) auto;
+  align-items: end;
+  gap: 12px;
+}
+
+.purchase-return__loading {
+  margin: 0;
+  font-size: 12px;
+  color: var(--color-text-muted);
+}
+
 .receipt-form__footer {
   display: flex;
   align-items: center;
@@ -434,6 +521,11 @@
   .purchases-list__filters,
   .receipt-form__grid,
   .receipt-line__grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .purchase-return__line,
+  .purchase-return__footer {
     grid-template-columns: minmax(0, 1fr);
   }
 

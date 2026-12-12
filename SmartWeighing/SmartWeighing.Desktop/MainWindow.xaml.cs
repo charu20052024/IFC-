@@ -60,7 +60,9 @@ public partial class MainWindow : Window
             getPurchases: () => Purchases,
             getAuth: () => Auth,
             getSessions: () => Sessions,
-            getSales: () => Sales);
+            getSales: () => Sales,
+            getDashboard: () => Dashboard,
+            getReports: () => Reports);
 
         try
         {
@@ -142,6 +144,10 @@ public partial class MainWindow : Window
 
     private AuthSessionManager Sessions => EnsureDbContext().Sessions;
 
+    private DashboardStore Dashboard => EnsureDbContext().Dashboard;
+
+    private ReportsStore Reports => EnsureDbContext().Reports;
+
     private IBridgeRouter BridgeRouter =>
         _modeRuntime?.Router ?? throw new InvalidOperationException("Desktop operating mode has not been initialized.");
 
@@ -156,7 +162,9 @@ public partial class MainWindow : Window
                     Purchases,
                     Sales,
                     Auth,
-                    Sessions);
+                    Sessions,
+                    Dashboard,
+                    Reports);
             }
         }
     }

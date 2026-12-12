@@ -15,6 +15,8 @@ public sealed class DesktopBridgeRouter : IBridgeRouter
     private readonly SaleStore _sales;
     private readonly AuthStore _auth;
     private readonly AuthSessionManager _sessions;
+    private readonly DashboardStore? _dashboard;
+    private readonly ReportsStore? _reports;
     private readonly object _sessionLock = new();
     private string? _activeWebViewToken;
 
@@ -23,13 +25,17 @@ public sealed class DesktopBridgeRouter : IBridgeRouter
         PurchaseStore purchases,
         SaleStore sales,
         AuthStore auth,
-        AuthSessionManager sessions)
+        AuthSessionManager sessions,
+        DashboardStore? dashboard = null,
+        ReportsStore? reports = null)
     {
         _products = products ?? throw new ArgumentNullException(nameof(products));
         _purchases = purchases ?? throw new ArgumentNullException(nameof(purchases));
         _sales = sales ?? throw new ArgumentNullException(nameof(sales));
         _auth = auth ?? throw new ArgumentNullException(nameof(auth));
         _sessions = sessions ?? throw new ArgumentNullException(nameof(sessions));
+        _dashboard = dashboard;
+        _reports = reports;
     }
 
     public AuthenticatedActor? GetCurrentActor()
@@ -77,6 +83,8 @@ public sealed class DesktopBridgeRouter : IBridgeRouter
                             t.StartsWith("supplier.", StringComparison.Ordinal) => DispatchPurchase(t, payload, actor),
             var t when t.StartsWith("inventory.", StringComparison.Ordinal) => DispatchInventory(t, payload, actor),
             var t when t.StartsWith("pos.", StringComparison.Ordinal) => DispatchPos(t, payload, actor),
+            var t when t.StartsWith("dashboard.", StringComparison.Ordinal) => DispatchDashboard(t, payload, actor),
+            var t when t.StartsWith("reports.", StringComparison.Ordinal) => DispatchReports(t, payload, actor),
             _ => throw new InvalidOperationException($"Unhandled message type: {type}"),
         };
     }
@@ -406,6 +414,38 @@ public sealed class DesktopBridgeRouter : IBridgeRouter
                 return new { receipt = PurchaseBridgeMapper.ToReceiptDto(confirmed) };
             }
 
+            case "purchase.getReturnContext":
+            {
+                var id = payload.GetProperty("id").GetString()
+                    ?? throw new InvalidOperationException("RECEIPT_NOT_FOUND");
+                var context = _purchases.GetPurchaseReturnContext(id);
+                object? contextDto = context is null
+                    ? null
+                    : PurchaseBridgeMapper.ToPurchaseReturnContextDto(context);
+                return new { context = contextDto };
+            }
+
+            case "purchase.postReturn":
+            {
+                var inputEl = payload.TryGetProperty("purchaseReturn", out var nested) &&
+                              nested.ValueKind == JsonValueKind.Object
+                    ? nested
+                    : throw new InvalidOperationException("Missing purchaseReturn payload");
+                var input = PurchaseBridgeMapper.ParsePostPurchaseReturnInput(inputEl);
+                var result = _purchases.PostPurchaseReturn(input, actor);
+                _sessions.RecordSensitiveOperationSuccess(actor, "purchase.postReturn", "purchase_return", result.ReturnRecord.Id);
+                var freshContext = _purchases.GetPurchaseReturnContext(result.ReturnRecord.PurchaseId)!;
+                return new
+                {
+                    result = new
+                    {
+                        returnRecord = PurchaseBridgeMapper.ToPurchaseReturnDto(result.ReturnRecord),
+                        alreadyCommitted = result.AlreadyCommitted,
+                        context = PurchaseBridgeMapper.ToPurchaseReturnContextDto(freshContext),
+                    },
+                };
+            }
+
             default:
                 throw new InvalidOperationException($"Unknown method {type}");
         }
@@ -435,6 +475,23 @@ public sealed class DesktopBridgeRouter : IBridgeRouter
         }
 
         return result;
+    }
+
+    private object DispatchDashboard(string type, JsonElement payload, AuthenticatedActor actor)
+    {
+        AuthBridgeMapper.AuthorizeOperation(_sessions, actor, type);
+        var dashboard = _dashboard
+            ?? throw new InvalidOperationException("DASHBOARD_UNAVAILABLE:Dashboard data is not available in this host.");
+        return DashboardBridgeDispatcher.Dispatch(type, dashboard);
+    }
+
+    private object DispatchReports(string type, JsonElement payload, AuthenticatedActor actor)
+    {
+        var reports = _reports
+            ?? throw new InvalidOperationException("REPORTS_UNAVAILABLE:Report data is not available in this host.");
+        var query = ReportsBridgeDispatcher.ParseQuery(payload);
+        var scope = AuthBridgeMapper.AuthorizeReports(_sessions, actor, query.Type);
+        return ReportsBridgeDispatcher.Dispatch(type, payload, reports, scope);
     }
 
     private AuthenticatedActor RequireAuthenticatedActor(string operation)

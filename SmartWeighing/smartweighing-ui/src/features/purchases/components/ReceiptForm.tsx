@@ -4,7 +4,7 @@
    run confirmation validation separately from saving a draft.
    ========================================================================== */
 
-import { useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import {
   Badge,
   Button,
@@ -27,6 +27,7 @@ import type {
 } from '../services/purchaseService'
 import type {
   PurchaseReceipt,
+  PurchaseReturnContext,
   QuantityStatus,
   ReceiptDraftInput,
   ReceiptStatus,
@@ -155,11 +156,39 @@ const ReceiptForm = ({
   const submittingRef = useRef(false)
   const [confirmDialogOpen, setConfirmDialogOpen] = useState(false)
   const [cancelDialogOpen, setCancelDialogOpen] = useState(false)
+  const [returnContext, setReturnContext] = useState<PurchaseReturnContext | null>(null)
+  const [returnQuantities, setReturnQuantities] = useState<Record<string, string>>({})
+  const [returnReason, setReturnReason] = useState('')
+  const [returnError, setReturnError] = useState<string | null>(null)
+  const [returnNotice, setReturnNotice] = useState<string | null>(null)
+  const [postingReturn, setPostingReturn] = useState(false)
 
   const productsById = useMemo(
     () => new Map(products.map((p) => [p.id, p])),
     [products]
   )
+
+  useEffect(() => {
+    if (!receipt || receipt.status !== 'received') {
+      setReturnContext(null)
+      return
+    }
+    let active = true
+    void service.getReturnContext(receipt.id).then((context) => {
+      if (!active) return
+      setReturnContext(context)
+      if (context) {
+        setReturnQuantities(
+          Object.fromEntries(context.lineStates.map((state) => [state.item.id, '0']))
+        )
+      }
+    }).catch((err) => {
+      if (active) setReturnError(err instanceof Error ? err.message : 'Failed to load purchase return context')
+    })
+    return () => {
+      active = false
+    }
+  }, [receipt, service])
 
   const draftInput: ReceiptDraftInput = useMemo(
     () => ({
@@ -348,6 +377,63 @@ const ReceiptForm = ({
       )
     } finally {
       setSubmitting(false)
+    }
+  }
+
+  const handlePostPurchaseReturn = async () => {
+    if (!receipt || receipt.status !== 'received' || !returnContext || postingReturn) return
+    setReturnError(null)
+    setReturnNotice(null)
+
+    const lines = returnContext.lineStates
+      .map((state) => ({
+        receiptItemId: state.item.id,
+        quantity: toNumeric(returnQuantities[state.item.id] ?? '0'),
+      }))
+      .filter((line) => Number.isFinite(line.quantity) && line.quantity > 0)
+
+    if (!returnReason.trim()) {
+      setReturnError('Enter a supplier return reason')
+      return
+    }
+    if (lines.length === 0) {
+      setReturnError('Enter a return quantity for at least one receipt line')
+      return
+    }
+
+    for (const line of lines) {
+      const state = returnContext.lineStates.find((entry) => entry.item.id === line.receiptItemId)
+      if (state && line.quantity > state.returnableQty) {
+        setReturnError(
+          `${state.item.productName}: return quantity exceeds the returnable ${state.returnableQty} ${state.item.unit}`
+        )
+        return
+      }
+    }
+
+    setPostingReturn(true)
+    try {
+      const idempotencyKey =
+        globalThis.crypto?.randomUUID?.() ??
+        `purchase-return-${receipt.id}-${Date.now()}`
+      const result = await service.postReturn({
+        idempotencyKey,
+        receiptId: receipt.id,
+        reason: returnReason.trim(),
+        lines,
+      })
+      setReturnContext(result.context)
+      setReturnQuantities(
+        Object.fromEntries(result.context.lineStates.map((state) => [state.item.id, '0']))
+      )
+      setReturnReason('')
+      setReturnNotice(
+        `${result.returnRecord.returnNumber} ${result.alreadyCommitted ? 'was already recorded' : 'posted'} — ${formatCurrency(result.returnRecord.totalValue)} reversed from inventory`
+      )
+    } catch (err) {
+      setReturnError(err instanceof Error ? err.message : 'Failed to post purchase return')
+    } finally {
+      setPostingReturn(false)
     }
   }
 
@@ -857,6 +943,102 @@ const ReceiptForm = ({
           </div>
         </div>
       </section>
+
+      {receipt?.status === 'received' && (
+        <section className="receipt-form__section" aria-labelledby="sec-purchase-return">
+          <div className="receipt-form__section-header">
+            <h3 className="receipt-form__section-title" id="sec-purchase-return">
+              Supplier return
+            </h3>
+            <span className="receipt-form__section-meta">
+              Partial or full return · original receipt lots only
+            </span>
+          </div>
+
+          <div className="purchase-return">
+            {returnError && (
+              <div className="purchase-return__notice purchase-return__notice--error" role="alert">
+                {returnError}
+              </div>
+            )}
+            {returnNotice && (
+              <div className="purchase-return__notice" role="status">
+                {returnNotice}
+              </div>
+            )}
+
+            {returnContext ? (
+              <>
+                <div className="purchase-return__summary">
+                  <span>
+                    Returned: <strong>{returnContext.totalReturnedQuantity}</strong>
+                  </span>
+                  <span>
+                    Value reversed: <strong>{formatCurrency(returnContext.totalReturnedValue)}</strong>
+                  </span>
+                </div>
+
+                <div className="purchase-return__lines">
+                  {returnContext.lineStates.map((state) => (
+                    <div className="purchase-return__line" key={state.item.id}>
+                      <div>
+                        <strong>{state.item.productName}</strong>
+                        <span>{state.item.sku} · {state.item.batchNumber || 'No batch'} · on hand {state.onHandQty} {state.item.unit}</span>
+                      </div>
+                      <div className="purchase-return__quantity">
+                        <Input
+                          id={`purchase-return-${state.item.id}`}
+                          label={`Return qty (${state.item.unit})`}
+                          type="number"
+                          min="0"
+                          max={state.returnableQty}
+                          step="0.001"
+                          disabled={state.returnableQty <= 0 || postingReturn}
+                          value={returnQuantities[state.item.id] ?? '0'}
+                          onChange={(e) =>
+                            setReturnQuantities((current) => ({
+                              ...current,
+                              [state.item.id]: e.target.value,
+                            }))
+                          }
+                        />
+                        <span className="receipt-form__hint">
+                          Returnable {state.returnableQty} {state.item.unit}
+                        </span>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+
+                <div className="purchase-return__footer">
+                  <Input
+                    id="purchase-return-reason"
+                    label="Supplier return reason"
+                    placeholder="Damaged, wrong product, or rejected quality"
+                    value={returnReason}
+                    disabled={postingReturn}
+                    onChange={(e) => setReturnReason(e.target.value)}
+                  />
+                  <Button
+                    type="button"
+                    variant="primary"
+                    size="md"
+                    disabled={
+                      postingReturn ||
+                      !returnContext.lineStates.some((state) => state.returnableQty > 0)
+                    }
+                    onClick={() => void handlePostPurchaseReturn()}
+                  >
+                    {postingReturn ? 'Posting return…' : 'Post supplier return'}
+                  </Button>
+                </div>
+              </>
+            ) : (
+              <p className="purchase-return__loading">Loading returnable receipt lines…</p>
+            )}
+          </div>
+        </section>
+      )}
 
       <footer className="receipt-form__footer">
         <div className="receipt-form__footer-group">
