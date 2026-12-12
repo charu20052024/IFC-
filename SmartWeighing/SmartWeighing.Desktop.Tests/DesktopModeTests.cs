@@ -88,6 +88,39 @@ public sealed class DesktopModeTests : IDisposable
             "INVALID_DESKTOP_MODE:");
     }
 
+    public void LegacyHost_IsNotWiredToCurrentFrontendOrSmartWeighingAuth()
+    {
+        var candidates = new[]
+        {
+            Directory.GetCurrentDirectory(),
+            AppContext.BaseDirectory,
+            Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "../../../../../../")),
+        };
+
+        string? repoRoot = candidates
+            .Select(path => Path.GetFullPath(path))
+            .FirstOrDefault(path => File.Exists(Path.Combine(path, "SmartWeighing", "SmartWeighing.Desktop", "SmartWeighing.Desktop.csproj")));
+
+        AssertTrue(repoRoot is not null, "Repository root is available for legacy-host isolation verification.");
+
+        var legacyWindow = File.ReadAllText(Path.Combine(repoRoot!, "src", "WeighPOS", "MainWindow.xaml.cs"));
+        var legacyMarkup = File.ReadAllText(Path.Combine(repoRoot!, "src", "WeighPOS", "MainWindow.xaml"));
+        var legacyProject = File.ReadAllText(Path.Combine(repoRoot!, "src", "WeighPOS", "WeighPOS.csproj"));
+
+        AssertTrue(
+            !legacyWindow.Contains("localhost:5173", StringComparison.Ordinal) &&
+            !legacyWindow.Contains("smartweighing-ui", StringComparison.Ordinal),
+            "Legacy host has no current-frontend dev-server or source-watcher wiring.");
+        AssertTrue(
+            !legacyMarkup.Contains("ReactWebView", StringComparison.Ordinal) &&
+            !legacyMarkup.Contains("http://localhost:5173", StringComparison.Ordinal),
+            "Legacy host markup does not host the current React WebView.");
+        AssertTrue(
+            !legacyProject.Contains("SyncUiDistToWwwroot", StringComparison.Ordinal) &&
+            !legacyProject.Contains("smartweighing-ui", StringComparison.Ordinal),
+            "Legacy project has no current-UI synchronization target.");
+    }
+
     public void LocalPurchaseApiPolicy_IsRestrictedToDebugBuilds()
     {
 #if DEBUG

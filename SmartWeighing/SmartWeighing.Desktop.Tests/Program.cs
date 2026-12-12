@@ -113,6 +113,7 @@ var tests = new (string Name, Action Run)[]
     (nameof(RemoteClientFoundationTests.RemoteTerminalProvisioner_DpapiStoreFailureDoesNotWriteConfiguration), () => RunRemoteFoundation(t => t.RemoteTerminalProvisioner_DpapiStoreFailureDoesNotWriteConfiguration())),
     (nameof(RemoteClientFoundationTests.DesktopBridgeRouter_ImplementsIBridgeRouter_PreservingLocalDispatchAsyncContract), () => RunRemoteFoundation(t => t.DesktopBridgeRouter_ImplementsIBridgeRouter_PreservingLocalDispatchAsyncContract())),
     (nameof(DesktopModeTests.OperatingMode_RequiresExplicitRemoteAndDefaultsToLocal), () => RunDesktopMode(t => t.OperatingMode_RequiresExplicitRemoteAndDefaultsToLocal())),
+    (nameof(DesktopModeTests.LegacyHost_IsNotWiredToCurrentFrontendOrSmartWeighingAuth), () => RunDesktopMode(t => t.LegacyHost_IsNotWiredToCurrentFrontendOrSmartWeighingAuth())),
     (nameof(DesktopModeTests.LocalPurchaseApiPolicy_IsRestrictedToDebugBuilds), () => RunDesktopMode(t => t.LocalPurchaseApiPolicy_IsRestrictedToDebugBuilds())),
     (nameof(DesktopModeTests.LocalMode_InitializesAndDispatchesThroughTheExistingLocalRouter), () => RunDesktopMode(t => t.LocalMode_InitializesAndDispatchesThroughTheExistingLocalRouter())),
     (nameof(DesktopModeTests.RemoteMode_UsesRemoteRouterAndDoesNotRunLocalInitializationOrLoopbackApi), () => RunDesktopMode(t => t.RemoteMode_UsesRemoteRouterAndDoesNotRunLocalInitializationOrLoopbackApi())),

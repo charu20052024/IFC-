@@ -1521,3 +1521,26 @@
 - **Limitations:**
   - No live database was modified, migrated or backed up.
   - No commit, push, deployment or live-store UI smoke test was performed.
+
+## 54. Urgent Desktop Login Fix and Local-Only Deployment (`2026-12-12`)
+
+- **Observed root cause:** A friend could receive `WebView2 auth.status failed: Unknown message type: auth.status` when the legacy `src/WeighPOS` host was launched or used to load the current SmartWeighing frontend. The legacy `BridgeMessageHandler` implemented only product commands and had no authentication contract. The legacy host also navigated to `http://localhost:5173` and watched the current SmartWeighing React source tree.
+- **Legacy/current application distinction:** `src/WeighPOS/WeighPOS.exe` is the separate static legacy preview; `SmartWeighing/SmartWeighing.Desktop/SmartWeighing.Desktop.exe` is the current local/remote desktop application with `DesktopBridgeRouter` authentication support.
+- **Legacy isolation changes:** Removed the legacy WebView2 control, `localhost:5173` navigation, React file watcher, and legacy bridge initialization from [MainWindow.xaml](./src/WeighPOS/MainWindow.xaml) and [MainWindow.xaml.cs](./src/WeighPOS/MainWindow.xaml.cs). The legacy project had no existing `SyncUiDistToWwwroot` target and now also contains no `smartweighing-ui` synchronization reference.
+- **Local-only default:** `SMARTWEIGHING_MODE` unset or `local` selects the existing local SQLite database. Remote mode remains explicitly opt-in through `SMARTWEIGHING_MODE=remote`; no remote configuration is inferred. The normal installation remains local and uses the existing `%LOCALAPPDATA%\SmartWeighing\weighpos.db`.
+- **Correct packaging:** The existing `build:desktop` command builds the frontend and replaces the correct [SmartWeighing.Desktop/wwwroot](./SmartWeighing/SmartWeighing.Desktop/wwwroot) bundle. The desktop project remains the only packaged application that syncs and serves the current authentication UI.
+- **Authentication contract:** The local `DesktopBridgeRouter` implements `auth.status`, owner bootstrap, login, PIN login, logout and recovery operations. `auth.status` returns `needsBootstrap`, `authenticated`, `hasPin`, `pinLoginAvailable`, `user` and `permissions`, matching `authService.ts`.
+- **Tests added:**
+  - `DesktopModeTests.LegacyHost_IsNotWiredToCurrentFrontendOrSmartWeighingAuth` verifies the legacy host and project contain no current frontend, localhost development, or sync-target wiring.
+  - Existing `DesktopModeTests.OperatingMode_RequiresExplicitRemoteAndDefaultsToLocal` and `LocalMode_InitializesAndDispatchesThroughTheExistingLocalRouter` verify local default and `auth.status`.
+- **Verification:**
+  - Frontend auth tests: **6 passed**
+  - Release desktop test executable: **133 passed, 0 failed**
+  - Legacy `WeighPOS` Release build: **passed**
+  - Frontend `build:desktop`: **passed**
+  - Desktop Release publish: **passed**
+  - Packaged `wwwroot/index.html` contains the current bundled JavaScript and CSS; the bundle contains `auth.status` and `auth.bootstrapOwner`.
+  - Existing `NU1903` SQLitePCLRaw vulnerability warning remains; no package or live database change was made.
+- **Published executable:** [SmartWeighing.Desktop.exe](./artifacts/publish/SmartWeighing.Desktop/SmartWeighing.Desktop.exe)
+- **Friend installation:** Copy the complete `artifacts/publish/SmartWeighing.Desktop` folder to the computer, ensure `.NET 10 Windows Desktop Runtime` and Microsoft Edge WebView2 Runtime are present, then launch `SmartWeighing.Desktop.exe` from that folder. Do not launch `WeighPOS.exe`. Leave `SMARTWEIGHING_MODE` unset (or set it to `local`) and do not copy the database or users from another computer.
+- **Database/security boundary:** No live database was read for migration, modified, reset or copied. Existing users, passwords, owner records and business data were not changed.
